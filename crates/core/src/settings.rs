@@ -26,6 +26,8 @@ pub struct Settings {
     pub when_full: WhenFull,
     pub full_percent: u64,
     pub disconnected: Vec<Provider>,
+    /// 화면에서 뺀 세션의 주소. 다시 일을 시작하면 지운다.
+    pub hidden: Vec<String>,
 }
 
 impl Default for Settings {
@@ -36,6 +38,7 @@ impl Default for Settings {
             when_full: WhenFull::NewSession,
             full_percent: 80,
             disconnected: Vec::new(),
+            hidden: Vec::new(),
         }
     }
 }
@@ -72,10 +75,12 @@ impl Settings {
         }
     }
 
-    /// 연결을 해제한 구독의 세션과 그 관계를 뺀다.
+    /// 연결을 해제한 구독의 세션, 화면에서 뺀 세션과 그 관계를 뺀다.
     pub fn visible<'a>(&self, facts: &'a [Fact]) -> Vec<&'a Fact> {
-        let hidden =
-            |address: &str| Provider::of(address).is_some_and(|provider| !self.connected(provider));
+        let hidden = |address: &str| {
+            self.hidden.iter().any(|h| h == address)
+                || Provider::of(address).is_some_and(|provider| !self.connected(provider))
+        };
         // 터미널 주소로 적힌 관계도 가리키는 세션을 따라 숨긴다.
         let aliases: HashSet<&str> = facts
             .iter()

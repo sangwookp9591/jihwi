@@ -840,3 +840,68 @@ async fn failed_or_broken_split_returns_to_the_draft(cx: &mut TestAppContext) {
     app.keys("enter");
     assert_eq!(app.log.lock().unwrap().specs[0].prompt, "표 만들기");
 }
+
+/// 데스크톱 앱 안의 세션은 자기 프로세스가 없다.
+fn in_app(address: &str, state: &str) -> Fact {
+    let mut fact = external(address, 1);
+    if let Fact::Node { pid, state: s, .. } = &mut fact {
+        *pid = None;
+        *s = state.into();
+    }
+    fact
+}
+
+impl App {
+    fn see(&mut self, facts: Vec<Fact>) {
+        self.view
+            .update(&mut self.cx, |view, cx| view.set_facts(facts, cx));
+        self.cx.run_until_parked();
+    }
+
+    fn hidden(&self) -> Vec<String> {
+        self.view
+            .read_with(&self.cx, |v, _| v.settings().hidden.clone())
+    }
+}
+
+#[gpui::test]
+async fn session_inside_another_app_is_hidden_not_killed(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.see(vec![in_app("codex:desk", "idle"), idle("claude:other", 9)]);
+    app.keys("down");
+    assert_eq!(app.selected(), "codex:desk");
+    app.keys("cmd-backspace");
+    assert_eq!(app.purpose(), Purpose::Find, "지우기 확인창을 열지 않는다");
+    app.keys("cmd-e");
+    assert!(app.warning().contains("화면에서만"), "{}", app.warning());
+    assert_eq!(app.selected(), "claude:other", "카드가 사라진다");
+    app.see(vec![in_app("codex:desk", "idle"), idle("claude:other", 9)]);
+    assert_eq!(app.hidden(), ["codex:desk"], "다시 읽어도 숨어 있다");
+    app.see(vec![in_app("codex:desk", "busy"), idle("claude:other", 9)]);
+    assert!(app.hidden().is_empty(), "다시 일하면 나타난다");
+    app.keys("down cmd-e");
+    assert!(app.warning().contains("그 앱에서"));
+    assert!(app.hidden().is_empty());
+    assert!(app.jobs().is_empty(), "프로세스는 건드리지 않는다");
+}
+
+#[gpui::test]
+async fn cleanup_hides_sessions_inside_another_app(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.see(vec![
+        in_app("codex:desk", "idle"),
+        in_app("codex:work", "busy"),
+        idle("claude:rest", 1),
+    ]);
+    app.keys("cmd-shift-e enter");
+    assert_eq!(app.hidden(), ["codex:desk"]);
+    let end = Job::End {
+        address: "claude:rest".into(),
+        pid: Some(1),
+    };
+    assert_eq!(app.jobs(), [end]);
+    // 설정에서 다시 보이게 한다.
+    app.keys("cmd-,");
+    app.keys("down down down down down down down right");
+    assert!(app.hidden().is_empty());
+}

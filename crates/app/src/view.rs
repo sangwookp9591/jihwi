@@ -81,7 +81,7 @@ pub struct Jihwi {
     /// 작업 중 표시의 진하기
     pub(crate) glow: f32,
     /// 수집기가 밖에서 본 것. 직접 띄운 세션은 `works`가 더 정확하게 안다.
-    observed: Vec<Fact>,
+    pub(crate) observed: Vec<Fact>,
     pub(crate) layout: Layout,
     recent: Vec<bool>,
     /// 새로 고쳐도 같은 세션을 가리키도록 위치가 아닌 주소로 기억한다.
@@ -151,6 +151,7 @@ impl Jihwi {
 
     pub fn set_facts(&mut self, facts: Vec<Fact>, cx: &mut Context<Self>) {
         self.observed = facts;
+        self.show_working(cx);
         self.refresh(cx);
         self.load_history(cx);
     }
@@ -752,7 +753,8 @@ impl Jihwi {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    if index < this.layout.nodes.len() {
+                    // 확인하는 동안 다른 세션이 대상처럼 보이지 않게 한다.
+                    if index < this.layout.nodes.len() && !this.asking() {
                         this.select(index, window, cx);
                         if event.click_count == 2 {
                             this.open(&Open, window, cx);
@@ -1011,7 +1013,7 @@ impl Jihwi {
 
     /// 대화로 보여줄 수 있는 세션인지
     pub(crate) fn chats(&self) -> bool {
-        self.selected_work().is_some() || self.resumable().is_some()
+        self.selected_work().is_some() || self.readable().is_some()
     }
 
     fn render_palette(

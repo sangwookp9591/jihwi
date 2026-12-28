@@ -50,6 +50,11 @@ pub fn can_end(address: &str, pid: Option<u32>) -> bool {
     (session_id(address).is_some() && pid.is_some()) || is_terminal(address)
 }
 
+/// 데스크톱 앱이나 IDE 안에서 도는 세션. 프로세스를 함께 써서 하나만 끝낼 수 없다.
+pub fn in_app(address: &str, pid: Option<u32>) -> bool {
+    pid.is_none() && matches!(session_id(address), Some((Provider::Codex, _)))
+}
+
 fn is_terminal(address: &str) -> bool {
     address.starts_with("term_")
 }

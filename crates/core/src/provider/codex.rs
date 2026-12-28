@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::{
     command::json_lines,
-    process::{Procs, open_files, pids},
+    process::{Proc, Procs, open_files, pids},
 };
 use crate::{
     budget::{Budget, Window},
@@ -63,7 +63,8 @@ pub(crate) fn sessions(home: &Path, procs: &Procs) -> Result<Vec<Fact>> {
             label,
             state: "open".into(),
             cwd: Some(cwd).filter(|c| !c.is_empty()),
-            pid: Some(*pid),
+            // 서버를 끝내면 그 앱의 다른 세션까지 끊기므로 이 세션의 프로세스로 보지 않는다.
+            pid: Some(*pid).filter(|pid| !procs.get(pid).is_some_and(Proc::shared_server)),
             model,
         });
     }

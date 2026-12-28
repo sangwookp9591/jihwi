@@ -29,6 +29,7 @@ fn proc(parent: u32, handle: &str) -> Proc {
         parent: Some(parent),
         name: String::new(),
         env: HashMap::from([("ORCA_TERMINAL_HANDLE".into(), handle.into())]),
+        server: false,
     }
 }
 
@@ -136,4 +137,14 @@ fn internal_processes_are_not_sessions() {
     let mut facts = vec![node("claude:a", 10), node("claude:b", 11)];
     process::drop_internal(&procs, &mut facts);
     assert_eq!(facts, [node("claude:a", 10)]);
+}
+
+#[test]
+fn only_a_server_without_an_orca_session_is_shared() {
+    let mut own = proc(1, "term_a");
+    assert!(!own.shared_server());
+    own.server = true;
+    assert!(!own.shared_server(), "Orca는 세션마다 서버를 띄운다");
+    own.env.clear();
+    assert!(own.shared_server(), "데스크톱 앱의 서버");
 }

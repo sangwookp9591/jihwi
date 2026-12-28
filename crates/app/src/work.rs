@@ -30,7 +30,7 @@ use crate::{
     command::{Approve, CleanUp, Connect, Delete, Deny, Finish, Interrupt, NewWork, Quit, Verify},
     plan::Planned,
     progress::{CheckState, Progress, RunCheck, usage_text},
-    theme::{Theme, color},
+    theme::{Theme, Tone, color, tone},
     view::{Detail, Jihwi, LEAVE, gauge, mark, popup, row},
 };
 
@@ -363,8 +363,8 @@ impl Jihwi {
 
     /// 열어 둔 밖의 세션이면 지난 대화를 읽어 온다. 직접 띄운 세션은 이미 갖고 있다.
     pub(crate) fn load_history(&mut self, cx: &mut Context<Self>) {
-        let address = match self.resumable() {
-            Some((node, ..)) if self.detail == Detail::Open => node.address.clone(),
+        let address = match self.readable() {
+            Some(node) if self.detail == Detail::Open => node.address.clone(),
             _ => return,
         };
         let read = self.works.read.clone();
@@ -515,6 +515,46 @@ impl Jihwi {
         Some(&self.layout.nodes[self.selected_index()?].node)
     }
 
+    /// 확인창이나 명령 입력처럼 대상이 정해진 화면인지
+    pub(crate) fn asking(&self) -> bool {
+        matches!(self.works.mode, Mode::Confirm(_) | Mode::Check { .. })
+    }
+
+    /// 다른 앱 안에서 도는 세션. 끝내는 대신 화면에서 뺀다.
+    fn in_app(&self, node: &Node) -> bool {
+        node.live
+            && control::in_app(&node.address, node.pid)
+            && self.record(&node.address).is_none()
+    }
+
+    /// 밖에서 시작했지만 지난 대화를 읽을 수 있는 세션
+    pub(crate) fn readable(&self) -> Option<&Node> {
+        let node = self.selected_node()?;
+        (self.resumable().is_some() || self.in_app(node)).then_some(node)
+    }
+
+    /// 화면에서 뺀 세션이 다시 일하거나 답을 기다리면 보여준다.
+    pub(crate) fn show_working(&mut self, cx: &mut Context<Self>) {
+        let mut settings = self.works.settings.clone();
+        settings.hidden.retain(|address| {
+            !self.observed.iter().any(|fact| {
+                matches!(fact, Fact::Node { address: a, state, .. }
+                    if a == address && matches!(tone(state), Tone::Active | Tone::Attention))
+            })
+        });
+        if settings != self.works.settings {
+            self.keep(settings, cx);
+        }
+    }
+
+    fn hide(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
+        if !addresses.is_empty() {
+            let mut settings = self.works.settings.clone();
+            settings.hidden.extend(addresses);
+            self.keep(settings, cx);
+        }
+    }
+
     /// 밖에서 시작했지만 이어받을 수 있는 세션
     pub(crate) fn resumable(&self) -> Option<(&Node, Provider, &str)> {
         let node = self.selected_node()?;
@@ -548,13 +588,14 @@ impl Jihwi {
     }
 
     pub(crate) fn can_finish(&self) -> bool {
-        let external = |n: &Node| control::can_end(&n.address, n.pid);
+        let external = |n: &Node| control::can_end(&n.address, n.pid) || self.in_app(n);
         self.browsing()
             && (self.selected_work().is_some() || self.selected_node().is_some_and(external))
     }
 
     pub(crate) fn can_delete(&self) -> bool {
         self.can_finish()
+            && !self.selected_node().is_some_and(|n| self.in_app(n))
             && self
                 .selected
                 .as_deref()
@@ -1023,12 +1064,31 @@ impl Jihwi {
     }
 
     pub(crate) fn finish(&mut self, _: &Finish, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm_end(false, window, cx);
+        let in_app = self.selected_node().filter(|n| self.in_app(n));
+        let Some(node) = in_app.filter(|_| self.can_finish()) else {
+            self.confirm_end(false, window, cx);
+            return;
+        };
+        let address = node.address.clone();
+        if matches!(tone(&node.state), Tone::Active | Tone::Attention) {
+            self.works.warning = Some("다른 앱에서 일하는 중. 멈추려면 그 앱에서 멈추세요".into());
+        } else {
+            self.detail = Detail::Closed;
+            self.works.warning =
+                Some("다른 앱이 연 세션이라 화면에서만 뺐습니다. 다시 일하면 나타납니다".into());
+            self.hide(vec![address], cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         if self.purpose() == Purpose::Plan {
             self.remove_step(cx);
+            return;
+        }
+        if self.browsing() && self.selected_node().is_some_and(|n| self.in_app(n)) {
+            self.works.warning = Some("다른 앱이 연 세션이라 그 앱에서 지워야 합니다".into());
+            cx.notify();
             return;
         }
         self.confirm_end(true, window, cx);
@@ -1067,7 +1127,8 @@ impl Jihwi {
                 _ => false,
             };
             let own = self.record(&node.address).is_some();
-            let external = control::session_id(&node.address).is_some() && node.pid.is_some();
+            let external = control::session_id(&node.address).is_some() && node.pid.is_some()
+                || self.in_app(node);
             fits && !needed[i] && (own || external)
         };
         let indices = 0..nodes.len();
@@ -1094,6 +1155,7 @@ impl Jihwi {
             let mut works = self.works.list.iter();
             match works.find(|w| w.record.address == node.address) {
                 Some(work) => own.push(work.key),
+                None if self.in_app(node) => {}
                 None => jobs.push(Job::End {
                     address: node.address.clone(),
                     pid: node.pid,
@@ -1137,13 +1199,19 @@ impl Jihwi {
             detail.push("완료를 확인하지 않은 세션도 들어 있습니다.".into());
         }
         detail.push("일하는 중인 세션과 그 세션을 지휘하는 세션은 뺐습니다.".into());
+        let in_app = nodes.iter().filter(|n| self.in_app(n)).count();
+        if in_app > 0 {
+            detail.push(format!(
+                "다른 앱이 연 세션 {in_app}개는 끝내지 않고 화면에서만 뺍니다."
+            ));
+        }
         detail.push("대화 기록은 남아 있어 각 CLI에서 다시 열 수 있습니다.".into());
         let kind = match scope {
             Scope::Passed => "완료 확인된 세션",
             Scope::Resting => "쉬는 세션",
         };
         Confirm {
-            title: format!("{kind} {}개 끝내기", nodes.len()),
+            title: format!("{kind} {}개 정리", nodes.len()),
             detail,
             word: None,
             own,
@@ -1244,9 +1312,13 @@ impl Jihwi {
         self.clear_input(window, cx);
         if let Some(scope) = confirm.scope {
             // 목록을 읽는 사이 다시 일을 시작한 세션은 끝내지 않는다.
-            let (own, jobs) = self.clean_jobs(&self.finished(scope));
+            let finished = self.finished(scope);
+            let (own, jobs) = self.clean_jobs(&finished);
+            let in_app = finished.iter().filter(|n| self.in_app(n));
+            let in_app = in_app.map(|n| n.address.clone()).collect();
             confirm.own.retain(|key| own.contains(key));
             confirm.jobs.retain(|job| jobs.contains(job));
+            self.hide(in_app, cx);
         }
         let own = confirm.own.iter();
         let closing: Vec<Work> = own.filter_map(|key| self.works.remove(*key)).collect();

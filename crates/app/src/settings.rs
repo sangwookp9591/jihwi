@@ -28,9 +28,10 @@ enum Item {
     WhenFull,
     Limit,
     Provider(Provider),
+    Hidden,
 }
 
-const ITEMS: [Item; 7] = [
+const ITEMS: [Item; 8] = [
     Item::Model,
     Item::Effort,
     Item::WhenFull,
@@ -38,6 +39,7 @@ const ITEMS: [Item; 7] = [
     Item::Provider(Provider::Claude),
     Item::Provider(Provider::Codex),
     Item::Provider(Provider::Agy),
+    Item::Hidden,
 ];
 
 fn turn(at: usize, by: isize, count: usize) -> usize {
@@ -199,8 +201,14 @@ impl Jihwi {
                 settings.full_percent = LIMITS[turn(at.unwrap_or(3), by, LIMITS.len())];
             }
             Item::Provider(provider) => settings.toggle(provider),
+            Item::Hidden => settings.hidden.clear(),
         }
         self.works.warning = None;
+        self.keep(settings, cx);
+    }
+
+    /// 저장하고 바로 화면에 반영한다.
+    pub(crate) fn keep(&mut self, settings: Settings, cx: &mut Context<Self>) {
         if let Some(path) = &self.settings_file
             && let Err(e) = settings.save(path)
         {
@@ -269,6 +277,13 @@ impl Jihwi {
                     }
                     .into(),
                 ),
+                Item::Hidden => (
+                    "화면에서 뺀 세션".into(),
+                    match settings.hidden.len() {
+                        0 => "없음".into(),
+                        count => format!("{count}개. ←→로 모두 다시 보기"),
+                    },
+                ),
             };
             row(theme, i == at)
                 .id(("setting", i))
@@ -287,6 +302,7 @@ impl Jihwi {
             Item::Provider(_) => {
                 "해제하면 Jihwi가 이 구독을 읽거나 쓰지 않습니다. CLI 로그인은 그대로입니다."
             }
+            Item::Hidden => "다시 일을 시작한 세션은 저절로 나타납니다.",
         };
         Some(
             popup("settings", "설정", 520.0, theme)

@@ -15,10 +15,20 @@ pub struct Proc {
     /// 실행 파일 이름. `codex`, `agy`처럼 CLI를 구분할 때 쓴다.
     pub name: String,
     pub env: HashMap<String, String>,
+    /// `codex app-server`로 띄웠는지
+    pub server: bool,
 }
 
 /// 한도 조회처럼 Jihwi가 잠깐 띄운 프로세스에 붙이는 환경 변수. 세션으로 세지 않는다.
 pub(crate) const INTERNAL: &str = "JIHWI_INTERNAL";
+
+impl Proc {
+    /// 여러 세션이 함께 쓰는 서버인지. Orca는 세션마다 서버를 따로 띄우므로 뺀다.
+    pub fn shared_server(&self) -> bool {
+        let orca = ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"];
+        self.server && !orca.iter().any(|name| self.env.contains_key(*name))
+    }
+}
 
 pub type Procs = HashMap<u32, Proc>;
 
@@ -29,6 +39,7 @@ pub(crate) fn processes() -> Result<Procs> {
         true,
         ProcessRefreshKind::nothing()
             .with_environ(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always)
             .with_exe(UpdateKind::Always),
     );
     const KEEP: [&str; 4] = [
@@ -61,6 +72,7 @@ pub(crate) fn processes() -> Result<Procs> {
                     parent: p.parent().map(Pid::as_u32),
                     name,
                     env,
+                    server: p.cmd().iter().any(|arg| arg == "app-server"),
                 },
             )
         })
