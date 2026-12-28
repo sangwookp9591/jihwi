@@ -3,7 +3,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
-mod command;
+pub(crate) mod command;
 pub mod orca;
 pub mod process;
 
@@ -19,10 +19,12 @@ use serde_json::Value;
 use crate::{
     budget::Budget,
     model::{Batch, Fact},
+    session::Provider,
 };
 
 /// `with_orca`가 false면 느린 Orca 기록을 건너뛴다. 이미 저장한 관계는 그대로 남는다.
-pub fn scan(home: &Path, with_orca: bool) -> Result<Vec<Batch>> {
+/// `skip`에 든 프로바이더는 부르지 않는다.
+pub fn scan(home: &Path, with_orca: bool, skip: &[Provider]) -> Result<Vec<Batch>> {
     let procs = process::processes()?;
     let mut profiles: BTreeSet<PathBuf> = procs
         .values()
@@ -34,7 +36,7 @@ pub fn scan(home: &Path, with_orca: bool) -> Result<Vec<Batch>> {
     let mut batches = thread::scope(|s| {
         let mut handles: Vec<_> = profiles
             .iter()
-            .filter(|p| p.is_dir())
+            .filter(|p| p.is_dir() && !skip.contains(&Provider::Claude))
             .map(|p| {
                 (
                     format!("claude:{}", p.display()),
@@ -42,11 +44,15 @@ pub fn scan(home: &Path, with_orca: bool) -> Result<Vec<Batch>> {
                 )
             })
             .collect();
-        handles.push((
-            "codex".into(),
-            s.spawn(|| codex::sessions(&home.join(".codex"), &procs)),
-        ));
-        handles.push(("agy".into(), s.spawn(|| agy::sessions(home, &procs))));
+        if !skip.contains(&Provider::Codex) {
+            handles.push((
+                "codex".into(),
+                s.spawn(|| codex::sessions(&home.join(".codex"), &procs)),
+            ));
+        }
+        if !skip.contains(&Provider::Agy) {
+            handles.push(("agy".into(), s.spawn(|| agy::sessions(home, &procs))));
+        }
         let orca = s.spawn(move || if with_orca { orca::scan() } else { Vec::new() });
         let mut batches: Vec<_> = handles
             .into_iter()
@@ -70,16 +76,22 @@ pub fn scan(home: &Path, with_orca: bool) -> Result<Vec<Batch>> {
 }
 
 /// 구독별 남은 한도. 세션보다 느리고 드물게 바뀌므로 따로 읽는다.
-pub fn budgets() -> Vec<(&'static str, Result<Vec<Budget>>)> {
+pub fn budgets(skip: &[Provider]) -> Vec<(Provider, Result<Vec<Budget>>)> {
+    let all = [
+        (Provider::Claude, claude::budgets as fn() -> _),
+        (Provider::Codex, codex::budgets),
+        (Provider::Agy, agy::budgets),
+    ];
     thread::scope(|s| {
-        let claude = s.spawn(claude::budgets);
-        let codex = s.spawn(codex::budgets);
-        let agy = s.spawn(agy::budgets);
-        vec![
-            ("claude", join(claude)),
-            ("codex", join(codex)),
-            ("agy", join(agy)),
-        ]
+        let running: Vec<_> = all
+            .into_iter()
+            .filter(|(provider, _)| !skip.contains(provider))
+            .map(|(provider, read)| (provider, s.spawn(read)))
+            .collect();
+        running
+            .into_iter()
+            .map(|(provider, handle)| (provider, join(handle)))
+            .collect()
     })
 }
 

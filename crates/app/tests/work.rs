@@ -1,0 +1,706 @@
+//! 세션 만들기, 지시, 승인, 연결, 끝내기를 가짜 CLI로 시험한다. 실제 프로세스는 뜨지 않는다.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+use jihwi_app::{
+    command,
+    progress::Progress,
+    view::Jihwi,
+    work::{Purpose, Sink},
+};
+use jihwi_core::{
+    control::Job,
+    model::{Certainty, Fact, LinkKind},
+    session::{Agent, Ask, Line, Spec, Update},
+    transcript::Usage,
+    verify::Outcome,
+};
+
+#[derive(Default)]
+struct Log {
+    specs: Vec<Spec>,
+    sinks: Vec<Sink>,
+    calls: Vec<String>,
+    jobs: Vec<Job>,
+    fail: bool,
+    checks: Vec<String>,
+    code: i32,
+}
+
+type Shared = Arc<Mutex<Log>>;
+
+struct Mock(usize, Shared);
+
+impl Mock {
+    fn log(&self, call: String) {
+        self.1
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("{} {call}", self.0));
+    }
+}
+
+impl Agent for Mock {
+    fn send(&self, prompt: &str) {
+        self.log(format!("send {prompt}"));
+    }
+    fn answer(&self, ask: &str, allow: bool) {
+        self.log(format!("answer {ask} {allow}"));
+    }
+    fn interrupt(&self) {
+        self.log("interrupt".into());
+    }
+    fn close(&self) {
+        self.log("close".into());
+    }
+    fn closed(&self) -> bool {
+        true
+    }
+}
+
+struct App {
+    view: Entity<Jihwi>,
+    cx: VisualTestContext,
+    log: Shared,
+}
+
+fn external(address: &str, pid: u32) -> Fact {
+    Fact::Node {
+        address: address.into(),
+        agent: address.split(':').next().unwrap().into(),
+        label: format!("밖 {address}"),
+        state: "busy".into(),
+        cwd: Some(std::env::temp_dir().display().to_string()),
+        pid: Some(pid),
+        model: None,
+    }
+}
+
+impl App {
+    async fn open(cx: &mut TestAppContext) -> Self {
+        cx.update(command::bind);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |window, cx| {
+                    gpui::AppContext::new(cx, |cx| Jihwi::new(window, cx))
+                })
+            })
+            .await
+            .unwrap();
+        let view = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let log = Shared::default();
+        let (starts, jobs, checks) = (log.clone(), log.clone(), log.clone());
+        view.update(&mut cx, |view, cx| {
+            view.replace_backend(
+                Box::new(move |spec, sink| {
+                    let mut log = starts.lock().unwrap();
+                    log.specs.push(spec.clone());
+                    log.sinks.push(sink);
+                    Ok(Box::new(Mock(log.sinks.len() - 1, starts.clone())))
+                }),
+                Arc::new(move |job| {
+                    let mut log = jobs.lock().unwrap();
+                    log.jobs.push(job.clone());
+                    anyhow::ensure!(!log.fail, "실패함");
+                    Ok(())
+                }),
+                Arc::new(|address| Ok(vec![Line::You(format!("{address}의 지난 질문"))])),
+                Arc::new(move |command, _, _| {
+                    let mut log = checks.lock().unwrap();
+                    log.checks.push(command.into());
+                    Ok(Outcome {
+                        code: Some(log.code),
+                        output: String::new(),
+                    })
+                }),
+            );
+            view.set_facts(
+                vec![external("codex:ext", 77), external("codex:twin", 77)],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        Self { view, cx, log }
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.cx.run_until_parked();
+    }
+
+    fn text(&mut self, text: &str) {
+        self.cx.simulate_input(text);
+        self.cx.run_until_parked();
+    }
+
+    fn event(&mut self, session: usize, update: Update) {
+        self.log.lock().unwrap().sinks[session](update);
+        self.cx.run_until_parked();
+    }
+
+    /// 새 작업을 시작하고 CLI가 준비됐다고 알린다.
+    fn begin(&mut self, task: &str, address: &str) -> usize {
+        self.keys("cmd-n");
+        self.text(task);
+        self.keys("enter");
+        self.keys("enter");
+        let session = self.log.lock().unwrap().sinks.len() - 1;
+        self.event(
+            session,
+            Update::Started {
+                address: address.into(),
+                model: None,
+            },
+        );
+        self.event(session, Update::Working);
+        session
+    }
+
+    fn ask(&mut self, session: usize, id: &str, risk: Option<&str>) {
+        self.event(
+            session,
+            Update::Ask(Ask {
+                id: id.into(),
+                title: "Bash".into(),
+                detail: "명령".into(),
+                risk: risk.map(Into::into),
+            }),
+        );
+    }
+
+    fn wait(&mut self, millis: u64) {
+        self.cx
+            .executor()
+            .advance_clock(Duration::from_millis(millis));
+        self.cx.run_until_parked();
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::mem::take(&mut self.log.lock().unwrap().calls)
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        self.log.lock().unwrap().jobs.clone()
+    }
+
+    fn selected(&self) -> String {
+        self.view
+            .read_with(&self.cx, |v, _| v.selected().unwrap_or_default().to_owned())
+    }
+
+    fn progress(&self, address: &str) -> Progress {
+        self.view
+            .read_with(&self.cx, |v, _| v.progress_of(address).unwrap())
+    }
+
+    fn chat(&self) -> Vec<Line> {
+        self.view.read_with(&self.cx, |v, _| v.chat().to_vec())
+    }
+
+    fn purpose(&self) -> Purpose {
+        self.view.read_with(&self.cx, |v, _| v.purpose())
+    }
+
+    fn warning(&self) -> String {
+        self.view
+            .read_with(&self.cx, |v, _| v.warning().unwrap_or_default().to_owned())
+    }
+}
+
+#[gpui::test]
+async fn unmatched_text_becomes_new_work(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.text("Fix 로그인");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Folder);
+    app.keys("right tab enter");
+    {
+        let log = app.log.lock().unwrap();
+        let spec = &log.specs[0];
+        assert_eq!(spec.prompt, "Fix 로그인", "대소문자를 바꾸지 않는다");
+        assert_eq!(spec.model.as_deref(), Some("sonnet"));
+        assert_eq!(spec.effort.as_deref(), Some("high"));
+    }
+    app.event(
+        0,
+        Update::Started {
+            address: "claude:new".into(),
+            model: None,
+        },
+    );
+    assert_eq!(app.selected(), "claude:new");
+}
+
+#[gpui::test]
+async fn matching_text_only_searches(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.text("twin");
+    app.keys("enter");
+    assert_eq!(app.selected(), "codex:twin");
+    assert!(app.log.lock().unwrap().specs.is_empty());
+}
+
+#[gpui::test]
+async fn instruct_and_interrupt(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.text("테스트도 돌려줘");
+    app.keys("enter cmd-.");
+    assert_eq!(app.calls(), ["0 send 테스트도 돌려줘", "0 interrupt"]);
+}
+
+#[gpui::test]
+async fn instruction_before_ready_is_not_lost(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.keys("cmd-n");
+    app.text("가");
+    app.keys("enter enter");
+    app.text("나");
+    app.keys("enter");
+    app.event(0, Update::Working);
+    assert_eq!(app.calls(), ["0 send 나"]);
+}
+
+#[gpui::test]
+async fn approval_needs_time_to_read(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.ask(0, "r1", None);
+    app.keys("cmd-y");
+    assert!(app.calls().is_empty(), "뜨자마자 눌린 키는 무시한다");
+    app.wait(500);
+    app.keys("enter");
+    assert!(app.calls().is_empty(), "Enter로는 허용되지 않는다");
+    app.keys("cmd-y");
+    app.ask(0, "r2", None);
+    app.wait(500);
+    app.keys("cmd-shift-y");
+    assert_eq!(app.calls(), ["0 answer r1 true", "0 answer r2 false"]);
+}
+
+#[gpui::test]
+async fn risky_approval_needs_the_word(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.ask(0, "r", Some("rm"));
+    app.wait(500);
+    app.keys("cmd-y");
+    assert!(app.calls().is_empty());
+    app.text("rm");
+    app.keys("cmd-y");
+    assert_eq!(app.calls(), ["0 answer r true"]);
+}
+
+#[gpui::test]
+async fn link_passes_results_until_disconnected(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("받는일", "claude:b");
+    app.begin("주는일", "claude:a");
+    let link = |app: &mut App| {
+        app.keys("cmd-l");
+        app.text("받는일");
+        app.keys("enter");
+    };
+    link(&mut app);
+    app.event(1, Update::Text("결과 42".into()));
+    app.event(1, Update::Idle);
+    let calls = app.calls();
+    assert!(calls.len() == 1 && calls[0].starts_with("0 send") && calls[0].contains("결과 42"));
+
+    // 되돌아오는 연결은 만들지 않는다. 지금은 받는 세션이 선택돼 있다.
+    app.keys("cmd-l");
+    app.text("주는일");
+    app.keys("enter");
+    assert!(app.warning().contains("되돌아오는"), "{}", app.warning());
+    app.keys("escape escape");
+
+    app.text("주는일");
+    app.keys("escape escape escape");
+    app.text("주는일");
+    app.keys("escape");
+    assert_eq!(app.selected(), "claude:a");
+    link(&mut app);
+    app.event(1, Update::Text("결과 43".into()));
+    app.event(1, Update::Idle);
+    assert!(app.calls().is_empty(), "해제한 뒤에는 넘기지 않는다");
+}
+
+#[gpui::test]
+async fn interrupted_work_is_not_passed_on(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("받는일", "claude:b");
+    app.begin("주는일", "claude:a");
+    app.keys("cmd-l");
+    app.text("받는일");
+    app.keys("enter escape escape escape");
+    app.text("주는일");
+    app.keys("escape cmd-.");
+    app.event(1, Update::Text("하다 만 답".into()));
+    app.event(1, Update::Idle);
+    assert_eq!(app.calls(), ["1 interrupt"]);
+}
+
+#[gpui::test]
+async fn external_session_ends_only_after_confirmation(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    assert_eq!(app.selected(), "codex:ext");
+    app.keys("cmd-e");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+    app.keys("escape");
+    assert!(app.jobs().is_empty());
+    app.keys("cmd-e enter");
+    let end = Job::End {
+        address: "codex:ext".into(),
+        pid: Some(77),
+    };
+    assert_eq!(app.jobs(), [end]);
+}
+
+#[gpui::test]
+async fn delete_needs_the_word(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.keys("cmd-backspace enter");
+    assert!(app.jobs().is_empty() && app.calls().is_empty());
+    app.text("삭제");
+    app.keys("enter");
+    assert_eq!(app.calls(), ["0 close"]);
+    let delete = Job::Delete {
+        address: "claude:a".into(),
+    };
+    assert_eq!(app.jobs(), [delete]);
+}
+
+#[gpui::test]
+async fn external_session_is_taken_over(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.keys("enter");
+    app.text("이어서 해줘");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+    assert!(app.log.lock().unwrap().specs.is_empty());
+    app.keys("enter");
+    assert!(matches!(
+        app.jobs()[..],
+        [Job::CheckResume { .. }, Job::End { .. }]
+    ));
+    let spec = app.log.lock().unwrap().specs[0].clone();
+    assert_eq!(spec.resume.as_deref(), Some("ext"));
+    assert_eq!(spec.prompt, "이어서 해줘");
+}
+
+#[gpui::test]
+async fn failed_end_does_not_start_a_second_copy(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.log.lock().unwrap().fail = true;
+    app.keys("enter");
+    app.text("이어서");
+    app.keys("enter enter");
+    assert!(app.log.lock().unwrap().specs.is_empty());
+    assert!(app.warning().contains("실패함"));
+}
+
+#[gpui::test]
+async fn quitting_warns_about_running_work(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    let quit = |app: &mut App| app.view.update(&mut app.cx, |v, cx| v.may_quit(cx));
+    assert!(!quit(&mut app));
+    assert!(quit(&mut app));
+    app.event(0, Update::Idle);
+    app.keys("escape");
+    assert!(quit(&mut app), "쉬는 세션만 있으면 묻지 않는다");
+}
+
+#[gpui::test]
+async fn mouse_reaches_every_command(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    // 첫 노드 위를 오른쪽 클릭하면 그 세션의 명령 목록이 뜬다.
+    let node = gpui::point(gpui::px(60.0), gpui::px(84.0));
+    app.cx
+        .simulate_mouse_down(node, MouseButton::Right, Modifiers::default());
+    app.cx.run_until_parked();
+    assert_eq!(app.purpose(), Purpose::Command);
+    app.text("세션 끝내기");
+    let size = app.cx.update(|window, _| window.viewport_size());
+    // 목록은 입력줄 바로 위에 있다.
+    let row = gpui::point(gpui::px(60.0), size.height - gpui::px(100.0));
+    app.cx.simulate_click(row, Modifiers::default());
+    app.cx.run_until_parked();
+    assert_eq!(app.purpose(), Purpose::Confirm);
+}
+
+#[gpui::test]
+async fn finished_answer_is_not_completion(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let session = app.begin("작업", "claude:a");
+    assert_eq!(app.progress("claude:a"), Progress::Working);
+    app.event(session, Update::Text("모두 완료했습니다".into()));
+    app.event(session, Update::Idle);
+    assert_eq!(app.progress("claude:a"), Progress::Answered);
+    assert!(app.log.lock().unwrap().checks.is_empty());
+}
+
+#[gpui::test]
+async fn completion_is_decided_by_the_command_and_repeated(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let session = app.begin("작업", "claude:a");
+    app.event(session, Update::Idle);
+    app.log.lock().unwrap().code = 1;
+    app.keys("cmd-t");
+    assert_eq!(app.purpose(), Purpose::Check);
+    app.text("make check");
+    app.keys("enter");
+    assert_eq!(app.log.lock().unwrap().checks, ["make check"]);
+    assert_eq!(app.progress("claude:a"), Progress::Failed);
+
+    app.log.lock().unwrap().code = 0;
+    app.text("고쳐줘");
+    app.keys("enter");
+    app.event(session, Update::Working);
+    assert_eq!(app.progress("claude:a"), Progress::Working);
+    app.event(session, Update::Idle);
+    assert_eq!(
+        app.log.lock().unwrap().checks.len(),
+        2,
+        "끝날 때마다 다시 확인"
+    );
+    assert_eq!(app.progress("claude:a"), Progress::Passed);
+}
+
+#[gpui::test]
+async fn stopped_answer_is_not_checked(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let session = app.begin("작업", "claude:a");
+    app.keys("cmd-.");
+    app.event(session, Update::Idle);
+    assert_eq!(app.progress("claude:a"), Progress::Other);
+}
+
+#[gpui::test]
+async fn external_session_shows_its_past_and_keeps_it(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.view.update(&mut app.cx, |view, cx| {
+        view.set_facts(vec![external("claude:solo", 5)], cx)
+    });
+    app.keys("down enter");
+    assert_eq!(app.selected(), "claude:solo");
+    let past = Line::You("claude:solo의 지난 질문".into());
+    assert_eq!(app.chat(), std::slice::from_ref(&past));
+    app.text("이어서");
+    app.keys("enter");
+    if app.purpose() == Purpose::Confirm {
+        app.keys("enter");
+    }
+    assert_eq!(app.chat(), [past, Line::You("이어서".into())]);
+}
+
+#[gpui::test]
+async fn context_usage_reaches_the_screen(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let session = app.begin("작업", "claude:a");
+    let usage = Usage {
+        used: 300,
+        size: Some(400),
+        assumed: false,
+    };
+    app.event(session, Update::Usage(usage));
+    let shown = app.view.read_with(&app.cx, |v, _| {
+        let node = v.node("claude:a").unwrap();
+        v.vital(node).usage.unwrap().percent()
+    });
+    assert_eq!(shown, Some(75));
+}
+
+fn idle(address: &str, pid: u32) -> Fact {
+    let mut fact = external(address, pid);
+    if let Fact::Node { state, .. } = &mut fact {
+        *state = "idle".into();
+    }
+    fact
+}
+
+#[gpui::test]
+async fn cleanup_ends_only_sessions_nobody_needs(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let link = |from: &str, to: &str| Fact::Link {
+        id: format!("{from}{to}"),
+        from: from.into(),
+        to: to.into(),
+        kind: LinkKind::Spawned,
+        certainty: Certainty::Confirmed,
+        evidence: String::new(),
+        at: None,
+    };
+    let facts = vec![
+        idle("claude:done", 1),
+        idle("claude:lead", 2),
+        external("codex:worker", 3),
+        link("claude:lead", "codex:worker"),
+        idle("codex:half", 4),
+        external("codex:busyhalf", 4),
+        idle("agy:later", 5),
+    ];
+    app.view
+        .update(&mut app.cx, |view, cx| view.set_facts(facts.clone(), cx));
+    app.keys("cmd-shift-e");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+    assert!(app.jobs().is_empty(), "확인 전에는 끝내지 않는다");
+    // 목록을 읽는 사이 다시 일을 시작했다.
+    let mut facts = facts;
+    facts[6] = external("agy:later", 5);
+    app.view
+        .update(&mut app.cx, |view, cx| view.set_facts(facts, cx));
+    app.keys("enter");
+    let end = Job::End {
+        address: "claude:done".into(),
+        pid: Some(1),
+    };
+    assert_eq!(app.jobs(), [end]);
+}
+
+#[gpui::test]
+async fn cleanup_starts_with_verified_sessions(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.view.update(&mut app.cx, |view, cx| {
+        view.set_facts(vec![idle("claude:rest", 1)], cx)
+    });
+    let session = app.begin("작업", "claude:a");
+    app.event(session, Update::Idle);
+    app.keys("cmd-t");
+    app.text("make check");
+    app.keys("enter");
+    app.keys("cmd-shift-e enter");
+    assert!(app.jobs().is_empty(), "쉬는 세션은 건드리지 않는다");
+    assert!(app.calls().iter().any(|c| c.ends_with("close")));
+
+    let session = app.begin("작업", "claude:b");
+    app.event(session, Update::Idle);
+    app.keys("cmd-t");
+    app.text("make check");
+    app.keys("enter");
+    app.keys("cmd-shift-e tab enter");
+    assert_eq!(app.jobs().len(), 1, "tab으로 쉬는 세션까지 넓힌다");
+}
+
+fn usage(used: u64) -> Update {
+    Update::Usage(Usage {
+        used,
+        size: Some(100),
+        assumed: false,
+    })
+}
+
+#[gpui::test]
+async fn full_session_hands_over_to_a_new_one(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let old = app.begin("작업", "claude:old");
+    app.event(old, usage(85));
+    app.event(old, Update::Idle);
+    app.calls();
+    app.text("다음 일");
+    app.keys("enter");
+    let calls = app.calls();
+    assert!(calls[0].contains("인계 메모"), "메모부터 받는다");
+    assert_eq!(app.log.lock().unwrap().specs.len(), 1);
+
+    app.event(old, Update::Text("남은 일은 둘".into()));
+    app.event(old, Update::Idle);
+    {
+        let log = app.log.lock().unwrap();
+        let spec = &log.specs[1];
+        assert!(spec.prompt.starts_with("다음 일") && spec.prompt.contains("남은 일은 둘"));
+        assert_eq!(spec.resume, None);
+    }
+    assert!(
+        app.calls().iter().any(|c| c == "0 close"),
+        "옛 세션을 끝낸다"
+    );
+    app.event(
+        1,
+        Update::Started {
+            address: "claude:new".into(),
+            model: None,
+        },
+    );
+    assert_eq!(app.selected(), "claude:new");
+    assert!(
+        app.chat().contains(&Line::You("작업".into())),
+        "지난 대화를 이어 보여준다"
+    );
+}
+
+#[gpui::test]
+async fn missing_memo_keeps_the_old_session(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let old = app.begin("작업", "claude:old");
+    app.event(old, usage(85));
+    app.event(old, Update::Idle);
+    app.text("다음 일");
+    app.keys("enter");
+    app.calls();
+    app.event(old, Update::Error("한도 초과".into()));
+    app.event(old, Update::Idle);
+    assert_eq!(app.calls(), ["0 send 다음 일"]);
+    assert_eq!(app.log.lock().unwrap().specs.len(), 1);
+}
+
+#[gpui::test]
+async fn settings_can_keep_the_full_session(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.keys("cmd-,");
+    assert_eq!(app.purpose(), Purpose::Settings);
+    app.keys("down down right escape");
+    let old = app.begin("작업", "claude:old");
+    app.event(old, usage(95));
+    app.event(old, Update::Idle);
+    app.calls();
+    app.text("다음 일");
+    app.keys("enter");
+    assert_eq!(app.calls(), ["0 send 다음 일"]);
+}
+
+#[gpui::test]
+async fn default_model_and_disconnect_apply_to_new_work(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    // 자동 다음은 opus, 그다음은 sonnet이다.
+    app.keys("cmd-, right right down right escape");
+    app.begin("작업", "claude:a");
+    {
+        let log = app.log.lock().unwrap();
+        assert_eq!(log.specs[0].model.as_deref(), Some("sonnet"));
+        assert_eq!(log.specs[0].effort.as_deref(), Some("high"));
+    }
+    app.view.read_with(&app.cx, |v, _| {
+        assert!(v.node("codex:ext").is_some());
+    });
+    app.keys("escape escape cmd-, down down down down down right");
+    app.view.read_with(&app.cx, |v, _| {
+        assert!(v.node("codex:ext").is_none(), "해제한 구독의 세션은 숨긴다");
+    });
+    app.keys("up right escape cmd-n");
+    app.text("다른 일");
+    app.keys("enter");
+    assert!(app.warning().contains("연결된 구독이 없음"));
+}
+
+#[gpui::test]
+async fn stopping_the_memo_keeps_the_session_and_says_so(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let old = app.begin("작업", "claude:old");
+    app.event(old, usage(85));
+    app.event(old, Update::Idle);
+    app.text("다음 일");
+    app.keys("enter cmd-.");
+    app.event(old, Update::Text("쓰다 만 메모".into()));
+    app.event(old, Update::Idle);
+    assert!(app.warning().contains("보내지 않음"));
+    assert_eq!(app.log.lock().unwrap().specs.len(), 1);
+    assert_eq!(app.selected(), "claude:old");
+}

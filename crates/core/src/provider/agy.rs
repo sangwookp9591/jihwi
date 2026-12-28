@@ -26,6 +26,7 @@ struct Summary {
     waiting: bool,
     parent: String,
     spawner: String,
+    folder: Option<String>,
 }
 
 pub(crate) fn sessions(home: &Path, procs: &Procs) -> Result<Vec<Fact>> {
@@ -75,7 +76,8 @@ fn read_summaries(path: &Path) -> Result<Vec<Summary>> {
         .context("agy 대화 목록을 열 수 없음")?;
     db.busy_timeout(Duration::from_secs(2))?;
     let mut query = db.prepare(
-        "SELECT conversation_id, title, status, has_waiting_steps, parent_conversation_id, spawner_conversation_id
+        "SELECT conversation_id, title, status, has_waiting_steps, parent_conversation_id, spawner_conversation_id,
+                workspace_uris
          FROM conversation_summaries",
     )?;
     let rows = query.query_map([], |r| {
@@ -86,9 +88,36 @@ fn read_summaries(path: &Path) -> Result<Vec<Summary>> {
             waiting: r.get(3)?,
             parent: r.get(4)?,
             spawner: r.get(5)?,
+            folder: r
+                .get::<_, Option<String>>(6)?
+                .and_then(|uris| first_folder(&uris)),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// `["file:///Users/me/%EC%95%B1"]`에서 첫 폴더
+pub fn first_folder(uris: &str) -> Option<String> {
+    let uris: Vec<String> = serde_json::from_str(uris).ok()?;
+    let path = uris.first()?.strip_prefix("file://")?.as_bytes().to_vec();
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut at = 0;
+    while at < path.len() {
+        let hex = path
+            .get(at + 1..at + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(byte) if path[at] == b'%' => {
+                bytes.push(byte);
+                at += 3;
+            }
+            _ => {
+                bytes.push(path[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn facts(
@@ -106,7 +135,7 @@ fn facts(
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| id.clone()),
             state: summary.map_or("open", state).into(),
-            cwd: None,
+            cwd: summary.and_then(|s| s.folder.clone()),
             pid: Some(*pid),
             model: None,
         });

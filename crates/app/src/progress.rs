@@ -1,0 +1,221 @@
+//! 세션이 어디까지 왔는지. 모델의 말과 앱이 직접 확인한 결과를 구분한다.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use anyhow::Result;
+use gpui::{Context, prelude::*};
+use jihwi_core::{
+    graph::Node,
+    transcript::{Usage, Vital},
+    verify::{self, Outcome},
+};
+
+use crate::{
+    theme::{Tone, state_label, tone},
+    view::Jihwi,
+};
+
+pub type RunCheck =
+    Arc<dyn Fn(&str, &std::path::Path, &AtomicBool) -> Result<Outcome> + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub enum CheckState {
+    Running(Arc<AtomicBool>),
+    Done(Outcome),
+    /// 실행하지 못했거나 멈춤
+    Broken(String),
+    /// 확인한 뒤에 세션이 다시 일을 했다.
+    Stale,
+}
+
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub command: String,
+    pub cwd: PathBuf,
+    pub state: CheckState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    Waiting,
+    Working,
+    /// 답은 했지만 앱이 확인하지 않았다.
+    Answered,
+    Checking,
+    Passed,
+    Failed,
+    Other,
+}
+
+impl Jihwi {
+    pub fn progress(&self, node: &Node) -> Progress {
+        match tone(&node.state) {
+            Tone::Attention => return Progress::Waiting,
+            Tone::Active => return Progress::Working,
+            _ => {}
+        }
+        match self.checks.get(&node.address).map(|c| &c.state) {
+            Some(CheckState::Running(_)) => Progress::Checking,
+            Some(CheckState::Done(outcome)) if outcome.passed() => Progress::Passed,
+            Some(CheckState::Done(_) | CheckState::Broken(_)) => Progress::Failed,
+            _ if self.answered.contains(&node.address) => Progress::Answered,
+            _ => Progress::Other,
+        }
+    }
+
+    pub fn progress_of(&self, address: &str) -> Option<Progress> {
+        self.node(address).map(|n| self.progress(n))
+    }
+
+    pub fn node(&self, address: &str) -> Option<&Node> {
+        let mut nodes = self.layout.nodes.iter().map(|n| &n.node);
+        nodes.find(|n| n.address == address)
+    }
+
+    pub fn progress_label<'a>(&self, node: &'a Node) -> &'a str {
+        match self.progress(node) {
+            Progress::Working if node.state == "active?" => state_label(&node.state),
+            Progress::Working => "작업 중",
+            Progress::Answered => "응답 끝남, 확인 전",
+            Progress::Checking => "완료 확인 중",
+            Progress::Passed => "완료 확인됨",
+            Progress::Failed => "완료 확인 실패",
+            Progress::Waiting | Progress::Other => state_label(&node.state),
+        }
+    }
+
+    /// 직접 띄운 세션은 프로토콜이 알려준 값을, 나머지는 기록에서 읽은 값을 쓴다.
+    pub fn vital(&self, node: &Node) -> Vital {
+        let mut vital = self.vitals.get(&node.address).cloned().unwrap_or_default();
+        if let Some(record) = self.record(&node.address) {
+            vital.usage = record.usage.or(vital.usage);
+            vital.model = record
+                .model
+                .clone()
+                .or(vital.model)
+                .or(record.spec.model.clone());
+            vital.effort = record.spec.effort.clone().or(vital.effort);
+        }
+        vital.model = vital.model.or(node.model.clone());
+        vital
+    }
+
+    /// 상태가 바뀐 세션을 찾아 응답이 끝났음을 남기고, 정해 둔 확인을 다시 실행한다.
+    pub(crate) fn note_progress(&mut self, before: &[(String, String)], cx: &mut Context<Self>) {
+        let mut again = Vec::new();
+        for placed in &self.layout.nodes {
+            let node = &placed.node;
+            let active = matches!(tone(&node.state), Tone::Active | Tone::Attention);
+            if active {
+                self.answered.remove(&node.address);
+                if let Some(check) = self.checks.get_mut(&node.address) {
+                    if let CheckState::Running(stop) = &check.state {
+                        stop.store(true, Ordering::Release);
+                    }
+                    check.state = CheckState::Stale;
+                }
+                continue;
+            }
+            let was_active = before.iter().any(|(address, state)| {
+                *address == node.address && matches!(tone(state), Tone::Active | Tone::Attention)
+            });
+            if was_active && node.state == "idle" && !self.was_interrupted(&node.address) {
+                self.answered.insert(node.address.clone());
+                again.push(node.address.clone());
+            }
+        }
+        for address in again {
+            self.run_check(&address, cx);
+        }
+    }
+
+    pub(crate) fn set_check(&mut self, address: &str, command: &str, cwd: PathBuf) {
+        self.checks.insert(
+            address.to_owned(),
+            Check {
+                command: command.to_owned(),
+                cwd,
+                state: CheckState::Stale,
+            },
+        );
+    }
+
+    pub(crate) fn run_check(&mut self, address: &str, cx: &mut Context<Self>) {
+        let Some(check) = self.checks.get_mut(address) else {
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        if let CheckState::Running(old) = &check.state {
+            old.store(true, Ordering::Release);
+        }
+        check.state = CheckState::Running(stop.clone());
+        let (command, cwd) = (check.command.clone(), check.cwd.clone());
+        let (run, address, mine) = (self.run.clone(), address.to_owned(), stop.clone());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { run(&command, &cwd, &stop) })
+                .await;
+            this.update(cx, |this, cx| {
+                // 그사이 다시 실행했거나 세션이 다시 일을 시작했으면 옛 결과다.
+                if let Some(check) = this.checks.get_mut(&address)
+                    && matches!(&check.state, CheckState::Running(now) if Arc::ptr_eq(now, &mine))
+                {
+                    check.state = match result {
+                        Ok(outcome) => CheckState::Done(outcome),
+                        Err(e) => CheckState::Broken(format!("{e:#}")),
+                    };
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn stop_check(&mut self) -> bool {
+        let check = self.selected.as_ref().and_then(|a| self.checks.get(a));
+        if let Some(CheckState::Running(stop)) = check.map(|c| &c.state) {
+            stop.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+}
+
+pub(crate) fn default_run() -> RunCheck {
+    Arc::new(verify::run)
+}
+
+/// `claude-opus-5-6`은 아이콘으로 회사를 알 수 있으므로 `opus-5-6`만 적는다.
+pub fn short_model(model: &str) -> &str {
+    model.strip_prefix("claude-").unwrap_or(model)
+}
+
+pub fn tokens(count: u64) -> String {
+    match count {
+        ..1000 => count.to_string(),
+        1000..1_000_000 => format!("{}k", count / 1000),
+        _ => format!("{:.1}M", count as f64 / 1e6),
+    }
+}
+
+pub fn usage_text(usage: Usage) -> String {
+    let used = tokens(usage.used);
+    match usage.size {
+        Some(size) => {
+            let note = if usage.assumed {
+                ", 한도는 기본값"
+            } else {
+                ""
+            };
+            format!("{used} / {}{note}", tokens(size))
+        }
+        None => format!("{used} 토큰, 한도 모름"),
+    }
+}

@@ -31,14 +31,24 @@ macro_rules! commands {
 
 commands! {
     Open "enter" "자세히" Jihwi::can_open;
+    NewWork "cmd-n" "새 작업" Jihwi::browsing;
+    Approve "cmd-y" "허용" Jihwi::can_answer;
+    Deny "cmd-shift-y" "거부" Jihwi::can_answer;
+    Interrupt "cmd-." "하던 일 멈추기" Jihwi::can_interrupt;
+    Verify "cmd-t" "완료 확인" Jihwi::can_verify;
+    Connect "cmd-l" "결과를 넘길 세션 연결/해제" Jihwi::can_connect;
+    Finish "cmd-e" "세션 끝내기" Jihwi::can_finish;
+    CleanUp "cmd-shift-e" "끝난 세션 모두 정리" Jihwi::can_clean_up;
+    Delete "cmd-backspace" "대화 기록까지 지우기" Jihwi::can_delete;
     NextAttention "tab" "답을 기다리는 세션으로" Jihwi::has_attention;
     Dismiss "escape" "닫기" Jihwi::can_dismiss;
     MoveUp "up" "위로" Jihwi::has_nodes;
     MoveDown "down" "아래로" Jihwi::has_nodes;
     MoveLeft "left" "띄운 쪽으로" Jihwi::can_move_sideways;
     MoveRight "right" "띄운 세션으로" Jihwi::can_move_sideways;
+    OpenSettings "cmd-," "설정" Jihwi::browsing;
     ShowCommands "cmd-k" "모든 명령" |_| true;
-    Quit "cmd-q" "끝내기" |_| true;
+    Quit "cmd-q" "Jihwi 끝내기" |_| true;
 }
 
 pub fn bind(cx: &mut App) {
@@ -55,6 +65,15 @@ pub fn key_label(key: &str) -> String {
         .replace("right", "→")
         .replace("enter", "↩")
         .replace("escape", "esc")
-        .replace("⌘k", "⌘K")
-        .replace("⌘q", "⌘Q")
+        .replace("shift-", "⇧")
+        .replace("backspace", "⌫")
+        .chars()
+        .map(|c| {
+            if key.starts_with("cmd-") {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect()
 }

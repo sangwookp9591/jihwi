@@ -129,7 +129,10 @@ fn parents(graph: &Graph, visible: &HashSet<NodeIndex>) -> HashMap<NodeIndex, No
     for node in order {
         let mut candidates: Vec<_> = graph
             .edges_directed(node, Direction::Incoming)
-            .filter(|e| e.weight().kind != LinkKind::Messaged && visible.contains(&e.source()))
+            .filter(|e| {
+                matches!(e.weight().kind, LinkKind::Spawned | LinkKind::Coordinates)
+                    && visible.contains(&e.source())
+            })
             .map(|e| {
                 let w = e.weight();
                 let source = e.source();

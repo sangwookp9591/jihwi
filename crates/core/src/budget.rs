@@ -1,4 +1,4 @@
-//! 구독 한도를 예산 상태로 바꾼다. 기준은 model-routing 스킬의 plans.md 4절을 따른다.
+//! 구독 한도를 예산 상태로 바꾼다. 지금 속도로 쓰면 초기화될 때까지 버티는지로 정한다.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Window {
@@ -42,40 +42,60 @@ impl Budget {
         if self.reached {
             return BudgetState::Exhausted;
         }
-        self.windows
-            .iter()
-            .map(|w| w.state(now))
-            .max()
-            .unwrap_or(BudgetState::Unknown)
+        self.tightest(now)
+            .map_or(BudgetState::Unknown, |w| w.state(now))
+    }
+
+    /// 상태를 정한 창
+    pub fn tightest(&self, now: i64) -> Option<&Window> {
+        let rank = |w: &Window| (w.state(now), w.pace(now).unwrap_or_default());
+        self.windows.iter().max_by(|a, b| {
+            let (a, b) = (rank(a), rank(b));
+            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+        })
     }
 }
 
 impl Window {
     fn state(&self, now: i64) -> BudgetState {
         let used = self.used_percent;
-        let pace = self.pace(now);
         if used >= 100.0 {
-            BudgetState::Exhausted
-        } else if used >= 80.0 || (used >= 30.0 && pace > 1.5) {
-            BudgetState::Low
-        } else if used >= 50.0 || pace > 1.0 {
-            BudgetState::Normal
-        } else {
-            BudgetState::Ample
+            return BudgetState::Exhausted;
+        }
+        match self.pace(now) {
+            // 창이 막 열렸을 때는 조금만 써도 빨라 보이므로 30%를 쓰기 전에는 부족으로 보지 않는다.
+            Some(pace) if pace > 1.0 && used >= 30.0 => BudgetState::Low,
+            Some(pace) if pace > 0.8 => BudgetState::Normal,
+            Some(_) => BudgetState::Ample,
+            None if used >= 80.0 => BudgetState::Low,
+            None if used >= 50.0 => BudgetState::Normal,
+            None => BudgetState::Ample,
         }
     }
 
-    /// 사용률을 창에서 지난 시간의 비율로 나눈 값. 1보다 크면 창이 끝나기 전에 바닥난다.
-    fn pace(&self, now: i64) -> f64 {
-        let Some(resets_at) = self.resets_at else {
-            return 0.0;
-        };
+    /// 사용률을 창에서 지난 시간의 비율로 나눈 값. 1보다 크면 초기화 전에 바닥난다.
+    fn pace(&self, now: i64) -> Option<f64> {
         let length = (self.minutes * 60) as f64;
-        let elapsed = 1.0 - (resets_at - now) as f64 / length;
-        if self.used_percent <= 0.0 {
-            0.0
-        } else {
-            self.used_percent / 100.0 / elapsed.clamp(0.001, 1.0)
-        }
+        let elapsed = 1.0 - (self.resets_at? - now) as f64 / length;
+        Some(self.used_percent / 100.0 / elapsed.clamp(0.001, 1.0))
+    }
+
+    /// `주간 65% 씀, 초기화까지 2일 남음`. 하루가 안 남으면 시간이나 분으로 적는다.
+    pub fn describe(&self, now: i64) -> String {
+        let name = match self.minutes {
+            10_080 => "주간".to_owned(),
+            minutes => format!("{}시간", minutes / 60),
+        };
+        let used = format!("{name} {:.0}% 씀", self.used_percent);
+        let Some(left) = self.resets_at.map(|reset| reset - now) else {
+            return used;
+        };
+        let left = match left {
+            ..60 => return format!("{used}, 곧 초기화"),
+            60..3_600 => format!("{}분", left / 60),
+            3_600..86_400 => format!("{}시간", left / 3_600),
+            _ => format!("{}일", left / 86_400),
+        };
+        format!("{used}, 초기화까지 {left} 남음")
     }
 }

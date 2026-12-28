@@ -2,13 +2,9 @@ use std::collections::HashSet;
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use jihwi_app::{command, view::Jihwi};
-use jihwi_core::{
-    graph,
-    layout::{Layout, layout},
-    model::{Certainty, Fact, LinkKind},
-};
+use jihwi_core::model::{Certainty, Fact, LinkKind};
 
-fn sample() -> Layout {
+fn sample() -> Vec<Fact> {
     let node = |address: &str, agent: &str, state: &str| Fact::Node {
         address: address.into(),
         agent: agent.into(),
@@ -27,14 +23,14 @@ fn sample() -> Layout {
         evidence: String::new(),
         at: None,
     };
-    layout(&graph::build(&[
+    vec![
         node("lead", "claude", "busy"),
         node("w1", "claude", "idle"),
         node("w2", "codex", "waiting"),
         node("지휘자", "agy", "idle"),
         link("lead", "w1"),
         link("lead", "w2"),
-    ]))
+    ]
 }
 
 async fn open(cx: &mut TestAppContext) -> (Entity<Jihwi>, VisualTestContext) {
@@ -49,7 +45,7 @@ async fn open(cx: &mut TestAppContext) -> (Entity<Jihwi>, VisualTestContext) {
         .unwrap();
     let view = window.root(cx).unwrap();
     let mut cx = VisualTestContext::from_window(window.into(), cx);
-    view.update(&mut cx, |view, cx| view.set_layout(sample(), cx));
+    view.update(&mut cx, |view, cx| view.set_facts(sample(), cx));
     cx.run_until_parked();
     (view, cx)
 }
@@ -113,7 +109,7 @@ async fn command_list_filters_and_runs(cx: &mut TestAppContext) {
 async fn selection_survives_refresh(cx: &mut TestAppContext) {
     let (view, mut cx) = open(cx).await;
     cx.simulate_keystrokes("tab");
-    view.update(&mut cx, |view, cx| view.set_layout(sample(), cx));
+    view.update(&mut cx, |view, cx| view.set_facts(sample(), cx));
     cx.run_until_parked();
     assert_eq!(selected(&view, &mut cx), "w2");
 }

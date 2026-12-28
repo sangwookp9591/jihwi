@@ -1,6 +1,12 @@
 pub mod budget;
+pub mod control;
 pub mod graph;
 pub mod layout;
 pub mod model;
 pub mod provider;
+pub mod routing;
+pub mod session;
+pub mod settings;
 pub mod store;
+pub mod transcript;
+pub mod verify;

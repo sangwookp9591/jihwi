@@ -307,9 +307,15 @@ impl TextInput {
     }
 
     /// 그리기 직전에 부모가 부르므로 다시 그리기를 요청하지 않는다.
-    pub fn dress(&mut self, placeholder: &'static str, theme: Theme) {
+    pub fn dress(&mut self, placeholder: String, theme: Theme) {
         self.placeholder = placeholder.into();
         self.theme = theme;
+    }
+
+    pub fn set_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+        self.clear(window, cx);
+        self.content = text.to_owned().into();
+        self.selected_range = text.len()..text.len();
     }
 
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {

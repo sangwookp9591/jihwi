@@ -16,8 +16,8 @@ use petgraph::visit::{EdgeRef, IntoEdgeReferences};
 fn main() -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME이 없음")?);
     let started = Instant::now();
-    let budgets = std::thread::spawn(provider::budgets);
-    let batches = provider::scan(&home, true)?;
+    let budgets = std::thread::spawn(|| provider::budgets(&[]));
+    let batches = provider::scan(&home, true, &[])?;
     let mut store = Store::open(&home.join("Library/Application Support/jihwi/events.sqlite"))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
 
@@ -35,7 +35,8 @@ fn main() -> Result<()> {
     }
 
     println!("\n예산");
-    for (name, budgets) in budgets.join().unwrap_or_default() {
+    for (provider, budgets) in budgets.join().unwrap_or_default() {
+        let name = provider.name();
         match budgets {
             Ok(budgets) => {
                 for b in budgets {
@@ -105,6 +106,7 @@ fn main() -> Result<()> {
             LinkKind::Spawned => "띄움",
             LinkKind::Messaged => "메시지",
             LinkKind::Coordinates => "조정",
+            LinkKind::Relays => "연결",
         };
         println!(
             "  {} {line}{kind}×{}{line}▶ {}   [{}]{}",

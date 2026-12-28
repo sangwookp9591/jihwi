@@ -5,6 +5,8 @@ pub enum LinkKind {
     Spawned,
     Messaged,
     Coordinates,
+    /// Jihwi에서 사람이 만든 연결. 한쪽의 결과를 다른 쪽에 넘긴다.
+    Relays,
 }
 
 /// 화면의 실선(Confirmed)과 점선(Inferred)을 결정한다.

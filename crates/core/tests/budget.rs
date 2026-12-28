@@ -25,18 +25,27 @@ fn state(windows: Vec<Window>) -> jihwi_core::budget::BudgetState {
 }
 
 #[test]
-fn thresholds_follow_the_routing_rules() {
-    assert_eq!(state(vec![window(49.0, 0.6)]), Ample);
-    assert_eq!(state(vec![window(50.0, 0.9)]), Normal);
+fn state_depends_on_lasting_until_the_reset() {
+    assert_eq!(state(vec![window(50.0, 0.9)]), Ample);
+    assert_eq!(state(vec![window(49.0, 0.6)]), Normal);
     assert_eq!(state(vec![window(20.0, 0.1)]), Normal); // 적게 썼지만 속도가 빠르다
     assert_eq!(state(vec![window(30.0, 0.1)]), Low);
-    assert_eq!(state(vec![window(80.0, 0.9)]), Low);
+    assert_eq!(
+        state(vec![window(85.0, 0.9)]),
+        Normal,
+        "곧 초기화되면 버틴다"
+    );
+    assert_eq!(
+        state(vec![window(85.0, 0.5)]),
+        Low,
+        "초기화가 멀면 모자란다"
+    );
     assert_eq!(state(vec![window(100.0, 0.9)]), Exhausted);
 }
 
 #[test]
 fn worst_window_wins_and_missing_limits_are_unknown() {
-    assert_eq!(state(vec![window(5.0, 0.5), window(85.0, 0.9)]), Low);
+    assert_eq!(state(vec![window(5.0, 0.5), window(85.0, 0.7)]), Low);
     assert_eq!(state(vec![]), Unknown);
     assert_eq!(
         Budget {
@@ -129,4 +138,22 @@ fn claude_limits_are_parsed_across_the_new_year() {
         ("Fable", None)
     );
     assert!(claude::parse_budgets("형식이 바뀐 글", now).is_err());
+}
+
+#[test]
+fn time_left_until_reset_is_written_out() {
+    let at = |t: &str| t.parse::<jiff::Timestamp>().unwrap().as_second();
+    let window = Window {
+        used_percent: 64.6,
+        minutes: WEEK,
+        resets_at: Some(at("2027-01-02T07:00:00Z")),
+    };
+    let text = window.describe(at("2026-12-31T03:00:00Z"));
+    assert_eq!(text, "주간 65% 씀, 초기화까지 2일 남음");
+    let text = window.describe(at("2027-01-02T01:00:00Z"));
+    assert_eq!(text, "주간 65% 씀, 초기화까지 6시간 남음");
+    let text = window.describe(at("2027-01-02T06:40:00Z"));
+    assert_eq!(text, "주간 65% 씀, 초기화까지 20분 남음");
+    let text = window.describe(at("2027-01-02T07:00:00Z"));
+    assert_eq!(text, "주간 65% 씀, 곧 초기화");
 }

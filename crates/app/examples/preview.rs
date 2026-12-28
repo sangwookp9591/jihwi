@@ -2,19 +2,29 @@
 //!
 //! `cargo run --release -p jihwi-app --example preview -- <저장할 폴더>`
 
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use gpui::{AppContext, HeadlessAppContext, WindowHandle, px, size};
 use jihwi_app::{
-    command::{self, MoveRight, Open, ShowCommands},
+    command::{
+        self, CleanUp, Delete, Dismiss, MoveRight, NewWork, Open, OpenSettings, ShowCommands,
+        Verify,
+    },
+    icons,
     theme::{DARK, LIGHT, Theme},
     view::{BudgetLine, Jihwi},
+    work::Sink,
 };
 use jihwi_core::{
     budget::BudgetState,
-    graph,
-    layout::layout,
     model::{Certainty, Fact, LinkKind},
+    session::{Agent, Ask, Update},
+    transcript::{Usage, Vital},
+    verify::Outcome,
 };
 
 fn node(address: &str, agent: &str, label: &str, state: &str, cwd: &str) -> Fact {
@@ -24,7 +34,7 @@ fn node(address: &str, agent: &str, label: &str, state: &str, cwd: &str) -> Fact
         label: label.into(),
         state: state.into(),
         cwd: Some(format!("/work/{cwd}")),
-        pid: Some(4242),
+        pid: Some(4242 + address.bytes().map(u32::from).sum::<u32>()),
         model: None,
     }
 }
@@ -52,8 +62,14 @@ fn sample() -> Vec<Fact> {
         node("w2", "codex", "회귀 테스트 작성", "waiting", "shop"),
         node("w3", "agy", "화면 문구 검토", "idle", "shop"),
         node("sub", "claude-sub", "기존 호출부 조사", "active?", "shop"),
-        node("b", "codex", "로그 수집기 성능 개선", "idle", "collector"),
-        node("c", "claude", "문서 사이트 정리", "idle", "docs"),
+        node(
+            "codex:b",
+            "codex",
+            "로그 수집기 성능 개선",
+            "idle",
+            "collector",
+        ),
+        node("claude:c", "claude", "문서 사이트 정리", "idle", "docs"),
         node("d", "agy", "아이콘 후보 비교", "waiting", "brand"),
         link(1, "lead", "run", Coordinates, Confirmed, old),
         link(2, "run", "w1", Spawned, Confirmed, old),
@@ -65,6 +81,18 @@ fn sample() -> Vec<Fact> {
         link(8, "w3", "gone", Messaged, Confirmed, old),
     ]
 }
+
+/// 주소, 모델, effort, 쓴 토큰, 전체 토큰
+const VITALS: [(&str, &str, &str, u64, u64); 8] = [
+    ("lead", "claude-opus-5-6", "high", 212_000, 400_000),
+    ("w1", "claude-sonnet-5-6", "medium", 344_000, 400_000),
+    ("w2", "gpt-6.2-sol", "medium", 91_000, 828_400),
+    ("w3", "gemini-4-neon", "medium", 130_000, 1_048_576),
+    ("sub", "claude-haiku-5-5", "low", 24_000, 400_000),
+    ("codex:b", "gpt-6.3-astra", "high", 610_000, 828_400),
+    ("claude:c", "claude-sonnet-5-6", "low", 58_000, 400_000),
+    ("d", "gemini-helium", "low", 27_000, 1_048_576),
+];
 
 fn large() -> Vec<Fact> {
     let name = |i: usize| format!("s{i:03}");
@@ -105,17 +133,46 @@ fn show(
         cx.new(|cx| {
             let mut view = Jihwi::new(window, cx);
             view.theme = Some(theme);
-            view.set_layout(layout(&graph::build(facts)), cx);
-            let budget = |name: &str, state, used| BudgetLine {
+            // 상표가 든 그림을 저장소에 올리지 않도록 원할 때만 불러온다.
+            if std::env::var_os("JIHWI_PREVIEW_ICONS").is_some() {
+                view.icons = icons::load();
+            }
+            for (address, model, effort, used, size) in VITALS {
+                let vital = Vital {
+                    model: Some(model.into()),
+                    effort: Some(effort.into()),
+                    usage: Some(Usage {
+                        used,
+                        size: Some(size),
+                        assumed: false,
+                    }),
+                    working: None,
+                };
+                view.vitals.insert(address.into(), vital);
+            }
+            view.set_facts(facts.to_vec(), cx);
+            let budget = |name: &str, state, note: &str| BudgetLine {
                 name: name.into(),
                 state,
-                used: Some(used),
+                note: Some(note.into()),
             };
             view.set_budgets(
                 vec![
-                    budget("claude", BudgetState::Normal, 48.0),
-                    budget("codex", BudgetState::Ample, 9.0),
-                    budget("agy", BudgetState::Low, 82.0),
+                    budget(
+                        "claude",
+                        BudgetState::Normal,
+                        "주간 48% 씀, 초기화까지 5일 남음",
+                    ),
+                    budget(
+                        "codex",
+                        BudgetState::Ample,
+                        "주간 9% 씀, 초기화까지 6일 남음",
+                    ),
+                    budget(
+                        "agy",
+                        BudgetState::Low,
+                        "5시간 82% 씀, 초기화까지 2시간 남음",
+                    ),
                 ],
                 cx,
             );
@@ -124,6 +181,128 @@ fn show(
     })?;
     cx.run_until_parked();
     Ok(window)
+}
+
+/// 아무 일도 하지 않는 가짜 CLI로 새 작업, 승인, 확인 화면을 찍는다.
+fn works(
+    cx: &mut HeadlessAppContext,
+    theme: Theme,
+    out: &std::path::Path,
+    name: &str,
+) -> anyhow::Result<()> {
+    let folder = |name: &str| {
+        let path = PathBuf::from("/tmp").join("jihwi-preview").join(name);
+        std::fs::create_dir_all(&path).map(|()| path.display().to_string())
+    };
+    let mut facts = sample();
+    for fact in &mut facts {
+        if let Fact::Node { cwd: Some(cwd), .. } = fact {
+            *cwd = folder(cwd.trim_start_matches("/work/"))?;
+        }
+    }
+    let window = show(cx, &facts, theme)?;
+    let any = window.into();
+    let sink: Arc<Mutex<Option<Sink>>> = Arc::default();
+    let started = sink.clone();
+    window.update(cx, |view, _, _| {
+        view.replace_backend(
+            Box::new(move |_, sink| {
+                *started.lock().unwrap() = Some(sink);
+                Ok(Box::new(Still))
+            }),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| Ok(Vec::new())),
+            Arc::new(|_, _, _| {
+                Ok(Outcome {
+                    code: Some(101),
+                    output: "test refund::duplicate_request ... FAILED\n\nassertion failed: left == right\n  left: 2\n right: 1\n\ntest result: FAILED. 41 passed; 1 failed".into(),
+                })
+            }),
+        );
+    })?;
+    let shot = |cx: &mut HeadlessAppContext, file: &str| {
+        cx.run_until_parked();
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+        anyhow::Ok(())
+    };
+    let press = |cx: &mut HeadlessAppContext, action: Box<dyn gpui::Action>| {
+        cx.update_window(any, |_, window, cx| window.dispatch_action(action, cx))?;
+        cx.run_until_parked();
+        anyhow::Ok(())
+    };
+    press(cx, Box::new(OpenSettings))?;
+    shot(cx, "settings")?;
+    press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(NewWork))?;
+    window.update(cx, |view, window, cx| {
+        view.type_text(
+            "환불 API에 중복 요청 방지를 넣고 테스트까지 돌려줘",
+            window,
+            cx,
+        )
+    })?;
+    press(cx, Box::new(Open))?;
+    shot(cx, "draft")?;
+    press(cx, Box::new(Open))?;
+    let updates = [
+        Update::Started {
+            address: "claude:demo".into(),
+            model: Some("claude-opus-5-6".into()),
+        },
+        Update::Working,
+        Update::Text("환불 요청에 멱등 키가 없습니다. 먼저 기존 테스트가 통과하는지 확인하고, 키를 저장할 표를 추가하겠습니다.".into()),
+        Update::Tool("cargo test -p refund".into()),
+        Update::Text("기존 테스트는 모두 통과합니다. 새 마이그레이션을 적용하기 전에 옛 시험용 DB를 지워야 합니다.".into()),
+        Update::Tool("rm -rf target/test-db && cargo run -p migrate".into()),
+        Update::Ask(Ask {
+            id: "1".into(),
+            title: "Bash".into(),
+            detail: "rm -rf target/test-db && cargo run -p migrate".into(),
+            risk: Some("rm".into()),
+        }),
+    ];
+    if let Some(sink) = &*sink.lock().unwrap() {
+        updates.into_iter().for_each(sink);
+    }
+    shot(cx, "approval")?;
+    press(cx, Box::new(Delete))?;
+    shot(cx, "confirm")?;
+    press(cx, Box::new(Dismiss))?;
+    if let Some(sink) = &*sink.lock().unwrap() {
+        sink(Update::Settled("1".into()));
+        sink(Update::Text(
+            "중복 요청 방지를 넣었고 테스트가 모두 통과합니다.".into(),
+        ));
+        sink(Update::Usage(Usage {
+            used: 63_000,
+            size: Some(400_000),
+            assumed: false,
+        }));
+        sink(Update::Idle);
+    }
+    shot(cx, "answered")?;
+    press(cx, Box::new(Verify))?;
+    window.update(cx, |view, window, cx| {
+        view.type_text("cargo test -p refund", window, cx)
+    })?;
+    shot(cx, "check")?;
+    press(cx, Box::new(Open))?;
+    shot(cx, "failed")?;
+    press(cx, Box::new(CleanUp))?;
+    shot(cx, "cleanup")
+}
+
+struct Still;
+
+impl Agent for Still {
+    fn send(&self, _: &str) {}
+    fn answer(&self, _: &str, _: bool) {}
+    fn interrupt(&self) {}
+    fn close(&self) {}
+    fn closed(&self) -> bool {
+        true
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -163,6 +342,7 @@ fn main() -> anyhow::Result<()> {
         cx.run_until_parked();
         cx.capture_screenshot(window)?
             .save(out.join(format!("{name}-commands.png")))?;
+        works(&mut cx, theme, &out, name)?;
     }
 
     let window = show(&mut cx, &large(), DARK)?;

@@ -10,10 +10,10 @@ use gpui::{
     WindowOptions, prelude::*, px, size,
 };
 use jihwi_app::{
-    command,
+    command, icons,
     view::{BudgetLine, Jihwi},
 };
-use jihwi_core::{graph, layout, provider, store::Store};
+use jihwi_core::{provider, session, store::Store, transcript};
 
 const REFRESH: Duration = Duration::from_secs(2);
 const ORCA_REFRESH: Duration = Duration::from_secs(10);
@@ -36,8 +36,45 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| Jihwi::new(window, cx));
+                let view = cx.new(|cx| {
+                    let mut view = Jihwi::new(window, cx);
+                    let folder = home.join("Library/Application Support/jihwi");
+                    view.load_settings(folder.join("settings.json"));
+                    view
+                });
                 let weak = view.downgrade();
+                let closing = weak.clone();
+                window.on_window_should_close(cx, move |_, cx| {
+                    closing
+                        .update(cx, |view, cx| view.may_quit(cx))
+                        .unwrap_or(true)
+                });
+                let quitting = weak.clone();
+                cx.on_app_quit(move |cx| {
+                    // 창이 이미 닫혔으면 세션은 Drop에서 끝난다.
+                    quitting.update(cx, |view, _| view.close_all()).ok();
+                    async {}
+                })
+                .detach();
+                let shown = weak.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    let found = cx.background_spawn(async { icons::load() }).await;
+                    shown
+                        .update(cx, |view, cx| {
+                            view.icons = found;
+                            cx.notify();
+                        })
+                        .ok();
+                })
+                .detach();
+                let models = weak.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    let found = cx.background_spawn(async { session::models() }).await;
+                    models
+                        .update(cx, |view, cx| view.set_models(found, cx))
+                        .ok();
+                })
+                .detach();
                 cx.spawn({
                     let weak = weak.clone();
                     async move |cx: &mut AsyncApp| watch_sessions(home, weak, cx).await
@@ -62,6 +99,9 @@ async fn watch_sessions(home: PathBuf, view: WeakEntity<Jihwi>, cx: &mut AsyncAp
         if with_orca {
             orca_at = Some(Instant::now());
         }
+        let Ok(skip) = view.read_with(cx, |v, _| v.settings().disconnected.clone()) else {
+            return;
+        };
         let (home, path, taken) = (home.clone(), path.clone(), store.take());
         let result = cx
             .background_spawn(async move {
@@ -70,17 +110,22 @@ async fn watch_sessions(home: PathBuf, view: WeakEntity<Jihwi>, cx: &mut AsyncAp
                     None => Store::open(&path)?,
                 };
                 let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
-                for batch in provider::scan(&home, with_orca)? {
+                let mut batches = provider::scan(&home, with_orca, &skip)?;
+                let vitals = transcript::vitals(&home, &mut batches);
+                for batch in batches {
                     store.record(&batch, now)?;
                 }
-                let layout = layout::layout(&graph::build(&store.current()?));
-                anyhow::Ok((store, layout))
+                let facts = store.current()?;
+                anyhow::Ok((store, facts, vitals))
             })
             .await;
         let updated = match result {
-            Ok((returned, layout)) => {
+            Ok((returned, facts, vitals)) => {
                 store = Some(returned);
-                view.update(cx, |view, cx| view.set_layout(layout, cx))
+                view.update(cx, |view, cx| {
+                    view.vitals = vitals;
+                    view.set_facts(facts, cx);
+                })
             }
             Err(e) => view.update(cx, |view, cx| {
                 view.set_error(format!("세션을 읽지 못함: {e:#}"), cx)
@@ -95,24 +140,29 @@ async fn watch_sessions(home: PathBuf, view: WeakEntity<Jihwi>, cx: &mut AsyncAp
 
 async fn watch_budgets(view: WeakEntity<Jihwi>, cx: &mut AsyncApp) {
     loop {
+        let Ok(skip) = view.read_with(cx, |v, _| v.settings().disconnected.clone()) else {
+            return;
+        };
+        let skipped = skip.clone();
         let lines = cx
-            .background_spawn(async {
+            .background_spawn(async move {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs() as i64);
-                provider::budgets()
+                provider::budgets(&skipped)
                     .into_iter()
                     .map(|(provider, budgets)| {
                         // 프로바이더마다 기본 모델 묶음 하나만 보여준다.
                         let budget = budgets.ok().and_then(|b| b.into_iter().next());
                         BudgetLine {
-                            name: provider.into(),
+                            name: provider.name().into(),
                             state: budget
                                 .as_ref()
                                 .map_or(jihwi_core::budget::BudgetState::Unknown, |b| b.state(now)),
-                            used: budget.and_then(|b| {
-                                b.windows.iter().map(|w| w.used_percent).reduce(f64::max)
-                            }),
+                            note: budget
+                                .as_ref()
+                                .and_then(|b| b.tightest(now))
+                                .map(|w| w.describe(now)),
                         }
                     })
                     .collect::<Vec<_>>()
@@ -124,7 +174,17 @@ async fn watch_budgets(view: WeakEntity<Jihwi>, cx: &mut AsyncApp) {
         {
             return;
         }
-        cx.background_executor().timer(BUDGET_REFRESH).await;
+        // 연결을 바꾸면 다음 차례를 기다리지 않고 다시 읽는다.
+        let read = Instant::now();
+        while read.elapsed() < BUDGET_REFRESH {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            if !view
+                .read_with(cx, |v, _| v.settings().disconnected == skip)
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
     }
 }
 

@@ -1,0 +1,415 @@
+use std::{
+    path::PathBuf,
+    process::Command,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use jihwi_core::session::{
+    Agent, Ask, Line, Provider, Record, Session, Spec, State, Update, folders,
+    protocol::{Driver, driver},
+    risk,
+};
+use serde_json::{Value, json};
+
+fn spec(provider: Provider) -> Spec {
+    Spec {
+        provider,
+        model: Some("m".into()),
+        resume: None,
+        effort: Some("low".into()),
+        cwd: std::env::temp_dir(),
+        prompt: "파일을 만들어줘".into(),
+    }
+}
+
+fn updates(driver: &mut dyn Driver, message: Value) -> Vec<Update> {
+    driver.receive(&message).1
+}
+
+fn only_ask(updates: Vec<Update>) -> Ask {
+    match updates.as_slice() {
+        [Update::Ask(ask)] => ask.clone(),
+        other => panic!("승인 요청이 아님: {other:?}"),
+    }
+}
+
+#[test]
+fn claude_turn_with_approval() {
+    let mut d = driver(&spec(Provider::Claude));
+    assert_eq!(d.open()[1]["message"]["content"], "파일을 만들어줘");
+    assert_eq!(
+        updates(
+            &mut *d,
+            json!({"type": "system", "subtype": "init", "session_id": "s1", "model": "claude-haiku-5-5"})
+        ),
+        [
+            Update::Started {
+                address: "claude:s1".into(),
+                model: Some("claude-haiku-5-5".into())
+            },
+            Update::Working
+        ]
+    );
+    let input = json!({"command": "touch hello.txt", "description": "Create"});
+    let ask = only_ask(updates(
+        &mut *d,
+        json!({"type": "control_request", "request_id": "r1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash", "input": input}}),
+    ));
+    assert_eq!(
+        (ask.detail.as_str(), ask.risk.as_deref()),
+        ("touch hello.txt", None)
+    );
+    let reply = &d.answer(&ask.id, true)[0]["response"];
+    assert_eq!(reply["request_id"], "r1");
+    assert_eq!(
+        reply["response"],
+        json!({"behavior": "allow", "updatedInput": input})
+    );
+    assert!(
+        d.answer(&ask.id, true).is_empty(),
+        "같은 요청에 두 번 답하지 않는다"
+    );
+    assert_eq!(
+        updates(
+            &mut *d,
+            json!({"type": "result", "subtype": "success", "is_error": false})
+        ),
+        [Update::Idle]
+    );
+}
+
+#[test]
+fn claude_ignores_subagent_text_and_reports_errors() {
+    let mut d = driver(&spec(Provider::Claude));
+    let text = |parent: Value| {
+        json!({"type": "assistant", "parent_tool_use_id": parent,
+        "message": {"content": [{"type": "text", "text": "안녕"}]}})
+    };
+    assert_eq!(
+        updates(&mut *d, text(Value::Null)),
+        [Update::Text("안녕".into())]
+    );
+    assert!(updates(&mut *d, text(json!("t1"))).is_empty());
+    let failed = json!({"type": "result", "is_error": true, "result": "한도 초과"});
+    assert_eq!(
+        updates(&mut *d, failed.clone()),
+        [Update::Error("한도 초과".into()), Update::Idle]
+    );
+    d.interrupt();
+    assert_eq!(
+        updates(&mut *d, failed),
+        [Update::Idle],
+        "직접 멈춘 것은 오류가 아니다"
+    );
+}
+
+fn codex() -> Box<dyn Driver> {
+    let mut d = driver(&spec(Provider::Codex));
+    let start = d.open().pop().unwrap();
+    assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+    let (replies, _) =
+        d.receive(&json!({"id": 1, "result": {"thread": {"id": "t1"}, "model": "gpt-6-luna"}}));
+    assert_eq!(replies[0]["method"], "turn/start");
+    assert_eq!(replies[0]["params"]["effort"], "low");
+    d.receive(
+        &json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u1"}}}),
+    );
+    d
+}
+
+#[test]
+fn codex_command_approval_and_interrupt() {
+    let mut d = codex();
+    let ask = only_ask(updates(
+        &mut *d,
+        json!({"id": 0, "method": "item/commandExecution/requestApproval", "params": {
+            "threadId": "t1", "turnId": "u1", "itemId": "i1", "command": "/bin/zsh -lc 'git push'"}}),
+    ));
+    assert_eq!(ask.risk.as_deref(), Some("push"));
+    assert_eq!(
+        d.answer(&ask.id, false),
+        [json!({"id": 0, "result": {"decision": "decline"}})]
+    );
+    assert_eq!(d.prompt("그리고")[0]["method"], "turn/steer");
+    assert_eq!(
+        d.interrupt()[0]["params"],
+        json!({"threadId": "t1", "turnId": "u1"})
+    );
+    assert_eq!(
+        updates(
+            &mut *d,
+            json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"status": "interrupted"}}})
+        ),
+        [Update::Idle]
+    );
+    assert_eq!(d.prompt("다시")[0]["method"], "turn/start");
+}
+
+#[test]
+fn codex_file_approval_shows_the_change() {
+    let mut d = codex();
+    d.receive(
+        &json!({"method": "item/started", "params": {"threadId": "t1", "item": {
+        "type": "fileChange", "id": "i2", "changes": [{"path": "a.rs", "diff": "+x"}]}}}),
+    );
+    let ask = only_ask(updates(
+        &mut *d,
+        json!({"id": 7, "method": "item/fileChange/requestApproval", "params": {"threadId": "t1", "itemId": "i2"}}),
+    ));
+    assert!(ask.detail.contains("a.rs") && ask.detail.contains("+x"));
+}
+
+#[test]
+fn codex_other_threads_do_not_end_our_turn() {
+    let mut d = codex();
+    let other = json!({"method": "turn/completed", "params": {"threadId": "child", "turn": {"status": "completed"}}});
+    assert!(updates(&mut *d, other).is_empty());
+}
+
+fn agy() -> Box<dyn Driver> {
+    let mut d = driver(&spec(Provider::Agy));
+    d.open();
+    assert_eq!(
+        d.receive(&json!({"id": 0, "result": {}})).0[0]["method"],
+        "session/new"
+    );
+    let (replies, _) = d.receive(&json!({"id": 1, "result": {"sessionId": "s"}}));
+    assert_eq!(replies[0]["params"]["configId"], "model");
+    d
+}
+
+#[test]
+fn agy_sets_model_and_effort_before_the_prompt() {
+    let mut d = agy();
+    let (effort, started) = d.receive(
+        &json!({"id": 2, "result": {"configOptions": [{"id": "model", "currentValue": "m"}]}}),
+    );
+    assert_eq!(effort[0]["params"]["configId"], "thought_level");
+    assert_eq!(
+        started,
+        [Update::Started {
+            address: "agy:s".into(),
+            model: Some("m".into())
+        }]
+    );
+    let (prompt, _) = d.receive(&json!({"id": 3, "result": {}}));
+    assert_eq!(prompt[0]["method"], "session/prompt");
+
+    let chunk = |id: &str, t: &str| {
+        json!({"method": "session/update", "params": {"update": {
+        "sessionUpdate": "agent_message_chunk", "messageId": id, "content": {"type": "text", "text": t}}}})
+    };
+    assert_eq!(
+        updates(&mut *d, chunk("a", "안")),
+        [Update::Text("안".into())]
+    );
+    assert_eq!(
+        updates(&mut *d, chunk("a", "녕")),
+        [Update::TextPart("녕".into())]
+    );
+    assert_eq!(
+        updates(&mut *d, chunk("b", "끝")),
+        [Update::Text("끝".into())]
+    );
+    assert_eq!(
+        updates(
+            &mut *d,
+            json!({"id": 10, "result": {"stopReason": "end_turn"}})
+        ),
+        [Update::Idle]
+    );
+}
+
+#[test]
+fn agy_does_not_run_with_another_model() {
+    let mut d = agy();
+    let (replies, updates) =
+        d.receive(&json!({"id": 2, "error": {"code": -32602, "message": "없는 모델"}}));
+    assert!(replies.is_empty());
+    assert_eq!(updates[0], Update::Error("없는 모델".into()));
+}
+
+#[test]
+fn agy_interrupt_cancels_pending_approvals() {
+    let mut d = agy();
+    let request = |id: &str| {
+        json!({"id": id, "method": "session/request_permission", "params": {
+        "toolCall": {"name": "run_command", "title": "ls", "rawInput": {"CommandLine": "ls"}},
+        "options": [{"optionId": "always", "kind": "allow_always"}, {"optionId": "allow", "kind": "allow_once"}]}})
+    };
+    let ask = only_ask(updates(&mut *d, request("1")));
+    assert_eq!(
+        d.answer(&ask.id, true)[0]["result"]["outcome"]["optionId"],
+        "allow"
+    );
+    d.receive(&request("2"));
+    let sent = d.interrupt();
+    assert_eq!(sent[0]["method"], "session/cancel");
+    assert_eq!(sent[1]["result"]["outcome"]["outcome"], "cancelled");
+}
+
+#[test]
+fn risky_words_are_found_as_whole_words() {
+    assert_eq!(risk("cd a && rm -rf b").as_deref(), Some("rm"));
+    assert_eq!(risk("mcp__x__delete_file").as_deref(), Some("delete"));
+    assert_eq!(risk("cargo test --format pretty"), None);
+}
+
+#[test]
+fn record_waits_for_approval_and_never_claims_success() {
+    let mut r = Record::new(spec(Provider::Claude), "new:1".into());
+    r.apply(Update::Ask(Ask {
+        id: "1".into(),
+        title: String::new(),
+        detail: String::new(),
+        risk: None,
+    }));
+    let state = |r: &Record| match r.fact() {
+        jihwi_core::model::Fact::Node { state, .. } => state,
+        _ => unreachable!(),
+    };
+    assert_eq!(state(&r), "waiting");
+    r.apply(Update::Idle);
+    assert_eq!((state(&r).as_str(), r.asks.len()), ("idle", 0));
+    r.apply(Update::Exited(Some("죽음".into())));
+    assert_eq!(r.state, State::Failed);
+}
+
+#[test]
+fn folders_come_from_known_sessions_or_the_disk() {
+    let root = std::env::temp_dir().join(format!("jihwi-folders-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("shop")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    let known = [PathBuf::from("/work/Shop"), PathBuf::from("/work/docs")];
+    assert_eq!(folders("shop", &known, &root), [known[0].clone()]);
+    assert_eq!(folders("~/sh", &known, &root), [root.join("shop")]);
+    assert_eq!(folders("~", &known, &root).len(), 3);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// 정해진 대로 답하는 모의 CLI. 구독 사용량 없이 프로세스 처리를 시험한다.
+fn mock(script: &str) -> (Session, mpsc::Receiver<Update>) {
+    let (tx, rx) = mpsc::channel();
+    let session = Session::spawn(
+        Command::new("/bin/sh").args(["-c", script]),
+        driver(&spec(Provider::Claude)),
+        move |u| drop(tx.send(u)),
+    )
+    .unwrap();
+    (session, rx)
+}
+
+fn next(rx: &mpsc::Receiver<Update>) -> Update {
+    rx.recv_timeout(Duration::from_secs(10)).unwrap()
+}
+
+#[test]
+fn process_round_trip() {
+    let (session, rx) = mock(
+        r#"read a; read b
+        echo '{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}'
+        read c; case "$c" in *allow*) echo '{"type":"result","is_error":false}';; esac
+        read d"#,
+    );
+    let Update::Ask(ask) = next(&rx) else {
+        panic!()
+    };
+    session.answer(&ask.id, true);
+    assert_eq!(next(&rx), Update::Idle);
+    session.close();
+    assert_eq!(next(&rx), Update::Exited(None));
+}
+
+#[test]
+fn crash_is_reported_with_its_reason() {
+    let (_session, rx) = mock("echo 로그인 필요 >&2; exit 3");
+    let Update::Exited(Some(reason)) = next(&rx) else {
+        panic!()
+    };
+    assert!(reason.contains("로그인 필요"));
+}
+
+#[test]
+fn close_also_stops_what_the_agent_started() {
+    let (session, rx) = mock("sleep 60 & echo '{\"type\":\"result\"}'; wait");
+    assert_eq!(next(&rx), Update::Idle);
+    let started = Instant::now();
+    session.close();
+    // sleep이 살아 있으면 stdout이 닫히지 않아 종료가 오지 않는다.
+    assert_eq!(next(&rx), Update::Exited(None));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn transcript_joins_streamed_parts() {
+    let mut r = Record::new(spec(Provider::Agy), "new:1".into());
+    r.apply(Update::Text("안".into()));
+    r.apply(Update::TextPart("녕".into()));
+    assert_eq!(r.lines[1], Line::Agent("안녕".into()));
+}
+
+#[test]
+fn resume_continues_the_same_conversation() {
+    let resumed = |provider| Spec {
+        model: None,
+        effort: None,
+        resume: Some("old".into()),
+        ..spec(provider)
+    };
+    let start = driver(&resumed(Provider::Codex)).open().pop().unwrap();
+    assert_eq!(start["method"], "thread/resume");
+    assert_eq!(start["params"]["threadId"], "old");
+    assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+
+    let mut d = driver(&resumed(Provider::Agy));
+    d.open();
+    let (resume, _) = d.receive(&json!({"id": 0, "result": {}}));
+    assert_eq!(resume[0]["method"], "session/resume");
+    let (prompt, _) = d.receive(&json!({"id": 1, "result": {}}));
+    assert_eq!(prompt[0]["params"]["sessionId"], "old");
+}
+
+#[test]
+fn only_plain_session_ids_reach_a_command() {
+    use jihwi_core::control::{can_end, session_id};
+    assert_eq!(session_id("codex:01a-b"), Some((Provider::Codex, "01a-b")));
+    for bad in [
+        "codex:--all",
+        "claude:../x",
+        "claude:",
+        "run:1",
+        "claude-sub:a",
+    ] {
+        assert_eq!(session_id(bad), None, "{bad}");
+    }
+    assert!(can_end("claude:a", Some(1)) && can_end("term_1", None));
+    assert!(!can_end("claude:a", None) && !can_end("run:1", None));
+}
+
+#[test]
+fn context_usage_comes_from_each_cli() {
+    use jihwi_core::transcript::Usage;
+    let usage = |used, size| {
+        Update::Usage(Usage {
+            used,
+            size: Some(size),
+            assumed: false,
+        })
+    };
+    let mut d = driver(&spec(Provider::Claude));
+    let (ask, _) = d.receive(&json!({"type": "result", "is_error": false}));
+    assert_eq!(ask[0]["request"]["subtype"], "get_context_usage");
+    let answer = json!({"type": "control_response", "response": {"subtype": "success",
+        "request_id": "context", "response": {"totalTokens": 40000, "maxTokens": 400000}}});
+    assert_eq!(updates(&mut *d, answer), [usage(40000, 400000)]);
+
+    let tokens = json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "t1",
+        "tokenUsage": {"last": {"totalTokens": 5}, "total": {"totalTokens": 99}, "modelContextWindow": 10}}});
+    assert_eq!(updates(&mut *codex(), tokens), [usage(5, 10)]);
+
+    let used = json!({"method": "session/update", "params": {"update": {
+        "sessionUpdate": "usage_update", "used": 3, "size": 9}}});
+    assert_eq!(updates(&mut *agy(), used), [usage(3, 9)]);
+}

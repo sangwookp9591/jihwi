@@ -1,0 +1,96 @@
+//! 사용자가 고른 설정. 사람이 읽을 수 있는 JSON 파일 하나에 저장한다.
+
+use std::{collections::HashSet, path::Path};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::{model::Fact, session::Provider};
+
+/// 컨텍스트가 찬 세션에 새 메시지를 보낼 때 할 일
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenFull {
+    /// 인계 메모를 받아 새 세션에 넘기고 옛 세션을 끝낸다.
+    NewSession,
+    /// 그대로 보낸다. 압축은 각 CLI가 알아서 한다.
+    KeepGoing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// 비어 있으면 할 일과 남은 사용량을 보고 고른다.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub when_full: WhenFull,
+    pub full_percent: u64,
+    pub disconnected: Vec<Provider>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            model: None,
+            effort: None,
+            when_full: WhenFull::NewSession,
+            full_percent: 80,
+            disconnected: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// 파일이 없으면 기본값이다.
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("설정 파일을 해석할 수 없음"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).context("설정 파일을 읽을 수 없음"),
+        }
+    }
+
+    /// 쓰는 도중에 꺼져도 앞의 설정이 남도록 새 파일을 만든 뒤 바꾼다.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let fresh = path.with_extension("tmp");
+        std::fs::write(&fresh, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&fresh, path).context("설정을 저장할 수 없음")
+    }
+
+    pub fn connected(&self, provider: Provider) -> bool {
+        !self.disconnected.contains(&provider)
+    }
+
+    pub fn toggle(&mut self, provider: Provider) {
+        if self.connected(provider) {
+            self.disconnected.push(provider);
+        } else {
+            self.disconnected.retain(|p| *p != provider);
+        }
+    }
+
+    /// 연결을 해제한 구독의 세션과 그 관계를 뺀다.
+    pub fn visible<'a>(&self, facts: &'a [Fact]) -> Vec<&'a Fact> {
+        let hidden =
+            |address: &str| Provider::of(address).is_some_and(|provider| !self.connected(provider));
+        // 터미널 주소로 적힌 관계도 가리키는 세션을 따라 숨긴다.
+        let aliases: HashSet<&str> = facts
+            .iter()
+            .filter_map(|fact| match fact {
+                Fact::Alias { address, target } if hidden(target) => Some(address.as_str()),
+                _ => None,
+            })
+            .collect();
+        let hidden = |address: &str| hidden(address) || aliases.contains(address);
+        facts
+            .iter()
+            .filter(|fact| match fact {
+                Fact::Node { address, .. } | Fact::Alias { address, .. } => !hidden(address),
+                Fact::Link { from, to, .. } => !hidden(from) && !hidden(to),
+            })
+            .collect()
+    }
+}
