@@ -1,4 +1,4 @@
-//! 할 일 한 문장을 모델에게 맡겨 조각으로 나눈다.
+//! 할 일 한 문장을 모델에게 맡겨 조각으로 나눈다. 검토도 같은 방법으로 부른다.
 //!
 //! 폴더를 읽기만 하고 고치지 못하는 상태로 공식 CLI를 한 번 부른다. 답은 정해진 JSON으로 받는다.
 
@@ -113,10 +113,20 @@ pub fn split(request: &Request, rules: &Rules, stop: &AtomicBool) -> Result<Vec<
         // 물어볼 사람이 없는 실행에서는 명령이 거부되고, 그러면 답 없이 끝난다.
         prompt += "\n명령은 실행하지 말고 파일을 읽고 찾는 도구만 쓰세요.\n";
     }
+    parse(ask(request, &prompt, &schema(), stop)?)
+}
+
+/// 폴더를 읽기만 하는 세션을 한 번 부르고 `schema`에 맞는 답을 받는다.
+pub(crate) fn ask(
+    request: &Request,
+    prompt: &str,
+    schema: &Value,
+    stop: &AtomicBool,
+) -> Result<Value> {
     let folder = Temporary::new()?;
-    let mut command = command(request, &prompt, &folder.0)?;
-    let output = run(&mut command, &prompt, stop)?;
-    let answer = match request.provider {
+    let mut command = command(request, prompt, schema, &folder.0)?;
+    let output = run(&mut command, prompt, stop)?;
+    Ok(match request.provider {
         Provider::Codex => {
             let text = std::fs::read(folder.0.join("answer.json")).context("답이 없음")?;
             serde_json::from_slice(&text).context("답을 해석할 수 없음")?
@@ -133,8 +143,7 @@ pub fn split(request: &Request, rules: &Rules, stop: &AtomicBool) -> Result<Vec<
             );
             answer
         }
-    };
-    parse(answer)
+    })
 }
 
 pub fn parse(answer: Value) -> Result<Vec<Piece>> {
@@ -146,9 +155,9 @@ pub fn parse(answer: Value) -> Result<Vec<Piece>> {
     Ok(answer.steps)
 }
 
-fn command(request: &Request, prompt: &str, folder: &Path) -> Result<Command> {
+fn command(request: &Request, prompt: &str, schema: &Value, folder: &Path) -> Result<Command> {
     let mut command = Command::new(request.provider.name());
-    let schema = schema().to_string();
+    let schema = schema.to_string();
     match request.provider {
         Provider::Claude => {
             command.args(["-p", "--output-format", "json", "--json-schema", &schema]);
@@ -220,7 +229,7 @@ fn run(command: &mut Command, prompt: &str, stop: &AtomicBool) -> Result<String>
                 .status()
                 .ok();
             child.wait()?;
-            ensure!(!stopped, "나누기를 멈춤");
+            ensure!(!stopped, "멈춤");
             bail!("{}분 안에 답이 없음", LIMIT.as_secs() / 60);
         }
         thread::sleep(Duration::from_millis(50));

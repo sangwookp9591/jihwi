@@ -28,6 +28,7 @@ pub fn driver(spec: &Spec) -> Box<dyn Driver> {
             spec,
             asks: HashMap::new(),
             interrupts: 0,
+            model: None,
         }),
         Provider::Codex => Box::new(Codex {
             spec,
@@ -86,6 +87,8 @@ struct Claude {
     /// 요청 ID와 도구에 넘길 입력
     asks: HashMap<String, Value>,
     interrupts: u32,
+    /// 마지막으로 답한 모델
+    model: Option<String>,
 }
 
 impl Driver for Claude {
@@ -104,16 +107,23 @@ impl Driver for Claude {
         let mut updates = Vec::new();
         match m["type"].as_str().unwrap_or_default() {
             "system" if m["subtype"] == "init" => {
+                self.model = text(m, "model");
                 if let Some(id) = text(m, "session_id") {
                     updates.push(Update::Started {
                         address: format!("claude:{id}"),
-                        model: text(m, "model"),
+                        model: self.model.clone(),
                     });
                 }
                 updates.push(Update::Working);
             }
             // 하위 에이전트의 말은 그 세션의 것이므로 섞지 않는다.
             "assistant" if m["parent_tool_use_id"].is_null() => {
+                // CLI가 스스로 만든 안내에는 `<synthetic>`이 적힌다.
+                let model = text(&m["message"], "model").filter(|m| !m.starts_with('<'));
+                if model.is_some() && model != self.model {
+                    updates.extend(model.clone().map(Update::Model));
+                    self.model = model;
+                }
                 for part in m["message"]["content"].as_array().into_iter().flatten() {
                     match part["type"].as_str() {
                         Some("text") => updates.extend(text(part, "text").map(Update::Text)),
@@ -381,6 +391,7 @@ impl Driver for Codex {
             "model/rerouted" => {
                 let to = text(params, "toModel").unwrap_or_default();
                 updates.push(Update::Error(format!("다른 모델이 응답함: {to}")));
+                updates.push(Update::Model(to));
             }
             "error" => updates.extend(text(&params["error"], "message").map(Update::Error)),
             "turn/completed" => {

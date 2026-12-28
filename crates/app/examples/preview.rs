@@ -12,7 +12,7 @@ use gpui::{AppContext, HeadlessAppContext, WindowHandle, px, size};
 use jihwi_app::{
     command::{
         self, CleanUp, Delete, Dismiss, Inbox, MoveDown, MoveRight, MoveUp, NewWork, Open,
-        OpenSettings, PlanWork, ShowCommands, Verify,
+        OpenSettings, PlanWork, Proofs, ShowCommands, Verify,
     },
     icons,
     theme::{DARK, LIGHT, Theme},
@@ -148,6 +148,7 @@ fn show(
                         assumed: false,
                     }),
                     working: None,
+                    quiet: None,
                 };
                 view.vitals.insert(address.into(), vital);
             }
@@ -346,6 +347,144 @@ fn works(
     shot(cx, "cleanup")
 }
 
+/// 테스트를 지운 단계, 확인 기록, 서로 기다리는 세션을 찍는다.
+fn trust(
+    cx: &mut HeadlessAppContext,
+    theme: Theme,
+    out: &std::path::Path,
+    name: &str,
+) -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("jihwi-preview-trust-{}", std::process::id()));
+    let top = home.join("refund");
+    std::fs::create_dir_all(top.join("tests"))?;
+    std::fs::write(
+        top.join("tests/refund.rs"),
+        "#[test]\nfn duplicate_request() {\n    assert_eq!(pay(1), pay(1));\n}\n",
+    )?;
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=preview",
+            "-c",
+            "user.email=preview@example.com",
+            "commit",
+            "-qm",
+            "처음",
+        ],
+    ] {
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&top)
+            .args(args)
+            .status()?;
+        anyhow::ensure!(git.success(), "git {args:?}");
+    }
+    let mut start = node("lead", "claude", "결제 모듈 이전 총괄", "busy", "refund");
+    if let Fact::Node { cwd, .. } = &mut start {
+        *cwd = Some(top.display().to_string());
+    }
+    let window = show(cx, &[start], theme)?;
+    let any = window.into();
+    type Started = Vec<(PathBuf, Sink)>;
+    let seats: Arc<Mutex<Started>> = Arc::default();
+    let started = seats.clone();
+    window.update(cx, |view, _, cx| {
+        view.replace_backend(
+            Box::new(move |spec, sink| {
+                started.lock().unwrap().push((spec.cwd.clone(), sink));
+                Ok(Box::new(Still))
+            }),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| Ok(Vec::new())),
+            Arc::new(|_, _, _| {
+                Ok(Outcome {
+                    code: Some(0),
+                    output: "test result: ok. 0 passed; 0 failed".into(),
+                })
+            }),
+        );
+        view.replace_split(Arc::new(|_, _, _| {
+            let mut steps = pieces();
+            let list = steps["steps"].as_array_mut().unwrap();
+            list.remove(0);
+            for step in list {
+                step["after"] = serde_json::json!([]);
+            }
+            planner::parse(steps)
+        }));
+        view.set_models(models(), cx);
+        view.load_runs(&home.join("runs.sqlite"), home.join("grounds"));
+    })?;
+    let press = |cx: &mut HeadlessAppContext, action: Box<dyn gpui::Action>| {
+        cx.update_window(any, |_, window, cx| window.dispatch_action(action, cx))?;
+        // 저장소를 다루는 일은 진짜 git이 하므로 끝나기를 기다린다.
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        anyhow::Ok(())
+    };
+    let shot = |cx: &mut HeadlessAppContext, file: &str| {
+        cx.run_until_parked();
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+        anyhow::Ok(())
+    };
+    press(cx, Box::new(NewWork))?;
+    window.update(cx, |view, window, cx| {
+        view.type_text("환불 API에 중복 요청 방지를 넣어줘", window, cx)
+    })?;
+    press(cx, Box::new(Open))?;
+    press(cx, Box::new(PlanWork))?;
+    press(cx, Box::new(Open))?;
+    for turn in 0..2 {
+        if let Some((cwd, sink)) = seats.lock().unwrap().first() {
+            std::fs::remove_file(cwd.join("tests/refund.rs")).ok();
+            if turn == 0 {
+                sink(Update::Started {
+                    address: "claude:first".into(),
+                    model: Some("claude-old-1".into()),
+                });
+            }
+            sink(Update::Working);
+            sink(Update::Text(
+                "멱등 키를 적용했고 테스트가 모두 통과합니다.".into(),
+            ));
+            sink(Update::Idle);
+        }
+        press(cx, Box::new(PlanWork))?;
+    }
+    press(cx, Box::new(MoveDown))?;
+    shot(cx, "doubt")?;
+    press(cx, Box::new(Proofs))?;
+    shot(cx, "proofs")?;
+    std::fs::remove_dir_all(&home)?;
+
+    let mut facts = sample();
+    let now = "2099-01-01T00:00:00Z";
+    for (id, from, to) in [(900, "lead", "w1"), (901, "w1", "lead")] {
+        facts.push(link(
+            id,
+            from,
+            to,
+            LinkKind::Asks,
+            Certainty::Confirmed,
+            now,
+        ));
+    }
+    let window = show(cx, &facts, theme)?;
+    let any = window.into();
+    cx.update_window(any, |_, window, cx| {
+        window.dispatch_action(Box::new(Open), cx);
+    })?;
+    cx.run_until_parked();
+    cx.capture_screenshot(any)?
+        .save(out.join(format!("{name}-deadlock.png")))?;
+    Ok(())
+}
+
 fn models() -> Vec<Choice> {
     let mut models = session::claude_models();
     for (provider, model) in [
@@ -461,6 +600,7 @@ fn main() -> anyhow::Result<()> {
         cx.capture_screenshot(window)?
             .save(out.join(format!("{name}-commands.png")))?;
         works(&mut cx, theme, &out, name)?;
+        trust(&mut cx, theme, &out, name)?;
     }
 
     let window = show(&mut cx, &large(), DARK)?;

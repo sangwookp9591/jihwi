@@ -33,6 +33,12 @@ impl Outcome {
     pub fn passed(&self) -> bool {
         self.code == Some(0)
     }
+
+    /// 사람과 다음 시도가 볼 수 있게 적은 결과
+    pub fn evidence(&self, command: &str) -> String {
+        let code = self.code.map_or("없음".into(), |c| c.to_string());
+        format!("$ {command}\n종료 코드 {code}\n{}", self.output)
+    }
 }
 
 pub fn run(command: &str, cwd: &Path, stop: &AtomicBool) -> Result<Outcome> {

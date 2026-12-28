@@ -188,11 +188,16 @@ pub fn messages(result: &Value) -> Vec<Fact> {
                 None,
             ));
         }
+        let pending = kind == "question" && row["question_status"] == "pending";
         facts.push(link(
             format!("message/{id}"),
             from,
             to,
-            LinkKind::Messaged,
+            if pending {
+                LinkKind::Asks
+            } else {
+                LinkKind::Messaged
+            },
             Certainty::Confirmed,
             &format!("inbox/{kind}"),
             text(row, "created_at"),

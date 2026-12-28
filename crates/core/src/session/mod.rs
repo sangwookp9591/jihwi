@@ -143,6 +143,8 @@ pub enum Update {
         /// 요청한 모델이 아니라 CLI가 실제로 쓴다고 알린 모델
         model: Option<String>,
     },
+    /// 실제로 답한 모델. 안전장치나 한도 때문에 요청한 모델과 다를 수 있다.
+    Model(String),
     Working,
     Text(String),
     Usage(Usage),
@@ -398,6 +400,7 @@ impl Record {
                 self.model = model.or(self.model.take());
             }
             Update::Working => self.state = State::Working,
+            Update::Model(model) => self.model = Some(model),
             Update::Usage(usage) => self.usage = Some(usage),
             Update::Text(text) => self.push(Line::Agent(text)),
             Update::TextPart(part) => match self.lines.last_mut() {
@@ -455,6 +458,16 @@ impl Record {
             model: self.model.clone(),
         }
     }
+}
+
+/// 요청한 모델이 답했는지. `opus` 같은 별칭과 `claude-opus-5-6`은 같은 모델로 본다.
+pub fn answers_as(asked: &str, answered: &str) -> bool {
+    let plain = |name: &str| {
+        let name = name.split('[').next().unwrap_or_default();
+        name.trim().to_lowercase()
+    };
+    let (asked, answered) = (plain(asked), plain(answered));
+    asked == "default" || answered.contains(&asked) || asked.contains(&answered)
 }
 
 /// 되돌리기 어려운 일을 하는 낱말. 목록에 없는 위험한 명령도 있으므로 보조 장치로만 쓴다.

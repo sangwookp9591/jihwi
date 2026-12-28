@@ -8,6 +8,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
@@ -48,6 +49,8 @@ pub struct Vital {
     pub effort: Option<String>,
     pub usage: Option<Usage>,
     pub working: Option<bool>,
+    /// 기록이 마지막으로 늘어난 뒤 지난 시간
+    pub quiet: Option<Duration>,
 }
 
 /// 파일 크기가 그대로면 다시 읽지 않는다.
@@ -90,8 +93,9 @@ pub fn vitals(home: &Path, batches: &mut [Batch]) -> HashMap<String, Vital> {
             let Some(path) = path else {
                 continue;
             };
-            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-            let vital = match known {
+            let meta = std::fs::metadata(&path).ok();
+            let size = meta.as_ref().map_or(0, |m| m.len());
+            let mut vital = match known {
                 Some((_, old, vital)) if *old == size => vital.clone(),
                 _ => {
                     let mut vital = read(provider, &path);
@@ -104,6 +108,8 @@ pub fn vitals(home: &Path, batches: &mut [Batch]) -> HashMap<String, Vital> {
                     vital
                 }
             };
+            let changed = meta.and_then(|m| m.modified().ok());
+            vital.quiet = changed.and_then(|at| at.elapsed().ok());
             if let (true, Some(working)) = (state == "open", vital.working) {
                 *state = if working { "busy" } else { "idle" }.into();
             }
@@ -255,6 +261,7 @@ fn claude(records: &[Value]) -> Vital {
             effort: text(m, "effort"),
             model,
             working: None,
+            quiet: None,
         };
     }
     Vital::default()
@@ -324,7 +331,7 @@ fn agy(records: &[Value]) -> Vital {
         }),
         model: Some(model.to_owned()),
         effort: effort.map(Into::into),
-        working: None,
+        ..Vital::default()
     }
 }
 

@@ -10,16 +10,21 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    audit,
     plan::{Assigned, DEBATERS, Pattern, Plan},
-    session::Provider,
+    review::{self, Verdict},
+    routing::{Duty, Topic},
+    session::{Provider, answers_as},
     verify::Outcome,
-    worktree::{Ground, Repo},
+    worktree::{Ground, Repo, Sealed},
 };
 
 /// 한 단계를 맡기는 횟수. 이만큼 실패하면 사람에게 넘긴다.
 pub const MAX_ATTEMPTS: u32 = 3;
 /// 토론에서 의견을 내는 횟수. 그 뒤 한 세션이 결론을 쓴다.
 pub const ROUNDS: u32 = 2;
+/// 한 단계를 다른 모델에게 검토시키는 횟수. 그래도 문제가 남으면 사람이 정한다.
+const MAX_REVIEWS: u32 = 2;
 const RESULT_LIMIT: usize = 6000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,10 +36,16 @@ pub enum Phase {
     Checking,
     /// 바꾼 것을 커밋하는 중
     Sealing,
+    /// 다른 구독의 모델이 변경을 검토하는 중
+    Reviewing,
     /// 완료 명령이 성공함
     Passed,
     /// 끝났다고 했지만 확인할 명령이 없음
     Unchecked,
+    /// 통과로 볼 수 없는 이유가 있어 사람이 정해야 함
+    Doubtful(String),
+    /// 이유를 보고도 사람이 받아들임
+    Accepted,
     Failed(String),
     /// 사람이 멈췄거나 앱이 꺼짐
     Stopped,
@@ -42,13 +53,13 @@ pub enum Phase {
 
 impl Phase {
     pub fn done(&self) -> bool {
-        matches!(self, Self::Passed | Self::Unchecked)
+        matches!(self, Self::Passed | Self::Unchecked | Self::Accepted)
     }
 
     pub fn active(&self) -> bool {
         matches!(
             self,
-            Self::Preparing | Self::Running | Self::Checking | Self::Sealing
+            Self::Preparing | Self::Running | Self::Checking | Self::Sealing | Self::Reviewing
         )
     }
 
@@ -60,7 +71,10 @@ impl Phase {
             Self::Checking => "완료 확인 중",
             Self::Sealing => "정리 중",
             Self::Passed => "통과",
-            Self::Unchecked => "끝남, 확인할 명령 없음",
+            Self::Reviewing => "검토 중",
+            Self::Unchecked => "검증 불가, 확인할 명령 없음",
+            Self::Doubtful(_) => "확인 필요",
+            Self::Accepted => "직접 받아들임",
             Self::Failed(_) => "실패",
             Self::Stopped => "멈춤",
         }
@@ -92,6 +106,54 @@ pub struct Part {
     talk: Option<Talk>,
     /// 늦게 온 옛 결과를 구별한다.
     turn: u64,
+    /// 일을 시작할 때의 커밋
+    #[serde(default)]
+    start: Option<String>,
+    /// 사람이 봐야 하는 변경
+    #[serde(default)]
+    doubts: Vec<String>,
+    /// 의심스러운 변경을 한 번 돌려보냈는지
+    #[serde(default)]
+    warned: bool,
+    #[serde(default)]
+    reviews: u32,
+    /// 마지막 완료 명령의 결과
+    #[serde(default)]
+    proof: Option<String>,
+    /// 교차 검토의 결과나 하지 못한 이유
+    #[serde(default)]
+    pub review: Option<String>,
+    /// 검토해야 하는 단계인데 받지 못했는지
+    #[serde(default)]
+    pub unreviewed: bool,
+    /// 요청과 다른 모델이 답했으면 그 모델
+    #[serde(default)]
+    pub answered_by: Option<String>,
+}
+
+/// 앱이 직접 확인한 사실 하나. 작업을 끝맺은 뒤에도 남는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proof {
+    pub at: i64,
+    pub task: String,
+    pub step: String,
+    pub kind: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+impl Proof {
+    /// 지금 확인한 사실
+    pub fn now(task: &str, step: &str, kind: &str, ok: bool, detail: String) -> Self {
+        Self {
+            at: jiff::Timestamp::now().as_second(),
+            task: task.into(),
+            step: step.into(),
+            kind: kind.into(),
+            ok,
+            detail,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -99,6 +161,9 @@ struct Seat {
     busy: Option<usize>,
     /// 지금 열려 있는 세션의 모델
     live: Option<Assigned>,
+    /// 그 세션에서 실제로 답한 모델
+    #[serde(default)]
+    answered: Option<String>,
     /// 실패한 변경이 남아 다른 단계가 쓰면 안 된다.
     spoiled: bool,
 }
@@ -136,6 +201,15 @@ pub enum Action {
         seat: usize,
         title: String,
         wanted: Vec<String>,
+        start: Option<String>,
+    },
+    /// 파일을 고칠 수 없는 다른 모델에게 한 번 묻는다.
+    Review {
+        part: usize,
+        turn: u64,
+        by: Assigned,
+        cwd: PathBuf,
+        prompt: String,
     },
     Close {
         seat: usize,
@@ -155,6 +229,11 @@ pub struct Run {
     /// 실행 중에 앱이 바꾼 것
     pub note: Option<String>,
     seats: Vec<Seat>,
+    /// 사람이 이미 받아들인 변경. 뒤 단계에서 다시 묻지 않는다.
+    #[serde(default)]
+    accepted: Vec<String>,
+    #[serde(skip)]
+    proofs: Vec<Proof>,
 }
 
 impl Run {
@@ -171,6 +250,14 @@ impl Run {
             conflicts: Vec::new(),
             talk: None,
             turn: 0,
+            start: None,
+            doubts: Vec::new(),
+            warned: false,
+            reviews: 0,
+            proof: None,
+            review: None,
+            unreviewed: false,
+            answered_by: None,
         };
         let note = match &repo {
             None => Some("git 저장소가 아니라 한 단계씩 실행".into()),
@@ -186,6 +273,8 @@ impl Run {
             halted: false,
             note,
             seats: Vec::new(),
+            accepted: Vec::new(),
+            proofs: Vec::new(),
         }
     }
 
@@ -298,6 +387,9 @@ impl Run {
             Ok(ground) => {
                 self.parts[part].cwd = ground.cwd;
                 self.parts[part].conflicts = ground.conflicts;
+                // 다시 맡긴 단계는 처음 시작한 곳부터 본다.
+                let now = &mut self.parts[part];
+                now.start = now.start.take().or(ground.start);
             }
             Err(e) => return self.fail(part, format!("{e:#}")),
         }
@@ -320,12 +412,15 @@ impl Run {
             .as_ref()
             .is_some_and(|l| same_model(l, Some(&assigned)))
         {
+            self.note_model(part, seat);
             return vec![Action::Send {
                 seat,
                 who: 0,
                 prompt,
             }];
         }
+        self.seats[seat].answered = None;
+        self.parts[part].answered_by = None;
         let mut actions = Vec::new();
         if live.is_some() {
             actions.push(Action::Close { seat, who: 0 });
@@ -443,6 +538,7 @@ impl Run {
             seat: self.parts[part].seat.unwrap_or_default(),
             title: self.plan.steps[part].title.clone(),
             wanted: self.wanted(part),
+            start: self.parts[part].start.clone(),
         }]
     }
 
@@ -518,14 +614,21 @@ impl Run {
             return Vec::new();
         }
         match outcome {
-            Ok(outcome) if outcome.passed() => self.seal(part),
             Ok(outcome) => {
                 let command = self.plan.steps[part].check.clone().unwrap_or_default();
-                let code = outcome.code.map_or("없음".into(), |c| c.to_string());
-                let evidence = format!("$ {command}\n종료 코드 {code}\n{}", outcome.output);
-                self.retry_or_fail(part, evidence, false)
+                let evidence = outcome.evidence(&command);
+                self.prove(part, "완료 명령", outcome.passed(), evidence.clone());
+                self.parts[part].proof = Some(evidence.clone());
+                if outcome.passed() {
+                    self.seal(part)
+                } else {
+                    self.retry_or_fail(part, evidence, false)
+                }
             }
-            Err(reason) => self.fail(part, reason),
+            Err(reason) => {
+                self.prove(part, "완료 명령", false, reason.clone());
+                self.fail(part, reason)
+            }
         }
     }
 
@@ -533,26 +636,193 @@ impl Run {
         &mut self,
         part: usize,
         turn: u64,
-        commit: Result<Option<String>>,
+        sealed: Result<Option<Sealed>>,
     ) -> Vec<Action> {
         if !self.current(part, turn, Phase::Sealing) {
             return Vec::new();
         }
-        match commit {
-            Ok(commit) => {
-                let checked = self.plan.steps[part].check.is_some();
-                self.parts[part].commit = commit;
-                self.parts[part].evidence = None;
-                self.parts[part].phase = if checked {
-                    Phase::Passed
-                } else {
-                    Phase::Unchecked
-                };
-                self.leave(part);
-                Vec::new()
-            }
-            Err(e) => self.retry_or_fail(part, format!("{e:#}"), false),
+        let sealed = match sealed {
+            Ok(sealed) => sealed,
+            Err(e) => return self.retry_or_fail(part, format!("{e:#}"), false),
+        };
+        let Some(Sealed { commit, diff }) = sealed else {
+            // 저장소가 아니면 무엇이 바뀌었는지 알 수 없다.
+            self.parts[part].review =
+                Some("git 저장소가 아니라 테스트를 약하게 바꿨는지 확인하지 못함".into());
+            return self.finish(part);
+        };
+        self.prove(part, "커밋", true, commit.clone());
+        self.parts[part].commit = Some(commit);
+        let check = self.plan.steps[part].check.clone().unwrap_or_default();
+        let mut doubts = audit::doubts(&diff, &check);
+        doubts.retain(|d| !self.accepted.contains(d));
+        if !doubts.is_empty() {
+            return self.doubt(part, doubts);
         }
+        if !self.wants_review(part) || diff.is_empty() {
+            return self.finish(part);
+        }
+        let Some(by) = self.plan.steps[part].others.first().cloned() else {
+            self.parts[part].review = Some("검토를 맡길 다른 구독이 없음".into());
+            self.parts[part].unreviewed = true;
+            return self.finish(part);
+        };
+        let step = &self.plan.steps[part];
+        let proof = self.parts[part].proof.as_deref();
+        let prompt = review::prompt(&self.plan.task, step, &diff, proof);
+        self.parts[part].phase = Phase::Reviewing;
+        vec![Action::Review {
+            part,
+            turn,
+            by,
+            cwd: self.parts[part].cwd.clone(),
+            prompt,
+        }]
+    }
+
+    /// 틀렸을 때 비싼 단계만 검토한다. 계획에 검토하는 단계가 이미 있으면 거기에 맡긴다.
+    fn wants_review(&self, part: usize) -> bool {
+        let step = &self.plan.steps[part];
+        let risky = [Topic::Security, Topic::Boundary];
+        let matters = step.duty >= Duty::T2Code || risky.iter().any(|t| step.topics.contains(t));
+        matters && !self.debates(part) && !self.plan.steps.iter().any(|s| s.reviews.contains(&part))
+    }
+
+    /// 테스트를 약하게 만든 듯한 변경. 처음에는 돌려보내고, 그래도 남으면 사람이 정한다.
+    fn doubt(&mut self, part: usize, doubts: Vec<String>) -> Vec<Action> {
+        let list = format!("- {}", doubts.join("\n- "));
+        self.prove(part, "변경 확인", false, list.clone());
+        self.parts[part].doubts = doubts;
+        let reason = format!("완료 명령을 믿기 어렵게 만드는 변경이 있습니다.\n{list}");
+        let last = self.parts[part].attempts + 1 >= MAX_ATTEMPTS;
+        if self.parts[part].warned || last {
+            return self.hold(part, reason);
+        }
+        self.parts[part].warned = true;
+        let ask = "되돌리고 원래 테스트로 통과시키세요. 이번 단계에 꼭 필요한 변경이면 그대로 두고 이유를 답하세요. 그러면 사람이 정합니다.";
+        self.retry_or_fail(part, format!("{reason}\n\n{ask}"), false)
+    }
+
+    /// 사람이 받아들이거나 다시 맡길 때까지 뒤 단계를 시작하지 않는다.
+    fn hold(&mut self, part: usize, reason: String) -> Vec<Action> {
+        self.fail(part, reason.clone());
+        self.parts[part].phase = Phase::Doubtful(clip(&reason));
+        Vec::new()
+    }
+
+    pub fn reviewed(&mut self, part: usize, turn: u64, verdict: Result<Verdict>) -> Vec<Action> {
+        if !self.current(part, turn, Phase::Reviewing) {
+            return Vec::new();
+        }
+        let by = self.plan.steps[part].others.first();
+        let by = by.map(|a| a.model.clone()).unwrap_or_default();
+        let list = |items: &[String]| format!("- {}", items.join("\n- "));
+        let verdict = match verdict {
+            Ok(verdict) => verdict,
+            Err(e) => {
+                let reason = format!("{by}에게 맡긴 검토를 받지 못함. {e:#}");
+                self.prove(part, "교차 검토", false, reason.clone());
+                self.parts[part].review = Some(reason);
+                self.parts[part].unreviewed = true;
+                return self.finish(part);
+            }
+        };
+        let clean = verdict.problems.is_empty();
+        let mut said = if clean {
+            format!("{by} 검토: 문제를 찾지 못함")
+        } else {
+            format!(
+                "{by} 검토: 문제 {}개\n{}",
+                verdict.problems.len(),
+                list(&verdict.problems)
+            )
+        };
+        if !verdict.notes.is_empty() {
+            said += &format!("\n참고\n{}", list(&verdict.notes));
+        }
+        self.prove(part, "교차 검토", clean, said.clone());
+        self.parts[part].review = Some(clip(&said));
+        self.parts[part].unreviewed = false;
+        if clean {
+            return self.finish(part);
+        }
+        self.parts[part].reviews += 1;
+        let last = self.parts[part].attempts + 1 >= MAX_ATTEMPTS;
+        if self.parts[part].reviews >= MAX_REVIEWS || last {
+            return self.hold(part, said);
+        }
+        // 검토도 틀릴 수 있으므로 반박할 길을 남긴다.
+        let evidence = format!(
+            "다른 모델이 변경을 검토해 찾은 문제입니다. 코드로 확인해서 맞으면 고치고, 틀린 지적이면 고치지 말고 이유를 답하세요.\n{}",
+            list(&verdict.problems)
+        );
+        self.retry_or_fail(part, evidence, false)
+    }
+
+    fn finish(&mut self, part: usize) -> Vec<Action> {
+        self.parts[part].evidence = None;
+        self.parts[part].doubts.clear();
+        self.parts[part].phase = if self.plan.steps[part].check.is_some() {
+            Phase::Passed
+        } else {
+            Phase::Unchecked
+        };
+        self.leave(part);
+        Vec::new()
+    }
+
+    /// 확인이 필요한 단계를 사람이 받아들인다.
+    pub fn accept(&mut self, part: usize) -> bool {
+        let Phase::Doubtful(reason) = self.parts[part].phase.clone() else {
+            return false;
+        };
+        self.prove(part, "직접 받아들임", true, reason);
+        let doubts = std::mem::take(&mut self.parts[part].doubts);
+        self.accepted.extend(doubts);
+        self.parts[part].evidence = None;
+        self.parts[part].phase = Phase::Accepted;
+        if let Some(seat) = self.parts[part].seat {
+            self.seats[seat].spoiled = false;
+        }
+        true
+    }
+
+    /// 세션이 실제로 답한 모델을 알렸다.
+    pub fn replied(&mut self, seat: usize, who: usize, model: String) {
+        let Some(place) = self.seats.get_mut(seat).filter(|_| who == 0) else {
+            return;
+        };
+        place.answered = Some(model);
+        if let Some(part) = place.busy {
+            self.note_model(part, seat);
+        }
+    }
+
+    fn note_model(&mut self, part: usize, seat: usize) {
+        let asked = self.seats[seat].live.as_ref().map(|a| a.model.clone());
+        let (Some(asked), Some(answered)) = (asked, self.seats[seat].answered.clone()) else {
+            return;
+        };
+        let other = Some(answered).filter(|answered| !answers_as(&asked, answered));
+        if let Some(answered) = other
+            .as_ref()
+            .filter(|_| self.parts[part].answered_by != other)
+        {
+            let detail = format!("{asked}에 맡겼는데 {answered}가 답함");
+            self.prove(part, "모델", false, detail);
+        }
+        self.parts[part].answered_by = other;
+    }
+
+    fn prove(&mut self, part: usize, kind: &str, ok: bool, detail: String) {
+        let step = &self.plan.steps[part].title;
+        let proof = Proof::now(&self.plan.task, step, kind, ok, detail);
+        self.proofs.push(proof);
+    }
+
+    /// 아직 저장하지 않은 확인 기록
+    pub fn take_proofs(&mut self) -> Vec<Proof> {
+        std::mem::take(&mut self.proofs)
     }
 
     fn leave(&mut self, part: usize) {
@@ -662,10 +932,15 @@ impl Run {
 
     /// 실패한 단계를 처음 횟수부터 다시 맡긴다.
     pub fn retry(&mut self, part: usize) -> bool {
-        let failed = matches!(self.parts[part].phase, Phase::Failed(_));
+        let failed = matches!(
+            self.parts[part].phase,
+            Phase::Failed(_) | Phase::Doubtful(_)
+        );
         if failed {
             self.parts[part].phase = Phase::Waiting;
             self.parts[part].attempts = 0;
+            self.parts[part].reviews = 0;
+            self.parts[part].warned = false;
             if let Some(seat) = self.parts[part].seat {
                 self.seats[seat].spoiled = false;
             }
@@ -677,7 +952,7 @@ impl Run {
     pub fn can_reassign(&self, part: usize) -> bool {
         matches!(
             self.parts[part].phase,
-            Phase::Waiting | Phase::Failed(_) | Phase::Stopped
+            Phase::Waiting | Phase::Failed(_) | Phase::Doubtful(_) | Phase::Stopped
         )
     }
 
@@ -785,6 +1060,9 @@ fn clip(text: &str) -> String {
     }
 }
 
+/// 확인 기록을 남겨 두는 날수
+pub const PROOF_DAYS: i64 = 30;
+
 /// 작업의 진행을 남긴다. 앱이 갑자기 꺼져도 끝난 단계를 다시 하지 않는다.
 pub struct Journal {
     db: Connection,
@@ -803,6 +1081,15 @@ impl Journal {
              CREATE TABLE IF NOT EXISTS runs (
                  id TEXT PRIMARY KEY,
                  state TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS proofs (
+                 id INTEGER PRIMARY KEY,
+                 at INTEGER NOT NULL,
+                 task TEXT NOT NULL,
+                 step TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 ok INTEGER NOT NULL,
+                 detail TEXT NOT NULL
              );",
         )?;
         Ok(Self { db })
@@ -820,6 +1107,49 @@ impl Journal {
     /// 합치거나 버린 작업은 지운다. 세션의 답과 명령 출력이 들어 있어 필요할 때만 둔다.
     pub fn close(&self, id: &str) -> Result<()> {
         self.db.execute("DELETE FROM runs WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// 앱이 확인한 사실을 남기고 오래된 것은 지운다.
+    pub fn prove(&self, proof: &Proof) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO proofs (at, task, step, kind, ok, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                proof.at,
+                proof.task,
+                proof.step,
+                proof.kind,
+                proof.ok,
+                proof.detail
+            ],
+        )?;
+        self.db.execute(
+            "DELETE FROM proofs WHERE at < ?1",
+            [proof.at - PROOF_DAYS * 24 * 60 * 60],
+        )?;
+        Ok(())
+    }
+
+    /// 새것부터
+    pub fn proofs(&self, limit: usize) -> Result<Vec<Proof>> {
+        let mut query = self.db.prepare(
+            "SELECT at, task, step, kind, ok, detail FROM proofs ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = query.query_map([limit as i64], |r| {
+            Ok(Proof {
+                at: r.get(0)?,
+                task: r.get(1)?,
+                step: r.get(2)?,
+                kind: r.get(3)?,
+                ok: r.get(4)?,
+                detail: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn forget_proofs(&self) -> Result<()> {
+        self.db.execute("DELETE FROM proofs", [])?;
         Ok(())
     }
 

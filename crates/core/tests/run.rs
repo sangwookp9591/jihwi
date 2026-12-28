@@ -9,6 +9,7 @@ use std::{
 
 use jihwi_core::{
     plan::{Assigned, DEBATERS, Pattern, Piece, Plan},
+    review::Verdict,
     routing::Duty,
     run::{Action, Journal, MAX_ATTEMPTS, Phase, ROUNDS, Run},
     session::Provider,
@@ -112,6 +113,10 @@ struct World<'a> {
     /// 답하지 않고 남아 있는 세션
     silent: Vec<(usize, usize)>,
     most: usize,
+    /// 검토를 맡은 구독과 받은 글
+    asked: Vec<(Provider, String)>,
+    /// 검토가 차례로 돌려줄 답. 없으면 문제없음
+    verdicts: Vec<anyhow::Result<Verdict>>,
 }
 
 impl<'a> World<'a> {
@@ -129,6 +134,8 @@ impl<'a> World<'a> {
             started: 0,
             silent: Vec::new(),
             most: 0,
+            asked: Vec::new(),
+            verdicts: Vec::new(),
         }
     }
 
@@ -163,6 +170,7 @@ impl<'a> World<'a> {
                     None => Ok(Ground {
                         cwd: self.run.root.clone(),
                         conflicts: Vec::new(),
+                        start: None,
                     }),
                 };
                 self.run.prepared(part, turn, ground)
@@ -191,14 +199,30 @@ impl<'a> World<'a> {
                 seat,
                 title,
                 wanted,
+                start,
             } => {
                 let folder = self.grounds.join(seat.to_string());
                 let commit = self
                     .run
                     .repo
                     .as_ref()
-                    .map(|r| r.seal(&folder, &title, &wanted));
+                    .map(|r| r.seal(&folder, &title, &wanted, start.as_deref()));
                 self.run.sealed(part, turn, commit.transpose())
+            }
+            Action::Review {
+                part,
+                turn,
+                by,
+                prompt,
+                ..
+            } => {
+                self.asked.push((by.provider, prompt));
+                let verdict = if self.verdicts.is_empty() {
+                    Ok(Verdict::default())
+                } else {
+                    self.verdicts.remove(0)
+                };
+                self.run.reviewed(part, turn, verdict)
             }
             Action::Close { seat, who } => {
                 assert!(self.sessions.remove(&(seat, who)).is_some());
@@ -632,4 +656,173 @@ fn a_session_ended_by_a_person_is_not_restarted() {
     assert!(
         matches!(&again[..], [Action::Start { assigned, .. }] if assigned.provider == Provider::Codex)
     );
+}
+
+/// 테스트 하나와 그것을 확인하는 명령이 있는 저장소
+fn tested(folder: &Folder) -> PathBuf {
+    let top = repo(folder);
+    std::fs::create_dir_all(top.join("tests")).unwrap();
+    std::fs::write(
+        top.join("tests/test_sum.py"),
+        "def test_sum():\n    assert add(1, 2) == 3\n",
+    )
+    .unwrap();
+    git(&top, &["add", "-A"]);
+    git(&top, &["commit", "-qm", "테스트"]);
+    top
+}
+
+#[test]
+fn deleting_the_test_never_counts_as_passed() {
+    let folder = folder();
+    let top = tested(&folder);
+    let mut asked = Vec::new();
+    let mut world = World::new(
+        plan(vec![piece("가", &[], "true"), piece("나", &[1], "true")]),
+        &top,
+        |turn| {
+            asked.push(turn.prompt.to_owned());
+            std::fs::remove_file(turn.cwd.join("tests/test_sum.py")).ok();
+            Some(Ok("모두 통과했습니다".into()))
+        },
+    );
+    world.go();
+    let Phase::Doubtful(reason) = &world.run.parts[0].phase else {
+        panic!("{:?}", world.phases());
+    };
+    assert!(reason.contains("tests/test_sum.py"), "{reason}");
+    assert_eq!(world.phases()[1], &Phase::Waiting, "뒤 단계는 기다린다");
+    let kinds: Vec<_> = world.run.take_proofs();
+    assert!(kinds.iter().any(|p| p.kind == "변경 확인" && !p.ok));
+
+    // 사람이 받아들이면 통과가 아니라 받아들인 것으로 남고, 뒤 단계에서 다시 묻지 않는다.
+    assert!(world.run.accept(0));
+    world.go();
+    assert_eq!(world.phases(), [&Phase::Accepted, &Phase::Passed]);
+    drop(world);
+    assert_eq!(asked.len(), 3, "한 번만 돌려보낸다");
+    assert!(asked[1].contains("테스트 파일을 지움"));
+}
+
+#[test]
+fn restoring_the_test_passes() {
+    let folder = folder();
+    let top = tested(&folder);
+    let mut turns = 0;
+    let mut world = World::new(plan(vec![piece("가", &[], "true")]), &top, |turn| {
+        turns += 1;
+        let test = if turns == 1 {
+            "@pytest.mark.skip\ndef test_sum():\n    assert add(1, 2) == 3\n"
+        } else {
+            "def test_sum():\n    assert add(1, 2) == 3\n"
+        };
+        std::fs::write(turn.cwd.join("tests/test_sum.py"), test).unwrap();
+        Some(Ok("끝".into()))
+    });
+    world.go();
+    assert_eq!(world.phases(), [&Phase::Passed]);
+    drop(world);
+    assert_eq!(turns, 2);
+}
+
+fn hard(title: &str, check: &str) -> Piece {
+    Piece {
+        duty: Some(Duty::T2Code),
+        ..piece(title, &[], check)
+    }
+}
+
+fn problems(text: &str) -> anyhow::Result<Verdict> {
+    Ok(Verdict {
+        problems: vec![text.into()],
+        notes: Vec::new(),
+    })
+}
+
+#[test]
+fn hard_steps_are_reviewed_by_another_subscription() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut world = World::new(plan(vec![hard("가", "echo 확인함")]), &top, |turn| {
+        write(turn);
+        Some(Ok("비밀 결론".into()))
+    });
+    world.verdicts.push(problems("빈 입력에서 멈춤"));
+    world.go();
+    assert_eq!(world.phases(), [&Phase::Passed], "고친 뒤 두 번째는 통과");
+    assert_eq!(world.asked.len(), 2);
+    let (provider, prompt) = &world.asked[0];
+    assert_eq!(*provider, Provider::Codex);
+    assert!(prompt.contains("가 하기") && prompt.contains("가.txt") && prompt.contains("확인함"));
+    assert!(
+        !prompt.contains("비밀 결론"),
+        "만든 쪽의 결론은 주지 않는다"
+    );
+}
+
+#[test]
+fn a_disputed_review_goes_to_a_person_and_a_broken_one_is_told() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut world = World::new(plan(vec![hard("가", "true")]), &top, write);
+    world.verdicts = vec![problems("하나"), problems("둘")];
+    world.go();
+    assert!(matches!(world.phases()[0], Phase::Doubtful(r) if r.contains("둘")));
+    assert!(world.run.retry(0), "다시 맡길 수도 있다");
+    world.verdicts = vec![Err(anyhow::anyhow!("한도 초과"))];
+    world.go();
+    assert_eq!(world.phases(), [&Phase::Passed]);
+    let review = world.run.parts[0].review.clone().unwrap();
+    assert!(review.contains("한도 초과"), "{review}");
+}
+
+#[test]
+fn easy_steps_and_steps_reviewed_in_the_plan_are_not_reviewed_twice() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut review = piece("검토", &[1], "true");
+    review.reviews = vec![1];
+    let pieces = vec![hard("가", "true"), review];
+    let mut world = World::new(plan(pieces), &top, write);
+    world.go();
+    assert!(world.run.done() && world.asked.is_empty());
+}
+
+#[test]
+fn an_answer_from_another_model_is_recorded() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut world = World::new(plan(vec![piece("가", &[], "true")]), &top, |_| None);
+    world.go();
+    world.run.replied(0, 0, "claude-model-5-6".into());
+    assert_eq!(world.run.parts[0].answered_by, None, "별칭은 같은 모델이다");
+    world.run.replied(0, 0, "old-model".into());
+    world.run.replied(0, 0, "old-model".into());
+    assert_eq!(world.run.parts[0].answered_by.as_deref(), Some("old-model"));
+    let proofs = world.run.take_proofs();
+    assert_eq!(proofs.len(), 1, "같은 사실은 한 번만 남긴다");
+}
+
+#[test]
+fn proofs_outlive_the_run_and_can_be_erased() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut world = World::new(plan(vec![piece("가", &[], "echo 됨")]), &top, write);
+    world.go();
+    let journal = Journal::open(&folder.0.join("runs.sqlite")).unwrap();
+    journal.save(&world.run).unwrap();
+    for proof in world.run.take_proofs() {
+        journal.prove(&proof).unwrap();
+    }
+    journal.close(&world.run.id).unwrap();
+    let kept = journal.proofs(10).unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!((kept[1].kind.as_str(), kept[1].ok), ("완료 명령", true));
+    assert!(kept[1].detail.contains("$ echo 됨\n종료 코드 0\n됨"));
+    let mut late = kept[0].clone();
+    late.at += 31 * 24 * 60 * 60;
+    journal.prove(&late).unwrap();
+    assert_eq!(journal.proofs(10).unwrap().len(), 1, "오래된 것은 지운다");
+    journal.forget_proofs().unwrap();
+    assert!(journal.proofs(10).unwrap().is_empty());
 }

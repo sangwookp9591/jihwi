@@ -36,6 +36,7 @@ commands! {
     Approve "cmd-y" "허용" Jihwi::can_answer;
     Deny "cmd-shift-y" "거부" Jihwi::can_answer;
     Inbox "cmd-i" "승인 요청 모아 보기" Jihwi::can_open_inbox;
+    Proofs "cmd-j" "확인 기록" Jihwi::can_open_proofs;
     Interrupt "cmd-." "하던 일 멈추기" Jihwi::can_interrupt;
     Verify "cmd-t" "완료 확인" Jihwi::can_verify;
     Connect "cmd-l" "결과를 넘길 세션 연결/해제" Jihwi::can_connect;

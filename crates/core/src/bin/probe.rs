@@ -105,6 +105,7 @@ fn main() -> Result<()> {
         let kind = match w.kind {
             LinkKind::Spawned => "띄움",
             LinkKind::Messaged => "메시지",
+            LinkKind::Asks => "답을 기다림",
             LinkKind::Coordinates => "조정",
             LinkKind::Relays => "연결",
         };

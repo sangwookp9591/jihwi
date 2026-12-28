@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 pub enum LinkKind {
     Spawned,
     Messaged,
+    /// 아직 답을 받지 못한 질문
+    Asks,
     Coordinates,
     /// Jihwi에서 사람이 만든 연결. 한쪽의 결과를 다른 쪽에 넘긴다.
     Relays,
@@ -65,11 +67,19 @@ pub fn age_seconds(at: &str) -> Option<i64> {
 }
 
 pub fn ago(at: &str) -> Option<String> {
-    let age = age_seconds(at)?;
-    Some(match age {
+    age_seconds(at).map(age_text)
+}
+
+/// 1970년부터 센 초로 적힌 시각
+pub fn ago_at(second: i64) -> String {
+    age_text(jiff::Timestamp::now().as_second() - second)
+}
+
+fn age_text(age: i64) -> String {
+    match age {
         ..60 => "방금".into(),
         60..3600 => format!("{}분 전", age / 60),
         3600..86400 => format!("{}시간 전", age / 3600),
         _ => format!("{}일 전", age / 86400),
-    })
+    }
 }

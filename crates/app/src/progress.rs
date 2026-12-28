@@ -12,6 +12,7 @@ use anyhow::Result;
 use gpui::{Context, prelude::*};
 use jihwi_core::{
     graph::Node,
+    run::{Phase, Proof},
     transcript::{Usage, Vital},
     verify::{self, Outcome},
 };
@@ -60,6 +61,13 @@ impl Jihwi {
             Tone::Active => return Progress::Working,
             _ => {}
         }
+        // 명령이 통과했어도 단계의 판정이 남았으면 완료로 보이지 않는다.
+        match self.verdict(&node.address) {
+            Some(Phase::Doubtful(_)) => return Progress::Failed,
+            Some(Phase::Reviewing) => return Progress::Checking,
+            Some(Phase::Accepted) => return Progress::Answered,
+            _ => {}
+        }
         match self.checks.get(&node.address).map(|c| &c.state) {
             Some(CheckState::Running(_)) => Progress::Checking,
             Some(CheckState::Done(outcome)) if outcome.passed() => Progress::Passed,
@@ -67,6 +75,15 @@ impl Jihwi {
             _ if self.answered.contains(&node.address) => Progress::Answered,
             _ => Progress::Other,
         }
+    }
+
+    /// 그 세션이 맡은 단계의 판정. 사람을 기다리는 단계가 하나라도 있으면 그것을 따른다.
+    fn verdict(&self, address: &str) -> Option<&Phase> {
+        let (seat, _) = self.works.seat_of(address)?;
+        let parts = self.run_now()?.parts.iter();
+        let mine = || parts.clone().filter(|p| p.seat == Some(seat));
+        let doubtful = mine().find(|p| matches!(p.phase, Phase::Doubtful(_)));
+        doubtful.or_else(|| mine().next_back()).map(|p| &p.phase)
     }
 
     pub fn progress_of(&self, address: &str) -> Option<Progress> {
@@ -78,8 +95,18 @@ impl Jihwi {
         nodes.find(|n| n.address == address)
     }
 
-    pub fn progress_label<'a>(&self, node: &'a Node) -> &'a str {
-        match self.progress(node) {
+    pub fn progress_label(&self, node: &Node) -> String {
+        if let Some(trouble) = self.troubles.get(&node.address) {
+            return trouble.label();
+        }
+        let progress = self.progress(node);
+        if !matches!(progress, Progress::Working | Progress::Waiting)
+            && let Some(phase @ (Phase::Doubtful(_) | Phase::Reviewing | Phase::Accepted)) =
+                self.verdict(&node.address)
+        {
+            return phase.label().to_owned();
+        }
+        let label = match progress {
             Progress::Working if node.state == "active?" => state_label(&node.state),
             Progress::Working => "작업 중",
             Progress::Answered => "응답 끝남, 확인 전",
@@ -87,7 +114,8 @@ impl Jihwi {
             Progress::Passed => "완료 확인됨",
             Progress::Failed => "완료 확인 실패",
             Progress::Waiting | Progress::Other => state_label(&node.state),
-        }
+        };
+        label.to_owned()
     }
 
     /// 직접 띄운 세션은 프로토콜이 알려준 값을, 나머지는 기록에서 읽은 값을 쓴다.
@@ -161,10 +189,11 @@ impl Jihwi {
         }
         check.state = CheckState::Running(stop.clone());
         let (command, cwd) = (check.command.clone(), check.cwd.clone());
+        let asked = command.clone();
         let (run, address, mine) = (self.run.clone(), address.to_owned(), stop.clone());
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { run(&command, &cwd, &stop) })
+                .background_spawn(async move { run(&asked, &cwd, &stop) })
                 .await;
             this.update(cx, |this, cx| {
                 // 그사이 다시 실행했거나 세션이 다시 일을 시작했으면 옛 결과다.
@@ -177,6 +206,7 @@ impl Jihwi {
                         Ok(outcome) => CheckState::Done(outcome),
                         Err(e) => CheckState::Broken(format!("{e:#}")),
                     };
+                    this.keep_proof(&address, &command, &outcome);
                     this.seat_checked(&address, outcome, cx);
                     cx.notify();
                 }
@@ -184,6 +214,24 @@ impl Jihwi {
             .ok();
         })
         .detach();
+    }
+
+    /// 나눈 작업의 확인은 엔진이 남기므로 혼자 도는 세션의 것만 남긴다.
+    fn keep_proof(&mut self, address: &str, command: &str, outcome: &Result<Outcome, String>) {
+        if self.runs.checks(address) {
+            return;
+        }
+        let task = self.node(address).map(|n| n.label.clone());
+        let task = task.unwrap_or_else(|| address.to_owned());
+        let ok = outcome.as_ref().is_ok_and(Outcome::passed);
+        let detail = match outcome {
+            Ok(outcome) => outcome.evidence(command),
+            Err(reason) => format!("$ {command}\n{reason}"),
+        };
+        let proof = Proof::now(&task, "", "완료 명령", ok, detail);
+        if let Err(e) = self.runs.prove(&proof) {
+            self.works.warning = Some(format!("확인 기록을 남기지 못함. {e:#}"));
+        }
     }
 
     /// 도는 명령까지 멈추고 확인을 없앤다.

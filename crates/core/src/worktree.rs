@@ -29,6 +29,15 @@ pub struct Ground {
     pub cwd: PathBuf,
     /// 합치다 충돌해서 세션이 직접 합쳐야 하는 커밋
     pub conflicts: Vec<String>,
+    /// 단계가 일을 시작할 때의 커밋. 저장소가 아니면 없다.
+    pub start: Option<String>,
+}
+
+/// 단계가 남긴 커밋과 그 내용
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sealed {
+    pub commit: String,
+    pub diff: String,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<Output> {
@@ -126,11 +135,24 @@ impl Repo {
             "커밋된 폴더가 아님: {}",
             self.prefix.display()
         );
-        Ok(Ground { cwd, conflicts })
+        let start = Some(ask(folder, &["rev-parse", "HEAD"])?);
+        Ok(Ground {
+            cwd,
+            conflicts,
+            start,
+        })
     }
 
     /// 단계가 바꾼 것을 커밋으로 남긴다. `wanted`가 모두 합쳐져 있어야 한다.
-    pub fn seal(&self, folder: &Path, title: &str, wanted: &[String]) -> Result<String> {
+    ///
+    /// `start` 뒤의 변경을 함께 돌려준다. 세션이 직접 커밋한 변경도 빠지지 않는다.
+    pub fn seal(
+        &self,
+        folder: &Path,
+        title: &str,
+        wanted: &[String],
+        start: Option<&str>,
+    ) -> Result<Sealed> {
         let open = ask(folder, &["diff", "--name-only", "--diff-filter=U"])?;
         ensure!(open.is_empty(), "충돌을 해결하지 않은 파일이 있음: {open}");
         ask(folder, &["add", "-A"])?;
@@ -147,7 +169,26 @@ impl Repo {
                 "앞 단계의 커밋 {commit}이 합쳐지지 않음"
             );
         }
-        ask(folder, &["rev-parse", "HEAD"])
+        let commit = ask(folder, &["rev-parse", "HEAD"])?;
+        let start = start.unwrap_or(&self.base);
+        // 사용자의 git 설정이 출력 형식을 바꾸지 못하게 한다.
+        let diff = ask(
+            folder,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--find-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                start,
+                &commit,
+            ],
+        )?;
+        Ok(Sealed { commit, diff })
     }
 
     /// 합치면 바뀌는 양. 바뀐 것이 없으면 None

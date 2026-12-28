@@ -16,9 +16,10 @@ use jihwi_core::{
     control::Job,
     model::{Certainty, Fact, LinkKind},
     plan::{Pattern, Piece, Plan},
+    review::Verdict,
     routing::Duty,
     run::Phase,
-    session::{Agent, Ask, Line, Spec, Update},
+    session::{Agent, Ask, Choice, Line, Provider, Spec, Update},
     transcript::Usage,
     verify::Outcome,
 };
@@ -1191,4 +1192,146 @@ async fn a_full_session_is_replaced_before_it_tries_again(cx: &mut TestAppContex
     let spec = app.log.lock().unwrap().specs[1].clone();
     assert!(spec.prompt.contains("가 하기") && spec.prompt.contains("종료 코드 1"));
     assert!(app.calls().contains(&"0 close".to_owned()));
+}
+
+#[gpui::test]
+async fn a_weakened_test_waits_for_a_person(cx: &mut TestAppContext) {
+    let repo = Repo::new("doubt");
+    std::fs::create_dir_all(repo.top().join("tests")).unwrap();
+    std::fs::write(repo.top().join("tests/a.rs"), "#[test]\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-qm", "테스트"]);
+    let mut app = App::open(cx).await;
+    let mut first = piece("가", &[], "a");
+    first.check = "make test".into();
+    app.run_in(&repo, vec![first, piece("나", &[1], "b")]);
+    let cwd = app.log.lock().unwrap().specs[0].cwd.clone();
+    std::fs::remove_file(cwd.join("tests/a.rs")).unwrap();
+    app.answer(0);
+    assert_eq!(app.phases()[0], Phase::Running, "한 번은 돌려보낸다");
+    app.answer(0);
+    assert!(matches!(app.phases()[0], Phase::Doubtful(_)));
+    assert_eq!(app.phases()[1], Phase::Waiting);
+    assert_eq!(
+        app.progress("claude:0"),
+        Progress::Failed,
+        "그래프에서도 완료로 보이지 않는다"
+    );
+    app.keys("cmd-y");
+    assert!(
+        matches!(app.phases()[0], Phase::Doubtful(_)),
+        "그 단계를 고르기 전에는 받아들이지 않는다"
+    );
+    app.keys("down cmd-y");
+    assert_eq!(app.phases()[..2], [Phase::Accepted, Phase::Running]);
+    assert_ne!(app.progress("claude:0"), Progress::Passed);
+}
+
+#[gpui::test]
+async fn hard_work_is_reviewed_by_another_subscription(cx: &mut TestAppContext) {
+    let repo = Repo::new("review");
+    let mut app = App::open(cx).await;
+    let asked: Arc<Mutex<Vec<(Provider, String)>>> = Arc::default();
+    let log = asked.clone();
+    let choice = |provider: Provider, model: &str| Choice {
+        provider,
+        model: model.into(),
+        name: model.into(),
+        efforts: vec!["medium".into(), "high".into()],
+    };
+    app.view.update(&mut app.cx, |view, cx| {
+        view.set_models(
+            vec![
+                choice(Provider::Claude, "opus"),
+                choice(Provider::Codex, "gpt-6.2-sol"),
+                choice(Provider::Codex, "gpt-6.3-astra"),
+            ],
+            cx,
+        );
+        view.replace_review(Arc::new(move |by, _, prompt, _| {
+            log.lock().unwrap().push((by.provider, prompt.into()));
+            Ok(Verdict::default())
+        }));
+    });
+    let mut first = piece("가", &[], "a");
+    first.duty = Some(Duty::T2Judge);
+    app.run_in(&repo, vec![first, piece("나", &[1], "b")]);
+    let maker = app.log.lock().unwrap().specs[0].provider;
+    app.work_and_answer(0, "a.txt");
+    assert_eq!(
+        app.phases()[0],
+        Phase::Unchecked,
+        "명령이 없으면 통과가 아니다"
+    );
+    let asked = asked.lock().unwrap();
+    let review = app
+        .view
+        .read_with(&app.cx, |v, _| v.run_now().unwrap().parts[0].review.clone());
+    assert_eq!(asked.len(), 1, "{review:?}");
+    assert_ne!(asked[0].0, maker, "만든 쪽과 다른 구독이다");
+    assert!(asked[0].1.contains("a.txt") && !asked[0].1.contains("모두 완료했습니다"));
+}
+
+#[gpui::test]
+async fn proofs_are_listed_and_erased_from_the_app(cx: &mut TestAppContext) {
+    let repo = Repo::new("proofs");
+    let mut app = App::open(cx).await;
+    app.keys("cmd-j");
+    assert!(app.warning().contains("기록이 없음"));
+    app.load_runs(&repo);
+    let session = app.begin("고치기", "claude:a");
+    app.event(session, Update::Idle);
+    app.log.lock().unwrap().code = 2;
+    app.keys("cmd-t");
+    app.text("make test");
+    app.keys("enter");
+    app.keys("cmd-j");
+    assert_eq!(app.purpose(), Purpose::Proofs);
+    let proofs = app.view.read_with(&app.cx, |v, _| v.proofs().to_vec());
+    assert_eq!(proofs.len(), 1);
+    assert!(!proofs[0].ok && proofs[0].detail.contains("종료 코드 2"));
+    app.keys("cmd-backspace");
+    app.keys("enter");
+    assert!(app.warning().contains("삭제"), "낱말을 적어야 지운다");
+    app.text("삭제");
+    app.keys("enter");
+    app.keys("cmd-j");
+    assert!(app.warning().contains("기록이 없음"));
+}
+
+#[gpui::test]
+async fn a_quiet_session_is_pointed_out(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    // 불빛이 밝기를 바꿀 때마다 깨면 한 시간을 돌리는 데 오래 걸린다.
+    app.cx.update(|_, cx| cx.set_reduce_motion(true));
+    let session = app.begin("오래 걸리는 일", "claude:a");
+    let label = |app: &mut App| {
+        app.see(Vec::new());
+        app.view.read_with(&app.cx, |v, _| {
+            v.progress_label(v.node("claude:a").unwrap())
+        })
+    };
+    app.wait(14 * 60 * 1000);
+    assert_eq!(label(&mut app), "작업 중");
+    app.wait(2 * 60 * 1000);
+    assert_eq!(label(&mut app), "16분째 조용함");
+    app.event(session, Update::Tool("cargo test".into()));
+    assert_eq!(label(&mut app), "작업 중");
+    app.event(session, Update::Idle);
+    app.wait(60 * 60 * 1000);
+    app.keys("escape");
+    app.event(session, Update::Working);
+    assert_eq!(label(&mut app), "작업 중", "새 일을 받은 때부터 센다");
+}
+
+#[gpui::test]
+async fn another_model_answering_is_noticed(cx: &mut TestAppContext) {
+    let repo = Repo::new("model");
+    let mut app = App::open(cx).await;
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[1], "b")]);
+    app.event(0, Update::Model("claude-old-1".into()));
+    let other = app.view.read_with(&app.cx, |v, _| {
+        v.run_now().unwrap().parts[0].answered_by.clone()
+    });
+    assert_eq!(other.as_deref(), Some("claude-old-1"));
 }

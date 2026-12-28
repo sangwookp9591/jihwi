@@ -17,9 +17,11 @@ use jihwi_core::{
     control::{self, Job},
     graph::Node,
     model::{Certainty, Fact, LinkKind},
-    plan::Piece,
+    plan::{Assigned, Piece},
     planner,
+    review::{self, Verdict},
     routing::Rules,
+    run::Proof,
     session::{self, Agent, Ask, Choice, Line, Provider, Record, Session, Spec, State, Update},
     settings::{Settings, WhenFull},
     transcript::{self, Usage},
@@ -47,6 +49,9 @@ pub type ReadHistory = Arc<dyn Fn(&str) -> Result<Vec<Line>> + Send + Sync>;
 /// 할 일을 조각으로 나누는 방법
 pub type SplitTask =
     Arc<dyn Fn(&planner::Request, &Rules, &AtomicBool) -> Result<Vec<Piece>> + Send + Sync>;
+/// 다른 모델에게 변경을 검토시키는 방법
+pub type ReviewTask =
+    Arc<dyn Fn(&Assigned, PathBuf, &str, &AtomicBool) -> Result<Verdict> + Send + Sync>;
 pub type Perform = Arc<dyn Fn(&Job) -> Result<()> + Send + Sync>;
 
 pub(crate) struct Work {
@@ -66,6 +71,8 @@ pub(crate) struct Work {
     seat: Option<(usize, usize)>,
     /// 여러 세션의 작업에 속하는지
     member: bool,
+    /// CLI가 마지막으로 무언가 알린 시각
+    pub(crate) touched: Option<Instant>,
 }
 
 /// 컨텍스트가 찬 세션에 보내는 마지막 부탁
@@ -150,6 +157,8 @@ pub(crate) struct Confirm {
     pub scope: Option<Scope>,
     /// 여러 세션의 작업을 끝맺을 때의 방법
     pub end: Option<End>,
+    /// 확인 기록을 지우는지
+    pub forget: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +190,11 @@ pub(crate) enum Mode {
     Run,
     /// 모든 세션의 승인 요청을 모아 본다.
     Inbox,
+    /// 앱이 확인한 기록을 본다.
+    Proofs {
+        list: Vec<Proof>,
+        row: usize,
+    },
     Check {
         address: String,
         cwd: PathBuf,
@@ -205,6 +219,7 @@ pub enum Purpose {
     EditStep,
     Run,
     Inbox,
+    Proofs,
 }
 
 pub(crate) struct Works {
@@ -216,6 +231,7 @@ pub(crate) struct Works {
     pub settings: Settings,
     pub rules: Rules,
     pub(crate) split: SplitTask,
+    pub(crate) review: ReviewTask,
     pub models: Vec<Choice>,
     launch: Launch,
     perform: Perform,
@@ -241,6 +257,7 @@ impl Default for Works {
             settings: Settings::default(),
             rules: Rules::default(),
             split: Arc::new(planner::split),
+            review: Arc::new(review::review),
             models,
             launch: Box::new(|spec, sink| Ok(Box::new(Session::start(spec, sink)?))),
             perform: Arc::new(control::perform),
@@ -258,6 +275,12 @@ impl Works {
     pub fn calm(&mut self) {
         self.warning = None;
         self.quitting = false;
+    }
+
+    /// 그 세션이 마지막으로 무언가 알린 시각
+    pub fn touched(&self, address: &str) -> Option<Instant> {
+        let mut own = self.list.iter();
+        own.find(|w| w.record.address == address)?.touched
     }
 
     fn by_key(&self, key: usize) -> Option<&Work> {
@@ -393,6 +416,10 @@ impl Jihwi {
         self.works.perform = perform;
         self.works.read = read;
         self.run = run;
+    }
+
+    pub fn replace_review(&mut self, review: ReviewTask) {
+        self.works.review = review;
     }
 
     pub fn replace_split(&mut self, split: SplitTask) {
@@ -546,6 +573,7 @@ impl Jihwi {
             Mode::Plan(_) => Purpose::Plan,
             Mode::Run => Purpose::Run,
             Mode::Inbox => Purpose::Inbox,
+            Mode::Proofs { .. } => Purpose::Proofs,
             Mode::Browse if self.detail != Detail::Open => Purpose::Find,
             Mode::Browse => match self.selected_work() {
                 Some(work) if !work.record.asks.is_empty() => Purpose::Answer,
@@ -631,6 +659,7 @@ impl Jihwi {
     pub(crate) fn can_answer(&self) -> bool {
         self.purpose() == Purpose::Answer
             || self.purpose() == Purpose::Inbox && self.selected_ask().is_some()
+            || self.purpose() == Purpose::Run && self.doubtful_row().is_some()
     }
 
     pub(crate) fn can_interrupt(&self) -> bool {
@@ -703,6 +732,10 @@ impl Jihwi {
             Purpose::Planning => "단계를 나누는 중".into(),
             Purpose::Plan => "시작하기 전에 모두 바꿀 수 있습니다".into(),
             Purpose::EditStep => self.edit_placeholder().into(),
+            Purpose::Proofs => "↑↓ 고르기".into(),
+            Purpose::Run if self.doubtful_row().is_some() => {
+                "⌘Y 받아들이기, tab 다시 맡기기".into()
+            }
             Purpose::Run => "남은 단계는 도는 중에도 바꿀 수 있습니다".into(),
             Purpose::Confirm => match &self.works.mode {
                 Mode::Confirm(Confirm {
@@ -728,7 +761,7 @@ impl Jihwi {
             Purpose::Compose if text.is_empty() => {}
             Purpose::Compose => self.draft(text, window, cx),
             Purpose::Folder => self.start(window, cx),
-            Purpose::Answer | Purpose::Inbox => {}
+            Purpose::Answer | Purpose::Inbox | Purpose::Proofs => {}
             Purpose::Run => self.enter_run(window, cx),
             Purpose::Instruct if text.is_empty() => {}
             Purpose::Instruct => self.instruct(text, window, cx),
@@ -912,6 +945,7 @@ impl Jihwi {
             task,
             seat: None,
             member: false,
+            touched: None,
         });
         cx.spawn(async move |this, cx| {
             while let Some(update) = updates.next().await {
@@ -1018,9 +1052,17 @@ impl Jihwi {
             let seat = self.works.by_key(key).and_then(|w| w.seat);
             seat.is_some_and(|seat| self.may_not_act(seat))
         });
+        let answered_by = match &update {
+            Update::Model(model) => Some(model.clone()),
+            Update::Started { model, .. } => model.clone(),
+            _ => None,
+        };
+        let now = cx.background_executor().now();
         let Some(work) = self.works.by_key_mut(key) else {
             return;
         };
+        work.touched = Some(now);
+        let place = work.seat;
         let (before, old) = (work.record.fact(), work.record.address.clone());
         work.record.apply(update);
         if let Some((id, title)) = forbidden {
@@ -1069,6 +1111,9 @@ impl Jihwi {
         let changed = changed || handoff.is_some();
         if let Some(message) = handoff {
             self.hand_over(key, message, cx);
+        }
+        if let (Some(place), Some(model)) = (place, answered_by) {
+            self.seat_replied(place, model);
         }
         if let Some((seat, answer)) = answered {
             self.seat_answered(seat, answer, cx);
@@ -1138,6 +1183,7 @@ impl Jihwi {
             own: Vec::new(),
             scope: None,
             end: None,
+            forget: false,
             jobs: vec![
                 Job::CheckResume {
                     address: address.clone(),
@@ -1210,6 +1256,10 @@ impl Jihwi {
         }
         if self.purpose() == Purpose::Run {
             self.ask_end(End::Discard, cx);
+            return;
+        }
+        if self.purpose() == Purpose::Proofs {
+            self.ask_forget(cx);
             return;
         }
         self.confirm_end(true, window, cx);
@@ -1341,6 +1391,7 @@ impl Jihwi {
             handoff: None,
             scope: Some(scope),
             end: None,
+            forget: false,
         }
     }
 
@@ -1415,6 +1466,7 @@ impl Jihwi {
             handoff: None,
             scope: None,
             end: None,
+            forget: false,
         });
         self.clear_input(window, cx);
         cx.notify();
@@ -1433,6 +1485,13 @@ impl Jihwi {
             return;
         };
         self.clear_input(window, cx);
+        if confirm.forget {
+            self.works.warning = Some(match self.runs.forget_proofs() {
+                Ok(()) => "확인 기록을 지움".into(),
+                Err(e) => format!("확인 기록을 지우지 못함. {e:#}"),
+            });
+            return;
+        }
         if let Some(end) = confirm.end {
             self.end_run(end, cx);
             return;
@@ -1568,6 +1627,10 @@ impl Jihwi {
     }
 
     pub(crate) fn approve(&mut self, _: &Approve, window: &mut Window, cx: &mut Context<Self>) {
+        if self.purpose() == Purpose::Run {
+            self.settle_step(true, cx);
+            return;
+        }
         let text = self.typed(cx).to_lowercase();
         if let Some(risk) = self.selected_ask().and_then(|a| a.risk.as_ref())
             && self.can_answer()
@@ -1581,6 +1644,10 @@ impl Jihwi {
     }
 
     pub(crate) fn deny(&mut self, _: &Deny, window: &mut Window, cx: &mut Context<Self>) {
+        if self.purpose() == Purpose::Run {
+            self.settle_step(false, cx);
+            return;
+        }
         self.answer(false, window, cx);
     }
 
@@ -1615,7 +1682,7 @@ impl Jihwi {
     pub(crate) fn note_shown(&mut self, cx: &Context<Self>) {
         let ask = self
             .selected_work()
-            .filter(|_| self.can_answer())
+            .filter(|_| self.can_answer() && self.purpose() != Purpose::Run)
             .and_then(|w| Some(ask_key(&(w.key, w.record.asks.front()?.id.clone()))));
         if self.works.shown.as_ref().map(|(shown, _)| shown) != ask.as_ref() {
             let now = cx.background_executor().now();
@@ -1823,7 +1890,7 @@ impl Jihwi {
             .clone()
             .unwrap_or_else(|| "모델 알 수 없음".into());
         let other = asked
-            .filter(|asked| !model.contains(asked))
+            .filter(|asked| !session::answers_as(asked, &model))
             .map(str::to_owned);
         let effort = vital.effort.clone().unwrap_or_default();
         let progress = self.progress(node);
@@ -1948,7 +2015,7 @@ impl Jihwi {
                         small()
                             .mt(px(6.0))
                             .child(mark(progress, &node.state, self.glow, theme))
-                            .child(self.progress_label(node).to_owned())
+                            .child(self.progress_label(node))
                             .child(model)
                             .child(effort),
                     )
@@ -1967,6 +2034,14 @@ impl Jihwi {
                         small()
                             .text_color(color(theme.attention))
                             .child(format!("요청한 모델은 {asked}"))
+                    }))
+                    .children(self.troubles.get(&node.address).map(|trouble| {
+                        div()
+                            .mt(px(6.0))
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(color(theme.attention))
+                            .child(trouble.advice())
                     }))
                     .children(links)
                     .children(check),

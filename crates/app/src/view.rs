@@ -16,11 +16,12 @@ use jihwi_core::{
     model::{Certainty, Fact, LinkKind, age_seconds, ago},
     session::{Line, Provider},
     transcript::Vital,
+    watch::{self, Trouble},
 };
 
 use crate::{
     command::{
-        self, Approve, COMMANDS, Deny, Dismiss, MoveDown, MoveLeft, MoveRight, MoveUp,
+        self, Approve, COMMANDS, Delete, Deny, Dismiss, MoveDown, MoveLeft, MoveRight, MoveUp,
         NextAttention, Open, PlanWork, ShowCommands,
     },
     input::TextInput,
@@ -78,6 +79,10 @@ pub struct Jihwi {
     /// 앱을 켠 뒤로 응답이 끝난 세션
     pub(crate) answered: HashSet<String>,
     pub(crate) run: RunCheck,
+    /// 답을 못 받거나 멈춘 듯한 세션
+    pub(crate) troubles: HashMap<String, Trouble>,
+    /// 직접 띄운 세션의 상태가 바뀐 시각
+    since: HashMap<String, (String, Instant)>,
     /// 열어 본 밖의 세션과 그 대화. 저장하지 않는다.
     pub(crate) history: Option<(String, Vec<Line>)>,
     /// 작업 중 표시의 진하기
@@ -135,6 +140,8 @@ impl Jihwi {
             checks: HashMap::new(),
             answered: HashSet::new(),
             run: default_run(),
+            troubles: HashMap::new(),
+            since: HashMap::new(),
             history: None,
             glow: 1.0,
             observed: Vec::new(),
@@ -193,8 +200,36 @@ impl Jihwi {
             .iter()
             .map(|n| (n.node.address.clone(), n.node.state.clone()))
             .collect();
-        self.set_layout(layout::layout(&graph::build(&facts)), cx);
+        let graph = graph::build(&facts);
+        self.find_troubles(&graph, cx);
+        self.set_layout(layout::layout(&graph), cx);
         self.note_progress(&before, cx);
+    }
+
+    fn find_troubles(&mut self, graph: &graph::Graph, cx: &Context<Self>) {
+        let now = cx.background_executor().now();
+        let mut since = std::mem::take(&mut self.since);
+        for node in graph.node_weights() {
+            if self.record(&node.address).is_some() {
+                let old = since.remove(&node.address);
+                let old = old.filter(|(state, _)| *state == node.state);
+                let entry = old.unwrap_or_else(|| (node.state.clone(), now));
+                self.since.insert(node.address.clone(), entry);
+            }
+        }
+        self.troubles = watch::troubles(graph, |address| match self.since.get(address) {
+            // 쉬던 세션에 새 일을 시키면 그때부터 센다.
+            Some((_, changed)) => {
+                let last = self.works.touched(address).unwrap_or(*changed);
+                Some(now.saturating_duration_since(last.max(*changed)))
+            }
+            None => self.vitals.get(address)?.quiet,
+        });
+    }
+
+    /// 사람이 봐야 하는 세션인지
+    fn needs_person(&self, node: &graph::Node) -> bool {
+        tone(&node.state) == Tone::Attention || self.troubles.contains_key(&node.address)
     }
 
     fn breathe(&mut self, elapsed: Duration, cx: &mut Context<Self>) -> bool {
@@ -278,12 +313,7 @@ impl Jihwi {
     }
 
     pub(crate) fn has_attention(&self) -> bool {
-        self.browsing()
-            && self
-                .layout
-                .nodes
-                .iter()
-                .any(|n| tone(&n.node.state) == Tone::Attention)
+        self.browsing() && self.layout.nodes.iter().any(|n| self.needs_person(&n.node))
     }
 
     fn matches(&self, node: &Placed) -> bool {
@@ -400,6 +430,15 @@ impl Jihwi {
             match step {
                 Step::Up => self.step_inbox(-1),
                 Step::Down => self.step_inbox(1),
+                Step::Left | Step::Right => {}
+            }
+            cx.notify();
+            return;
+        }
+        if self.purpose() == Purpose::Proofs {
+            match step {
+                Step::Up => self.step_proofs(-1),
+                Step::Down => self.step_proofs(1),
                 Step::Left | Step::Right => {}
             }
             cx.notify();
@@ -523,7 +562,7 @@ impl Jihwi {
         let from = self.selected_index().map_or(0, |i| i + 1);
         let next = (0..nodes.len())
             .map(|i| (from + i) % nodes.len())
-            .find(|&i| tone(&nodes[i].node.state) == Tone::Attention);
+            .find(|&i| self.needs_person(&nodes[i].node));
         if let Some(next) = next {
             self.select(next, window, cx);
         }
@@ -693,8 +732,8 @@ impl Jihwi {
             }
             let touches = selected.is_some_and(|s| link.from == s || link.to == s);
             let dashed = link.certainty == Certainty::Inferred;
-            let flows = matches!(link.kind, LinkKind::Messaged | LinkKind::Relays);
-            let recent = *recent || link.kind == LinkKind::Relays;
+            let flows = !matches!(link.kind, LinkKind::Spawned | LinkKind::Coordinates);
+            let recent = *recent || matches!(link.kind, LinkKind::Relays | LinkKind::Asks);
             let style = match (flows, touches) {
                 (true, true) => 6,
                 (true, false) if recent => 3,
@@ -738,7 +777,9 @@ impl Jihwi {
             facts.push(format!("끝남 {}", placed.ended));
         }
         let percent = vital.usage.and_then(|u| u.percent());
-        let status = self.progress_label(node).to_owned();
+        let status = self.progress_label(node);
+        let stuck = self.troubles.contains_key(&node.address);
+        let progress = if stuck { Progress::Waiting } else { progress };
         let spoken = [
             service(&node.agent).to_owned(),
             model.clone(),
@@ -873,8 +914,12 @@ impl Jihwi {
         let index = self.selected_index()?;
         let placed = &self.layout.nodes[index];
         let node = &placed.node;
+        let trouble = self.troubles.get(&node.address);
         let mut facts = vec![
-            ("상태", state_label(&node.state).to_owned()),
+            (
+                "상태",
+                trouble.map_or_else(|| state_label(&node.state).to_owned(), Trouble::advice),
+            ),
             ("종류", node.agent.clone()),
         ];
         let vital = self.vital(node);
@@ -907,6 +952,8 @@ impl Jihwi {
             let verb = match (link.kind, outgoing) {
                 (LinkKind::Messaged, true) => format!("보냄 {}", link.count),
                 (LinkKind::Messaged, false) => format!("받음 {}", link.count),
+                (LinkKind::Asks, true) => "답 기다림".into(),
+                (LinkKind::Asks, false) => "질문 받음".into(),
                 (LinkKind::Spawned, true) => "띄움".into(),
                 (LinkKind::Spawned, false) => "띄운 쪽".into(),
                 (LinkKind::Coordinates, true) => "조정함".into(),
@@ -918,10 +965,10 @@ impl Jihwi {
             if link.certainty == Certainty::Inferred {
                 note = "추정".into();
             }
-            let ink = if link.kind == LinkKind::Messaged {
-                theme.message
-            } else {
-                theme.muted
+            let ink = match link.kind {
+                LinkKind::Messaged => theme.message,
+                LinkKind::Asks => theme.attention,
+                _ => theme.muted,
             };
             div()
                 .flex()
@@ -1147,6 +1194,14 @@ impl Jihwi {
                     close,
                 ];
             }
+            Purpose::Proofs => {
+                let erase: Option<ActionOf> = Some(|| Box::new(Delete));
+                return vec![
+                    arrows("↑↓", "고르기"),
+                    ("⌘⌫".into(), "모두 지우기", erase),
+                    ("esc".into(), "닫기", Some(|| Box::new(Dismiss))),
+                ];
+            }
             Purpose::Settings => {
                 return vec![arrows("↑↓", "항목"), arrows("←→", "바꾸기"), close];
             }
@@ -1169,7 +1224,7 @@ impl Jihwi {
             hints.push((keys, "이동", None));
         }
         // 지우기와 연결은 ⌘K 목록에만 두어 한 줄에 들어가게 한다.
-        let mut hidden = vec!["cmd-q", "cmd-l", "cmd-backspace"];
+        let mut hidden = vec!["cmd-q", "cmd-l", "cmd-j", "cmd-backspace"];
         if self.detail == Detail::Open {
             hidden.extend(["cmd-shift-e", "cmd-,"]);
         }
@@ -1311,6 +1366,7 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::deny))
             .on_action(cx.listener(Self::interrupt))
             .on_action(cx.listener(Self::open_inbox))
+            .on_action(cx.listener(Self::open_proofs))
             .on_action(cx.listener(Self::connect))
             .on_action(cx.listener(Self::verify))
             .on_action(cx.listener(Self::clean_up))
@@ -1339,6 +1395,7 @@ impl Render for Jihwi {
             .children(self.render_plan(theme, cx))
             .children(self.render_run(theme, cx))
             .children(self.render_inbox(theme, cx))
+            .children(self.render_proofs(theme, cx))
             .children(self.render_confirm(theme))
             .children(self.render_check(theme))
             .children(self.render_settings(theme, cx))
@@ -1399,7 +1456,7 @@ fn curve(
     b: (f32, f32),
 ) -> [Point<Pixels>; 4] {
     // 메시지 선은 같은 두 노드의 계층 선과 겹치지 않게 조금 내린다.
-    let shift = if link.kind == LinkKind::Messaged {
+    let shift = if matches!(link.kind, LinkKind::Messaged | LinkKind::Asks) {
         6.0
     } else {
         0.0

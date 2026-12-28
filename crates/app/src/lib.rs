@@ -3,6 +3,7 @@ pub mod icons;
 pub mod input;
 pub mod plan;
 pub mod progress;
+mod proofs;
 pub mod run;
 pub mod settings;
 pub mod theme;

@@ -480,3 +480,33 @@ fn close_ends_a_process_that_ignores_the_signal() {
     session.close();
     assert_eq!(next(&rx), Update::Exited(None));
 }
+
+#[test]
+fn claude_reports_the_model_that_really_answered() {
+    let mut d = driver(&spec(Provider::Claude));
+    updates(
+        &mut *d,
+        json!({"type": "system", "subtype": "init", "session_id": "s1", "model": "claude-opus-5-6"}),
+    );
+    let answer = |model: &str| {
+        json!({"type": "assistant", "parent_tool_use_id": null,
+        "message": {"model": model, "content": [{"type": "text", "text": "안녕"}]}})
+    };
+    let text = Update::Text("안녕".into());
+    let mut said = |model: &str| updates(&mut *d, answer(model));
+    assert_eq!(
+        said("claude-opus-5-6"),
+        std::slice::from_ref(&text),
+        "같으면 조용하다"
+    );
+    assert_eq!(
+        said("claude-opus-5-5"),
+        [Update::Model("claude-opus-5-5".into()), text.clone()]
+    );
+    assert_eq!(
+        said("claude-opus-5-5"),
+        std::slice::from_ref(&text),
+        "한 번만 알린다"
+    );
+    assert_eq!(said("<synthetic>"), [text], "CLI가 만든 글은 모델이 아니다");
+}

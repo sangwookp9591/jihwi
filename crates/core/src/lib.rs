@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod budget;
 pub mod control;
 pub mod graph;
@@ -6,6 +7,7 @@ pub mod model;
 pub mod plan;
 pub mod planner;
 pub mod provider;
+pub mod review;
 pub mod routing;
 pub mod run;
 pub mod session;
@@ -13,4 +15,5 @@ pub mod settings;
 pub mod store;
 pub mod transcript;
 pub mod verify;
+pub mod watch;
 pub mod worktree;

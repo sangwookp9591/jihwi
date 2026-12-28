@@ -3,25 +3,32 @@
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    Animation, AnimationExt, Context, FontWeight, Role, Window, div, ease_out_quint, prelude::*, px,
+    Animation, AnimationExt, Context, FontWeight, Role, ScrollHandle, Window, div, ease_out_quint,
+    prelude::*, px,
 };
 use jihwi_core::{
     budget::BudgetState,
     model::{Certainty, Fact, LinkKind},
     plan::{Pattern, Plan},
-    run::{Action, Journal, MAX_ATTEMPTS, Phase, Run},
+    run::{Action, Journal, MAX_ATTEMPTS, Phase, Proof, Run},
     session::{Line, Provider, Spec},
     verify::Outcome,
     worktree::{Ground, Repo},
 };
 
 use crate::{
-    command::{Delete, Dismiss, Inbox, Interrupt, MoveRight, NextAttention, Open, PlanWork},
+    command::{
+        Approve, Delete, Dismiss, Inbox, Interrupt, MoveRight, NextAttention, Open, PlanWork,
+    },
     plan::{turn_effort, turn_model},
     progress::short_model,
     theme::{Theme, color},
@@ -50,12 +57,33 @@ pub(crate) struct Runs {
     busy: bool,
     /// 뒤에서 도는 git 명령의 수
     pending: usize,
+    /// 도는 검토를 멈추는 표시
+    reviews: Vec<Arc<AtomicBool>>,
     row: usize,
+    pub scroll: ScrollHandle,
 }
 
 impl Runs {
     fn folder(&self, id: &str) -> PathBuf {
         self.grounds.join(id)
+    }
+
+    /// 나눈 작업의 단계를 확인하는 중인지
+    pub fn checks(&self, address: &str) -> bool {
+        self.checking.contains_key(address)
+    }
+
+    pub fn proofs(&self, limit: usize) -> Result<Vec<Proof>> {
+        let journal = self.journal.as_ref();
+        journal.map_or(Ok(Vec::new()), |j| j.proofs(limit))
+    }
+
+    pub fn prove(&self, proof: &Proof) -> Result<()> {
+        self.journal.as_ref().map_or(Ok(()), |j| j.prove(proof))
+    }
+
+    pub fn forget_proofs(&self) -> Result<()> {
+        self.journal.as_ref().map_or(Ok(()), Journal::forget_proofs)
     }
 
     /// 세션 사이의 순서와 토론을 그래프의 선으로 보여준다.
@@ -109,10 +137,16 @@ fn summary(run: &Run) -> (String, bool) {
         .parts
         .iter()
         .any(|p| matches!(p.phase, Phase::Failed(_)));
+    let doubtful = run
+        .parts
+        .iter()
+        .any(|p| matches!(p.phase, Phase::Doubtful(_)));
     let (state, attention) = if run.done() {
         ("모두 끝남, 합치기 전", true)
     } else if run.halted {
         ("멈춤", true)
+    } else if doubtful {
+        ("확인할 단계 있음", true)
     } else if failed {
         ("실패한 단계 있음", true)
     } else {
@@ -230,6 +264,12 @@ impl Jihwi {
     }
 
     fn save_run(&mut self) {
+        let proofs = self.runs.now.as_mut().map(Run::take_proofs);
+        for proof in proofs.unwrap_or_default() {
+            if let Err(e) = self.runs.prove(&proof) {
+                self.works.warning = Some(format!("확인 기록을 남기지 못함. {e:#}"));
+            }
+        }
         if let (Some(journal), Some(run)) = (&self.runs.journal, &self.runs.now)
             && let Err(e) = journal.save(run)
         {
@@ -258,6 +298,7 @@ impl Jihwi {
                         None => Ok(Ground {
                             cwd: root,
                             conflicts: Vec::new(),
+                            start: None,
                         }),
                     },
                     move |run, ground| run.prepared(part, turn, ground),
@@ -270,6 +311,7 @@ impl Jihwi {
                 seat,
                 title,
                 wanted,
+                start,
             } => {
                 let folder = self.runs.folder(&id).join(seat.to_string());
                 self.in_background(
@@ -277,9 +319,28 @@ impl Jihwi {
                     cx,
                     move || {
                         let repo = repo.as_ref();
-                        repo.map(|r| r.seal(&folder, &title, &wanted)).transpose()
+                        repo.map(|r| r.seal(&folder, &title, &wanted, start.as_deref()))
+                            .transpose()
                     },
                     move |run, commit| run.sealed(part, turn, commit),
+                );
+                Vec::new()
+            }
+            Action::Review {
+                part,
+                turn,
+                by,
+                cwd,
+                prompt,
+            } => {
+                let stop = Arc::new(AtomicBool::new(false));
+                self.runs.reviews.push(stop.clone());
+                let review = self.works.review.clone();
+                self.in_background(
+                    id,
+                    cx,
+                    move || review(&by, cwd, &prompt, &stop),
+                    move |run, verdict| run.reviewed(part, turn, verdict),
                 );
                 Vec::new()
             }
@@ -444,6 +505,9 @@ impl Jihwi {
     }
 
     fn close_seats(&mut self) -> Vec<crate::work::Work> {
+        for stop in self.runs.reviews.drain(..) {
+            stop.store(true, Ordering::Release);
+        }
         let closing = self.works.take_seated();
         for work in &closing {
             self.drop_check(&work.record.address);
@@ -467,6 +531,34 @@ impl Jihwi {
     pub(crate) fn can_halt(&self) -> bool {
         matches!(self.works.mode, Mode::Run)
             && self.run_now().is_some_and(|r| !r.halted && !r.done())
+    }
+
+    /// 고른 단계가 사람의 판단을 기다리는지
+    pub(crate) fn doubtful_row(&self) -> Option<usize> {
+        let part = self.runs.row.checked_sub(1)?;
+        let run = self.runs.now.as_ref()?;
+        matches!(run.parts.get(part)?.phase, Phase::Doubtful(_)).then_some(part)
+    }
+
+    /// 확인이 필요한 단계를 받아들이거나 다시 맡긴다.
+    pub(crate) fn settle_step(&mut self, accept: bool, cx: &mut Context<Self>) {
+        let part = self.doubtful_row();
+        if let (Some(part), Some(run)) = (part, &mut self.runs.now) {
+            if accept {
+                run.accept(part);
+            } else {
+                run.retry(part);
+            }
+            self.works.calm();
+            self.drive(Vec::new(), cx);
+        }
+    }
+
+    pub(crate) fn seat_replied(&mut self, place: (usize, usize), model: String) {
+        if let Some(run) = &mut self.runs.now {
+            run.replied(place.0, place.1, model);
+            self.save_run();
+        }
     }
 
     pub(crate) fn step_run(&mut self, down: isize, right: isize, cx: &mut Context<Self>) {
@@ -609,6 +701,21 @@ impl Jihwi {
                 "명령으로 확인하지 않은 단계가 {unchecked}개 있습니다."
             ));
         }
+        let count = |f: fn(&jihwi_core::run::Part) -> bool| {
+            run.map_or(0, |r| r.parts.iter().filter(|p| f(p)).count())
+        };
+        let accepted = count(|p| p.phase == Phase::Accepted);
+        let unreviewed = count(|p| p.unreviewed);
+        if end == End::Merge && accepted > 0 {
+            detail.push(format!(
+                "문제를 보고도 받아들인 단계가 {accepted}개 있습니다."
+            ));
+        }
+        if end == End::Merge && unreviewed > 0 {
+            detail.push(format!(
+                "교차 검토를 받지 못한 단계가 {unreviewed}개 있습니다."
+            ));
+        }
         detail.push("이 작업의 세션을 모두 끝냅니다. 대화 기록은 남습니다.".into());
         let name = run.map(|r| title(&r.plan.task)).unwrap_or_default();
         let (action, word) = match (end, &repo) {
@@ -741,9 +848,14 @@ impl Jihwi {
                 if seat.is_some_and(|s| self.works.seated((s, 0)).is_some()) {
                     hints.push(hint("↩", "세션 보기", open));
                 }
+                if self.doubtful_row().is_some() {
+                    let accept: Option<ActionOf> = Some(|| Box::new(Approve));
+                    hints.push(hint("⌘Y", "받아들이기", accept));
+                }
                 if run.can_reassign(part) {
                     hints.push(hint("←→", "모델", side));
-                    let failed = matches!(run.parts[part].phase, Phase::Failed(_));
+                    let failed =
+                        matches!(run.parts[part].phase, Phase::Failed(_) | Phase::Doubtful(_));
                     hints.push(hint(
                         "tab",
                         if failed { "다시 맡기기" } else { "effort" },
@@ -820,9 +932,14 @@ impl Jihwi {
             let asks = part
                 .seat
                 .is_some_and(|seat| part.phase == Phase::Running && self.works.asks_at(seat));
+            let trouble = part
+                .seat
+                .filter(|_| part.phase == Phase::Running)
+                .and_then(|seat| self.works.seated((seat, 0)))
+                .and_then(|w| self.troubles.get(&w.record.address));
             let (label, ink) = match &part.phase {
                 _ if asks => ("승인 대기", theme.attention),
-                Phase::Failed(_) => (part.phase.label(), theme.attention),
+                Phase::Failed(_) | Phase::Doubtful(_) => (part.phase.label(), theme.attention),
                 Phase::Passed => (part.phase.label(), theme.active),
                 phase if phase.active() => (phase.label(), theme.active),
                 phase => (phase.label(), theme.muted),
@@ -836,11 +953,33 @@ impl Jihwi {
                 let effort = a.effort.clone().unwrap_or_default();
                 format!("{} {effort}", short_model(&a.model))
             });
-            let more = match &part.phase {
-                Phase::Failed(reason) => reason.clone(),
-                _ if !part.result.is_empty() => part.result.clone(),
-                _ => step.task.clone(),
+            let label = trouble.map_or_else(|| label.to_owned(), |t| t.label());
+            let ink = if trouble.is_some() {
+                theme.attention
+            } else {
+                ink
             };
+            let mut more = Vec::new();
+            let mut review = part.review.clone();
+            match &part.phase {
+                Phase::Failed(reason) => more.push(reason.clone()),
+                Phase::Doubtful(reason) => {
+                    more.push(reason.clone());
+                    // 검토 때문에 멈췄으면 이유가 곧 검토 결과다.
+                    review = review.filter(|r| r != reason);
+                    if !part.result.is_empty() {
+                        more.push(format!("세션의 답\n{}", part.result));
+                    }
+                }
+                _ if !part.result.is_empty() => more.push(part.result.clone()),
+                _ => more.push(step.task.clone()),
+            }
+            if let Some(answered) = &part.answered_by {
+                more.insert(0, format!("요청과 다른 모델이 답함: {answered}"));
+            }
+            more.extend(trouble.map(|t| t.advice()));
+            more.extend(review);
+            let more = more.join("\n\n");
             let element = div()
                 .id(("run", at + 1))
                 .role(Role::ListBoxOption)

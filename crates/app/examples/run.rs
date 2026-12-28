@@ -1,8 +1,9 @@
 //! 나눈 작업을 설치된 CLI로 끝까지 실행하고 합친다. 창은 뜨지 않고 구독 사용량이 조금 든다.
 //!
-//! `cargo run -p jihwi-app --example run -- <claude|codex|agy> <빈 폴더>`
+//! `cargo run -p jihwi-app --example run -- <claude|codex|agy|mixed> <빈 폴더>`
 //!
 //! 두 단계를 동시에 하고 세 번째가 그 결과를 이어받는다. 폴더 안에 새 저장소를 만들어 쓴다.
+//! `mixed`는 Claude와 agy를 함께 쓰고, 세 번째 단계를 만든 쪽이 아닌 구독이 검토한다.
 
 use std::{
     path::{Path, PathBuf},
@@ -53,11 +54,16 @@ fn piece(title: &str, task: &str, after: &[usize], file: &str, check: &str) -> P
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     // 단계를 나눌 자격이 있는 모델과 코딩을 맡길 모델
-    let (provider, models) = match args.next().as_deref() {
-        Some("claude") => (Provider::Claude, vec!["sonnet"]),
-        Some("codex") => (Provider::Codex, vec!["gpt-6.2-sol"]),
-        Some("agy") => (Provider::Agy, vec!["gemini-4-neon", "gemini-helium"]),
-        _ => bail!("claude, codex, agy 중 하나를 고르세요"),
+    let claude = |model| (Provider::Claude, model);
+    let agy = |model| (Provider::Agy, model);
+    let name = args.next().unwrap_or_default();
+    let mixed = name == "mixed";
+    let models = match name.as_str() {
+        "claude" => vec![claude("sonnet")],
+        "codex" => vec![(Provider::Codex, "gpt-6.2-sol")],
+        "agy" => vec![agy("gemini-4-neon"), agy("gemini-helium")],
+        "mixed" => vec![claude("sonnet"), claude("opus"), agy("gemini-4-neon")],
+        _ => bail!("claude, codex, agy, mixed 중 하나를 고르세요"),
     };
     let folder = PathBuf::from(args.next().context("폴더가 필요함")?).canonicalize()?;
     ensure!(folder.read_dir()?.next().is_none(), "빈 폴더가 아님");
@@ -94,8 +100,8 @@ fn main() -> Result<()> {
             Arc::new(transcript::history),
             Arc::new(verify::run),
         );
-        view.replace_split(Arc::new(|_, _, _| {
-            Ok(vec![
+        view.replace_split(Arc::new(move |_, _, _| {
+            let mut pieces = vec![
                 piece(
                     "낱말 파일",
                     "Create word.txt containing exactly the word jihwi.",
@@ -117,13 +123,17 @@ fn main() -> Result<()> {
                     "both.txt",
                     "test \"$(cat both.txt)\" = jihwi-7",
                 ),
-            ])
+            ];
+            if mixed {
+                pieces[2].duty = Some(Duty::T2Code);
+            }
+            Ok(pieces)
         }));
         view.load_runs(&folder.join("runs.sqlite"), folder.join("worktrees"));
         view.set_models(
             models
                 .into_iter()
-                .map(|model| Choice {
+                .map(|(provider, model)| Choice {
                     provider,
                     model: model.into(),
                     name: model.into(),
@@ -170,9 +180,17 @@ fn main() -> Result<()> {
             shown = phases.clone();
         }
         if phases.iter().all(Phase::done) {
+            window.update(cx, |view, _, _| {
+                for part in view.run_now().iter().flat_map(|r| &r.parts) {
+                    let (review, other) = (&part.review, &part.answered_by);
+                    println!("  검토 {review:?}, 다른 모델의 답 {other:?}");
+                }
+            })?;
             break;
         }
-        let failed = phases.iter().any(|p| matches!(p, Phase::Failed(_)));
+        let failed = phases
+            .iter()
+            .any(|p| matches!(p, Phase::Failed(_) | Phase::Doubtful(_)));
         if failed || start.elapsed() > LIMIT {
             window.update(cx, |view, _, _| view.close_all())?;
             bail!("끝까지 가지 못함");
