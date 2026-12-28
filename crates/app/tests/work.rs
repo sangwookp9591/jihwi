@@ -15,6 +15,8 @@ use jihwi_app::{
 use jihwi_core::{
     control::Job,
     model::{Certainty, Fact, LinkKind},
+    plan::{Pattern, Piece, Plan},
+    routing::Duty,
     session::{Agent, Ask, Line, Spec, Update},
     transcript::Usage,
     verify::Outcome,
@@ -28,6 +30,9 @@ struct Log {
     jobs: Vec<Job>,
     fail: bool,
     checks: Vec<String>,
+    /// 나누기를 맡은 모델과 할 일
+    splits: Vec<String>,
+    pieces: Vec<Piece>,
     code: i32,
 }
 
@@ -96,6 +101,7 @@ impl App {
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let log = Shared::default();
         let (starts, jobs, checks) = (log.clone(), log.clone(), log.clone());
+        let splits = log.clone();
         view.update(&mut cx, |view, cx| {
             view.replace_backend(
                 Box::new(move |spec, sink| {
@@ -120,6 +126,13 @@ impl App {
                     })
                 }),
             );
+            view.replace_split(Arc::new(move |request, _, _| {
+                let mut log = splits.lock().unwrap();
+                log.splits
+                    .push(format!("{} {}", request.model, request.task));
+                anyhow::ensure!(!log.fail, "답이 없음");
+                Ok(log.pieces.clone())
+            }));
             view.set_facts(
                 vec![external("codex:ext", 77), external("codex:twin", 77)],
                 cx,
@@ -703,4 +716,127 @@ async fn stopping_the_memo_keeps_the_session_and_says_so(cx: &mut TestAppContext
     assert!(app.warning().contains("보내지 않음"));
     assert_eq!(app.log.lock().unwrap().specs.len(), 1);
     assert_eq!(app.selected(), "claude:old");
+}
+
+fn piece(title: &str, after: &[usize], file: &str) -> Piece {
+    Piece {
+        title: title.into(),
+        task: format!("{title} 하기"),
+        duty: Some(Duty::T1Code),
+        after: after.into(),
+        files: vec![file.into()],
+        ..Piece::default()
+    }
+}
+
+impl App {
+    /// 새 작업 화면에서 단계로 나눈다.
+    fn split(&mut self, pieces: Vec<Piece>) {
+        self.log.lock().unwrap().pieces = pieces;
+        self.keys("cmd-n");
+        self.text("표 만들기");
+        self.keys("enter cmd-p");
+    }
+
+    fn plan(&self) -> Plan {
+        let plan = self.view.read_with(&self.cx, |v, _| v.plan().cloned());
+        plan.expect("계획 화면이 아님")
+    }
+
+    fn models(&self) -> Vec<String> {
+        let assigned = |s: &jihwi_core::plan::Step| {
+            let a = s.assigned.clone().unwrap();
+            format!("{} {}", a.model, a.effort.unwrap())
+        };
+        self.plan().steps.iter().map(assigned).collect()
+    }
+}
+
+#[gpui::test]
+async fn everything_in_a_plan_can_be_changed_before_it_runs(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.split(vec![piece("가", &[], "a"), piece("나", &[], "b")]);
+    assert_eq!(app.log.lock().unwrap().splits, ["sonnet 표 만들기"]);
+    assert_eq!(app.purpose(), Purpose::Plan);
+    assert_eq!(app.plan().pattern, Pattern::Split);
+    assert_eq!(app.models(), ["sonnet low", "sonnet low", "sonnet medium"]);
+
+    app.keys("down right tab");
+    assert_eq!(app.models()[0], "haiku high");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::EditStep);
+    app.keys("cmd-a");
+    app.text("다른 일");
+    app.keys("enter cmd-t");
+    app.text("$ make test");
+    app.keys("enter");
+    let step = app.plan().steps[0].clone();
+    assert_eq!(
+        (step.task.as_str(), step.check.as_deref()),
+        ("다른 일", Some("make test"))
+    );
+
+    app.keys("enter");
+    app.text(" 취소할 글");
+    app.keys("escape");
+    assert_eq!(
+        app.plan().steps[0].task,
+        "다른 일",
+        "esc는 고치던 글만 버린다"
+    );
+
+    app.keys("down cmd-backspace");
+    assert_eq!(app.plan().steps.len(), 2);
+    assert_eq!(app.plan().pattern, Pattern::Sequence);
+    app.keys("cmd-k");
+    assert_eq!(app.purpose(), Purpose::Plan, "계획을 잃지 않는다");
+    app.keys("up up enter");
+    assert!(app.warning().contains("혼자"), "아직 못 하는 일은 알린다");
+    assert!(app.log.lock().unwrap().specs.is_empty());
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Folder);
+}
+
+#[gpui::test]
+async fn a_plan_for_one_session_starts_and_is_checked(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let mut first = piece("가", &[], "a");
+    first.check = "make test".into();
+    let mut second = piece("나", &[1], "b");
+    second.duty = Some(Duty::T3Code);
+    app.split(vec![first, second]);
+    app.keys("left enter");
+    {
+        let log = app.log.lock().unwrap();
+        let spec = &log.specs[0];
+        assert_eq!(spec.model.as_deref(), Some("opus"), "어려운 단계에 맞춘다");
+        assert_eq!(spec.effort.as_deref(), Some("high"));
+        assert!(spec.prompt.contains("표 만들기") && spec.prompt.contains("2. 나: 나 하기"));
+    }
+    let address = "claude:a".to_owned();
+    app.event(
+        0,
+        Update::Started {
+            address,
+            model: None,
+        },
+    );
+    app.event(0, Update::Working);
+    app.event(0, Update::Idle);
+    assert_eq!(app.log.lock().unwrap().checks, ["make test"]);
+    assert_eq!(app.progress("claude:a"), Progress::Passed);
+}
+
+#[gpui::test]
+async fn failed_or_broken_split_returns_to_the_draft(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.split(vec![piece("가", &[3], "a")]);
+    assert_eq!(app.purpose(), Purpose::Folder);
+    assert!(app.warning().contains("3단계"), "{}", app.warning());
+    app.log.lock().unwrap().fail = true;
+    app.keys("cmd-p");
+    assert_eq!(app.purpose(), Purpose::Folder);
+    assert!(app.warning().contains("답이 없음"));
+    app.keys("enter");
+    assert_eq!(app.log.lock().unwrap().specs[0].prompt, "표 만들기");
 }

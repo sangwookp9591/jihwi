@@ -38,7 +38,9 @@ const PARENT_ENV: [&str; 5] = [
 ];
 const MAX_LINES: usize = 500;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     Claude,

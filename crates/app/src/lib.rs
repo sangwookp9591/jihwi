@@ -1,6 +1,7 @@
 pub mod command;
 pub mod icons;
 pub mod input;
+pub mod plan;
 pub mod progress;
 pub mod settings;
 pub mod theme;

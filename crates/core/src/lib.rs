@@ -3,6 +3,8 @@ pub mod control;
 pub mod graph;
 pub mod layout;
 pub mod model;
+pub mod plan;
+pub mod planner;
 pub mod provider;
 pub mod routing;
 pub mod session;

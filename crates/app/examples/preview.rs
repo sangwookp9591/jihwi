@@ -11,8 +11,8 @@ use std::{
 use gpui::{AppContext, HeadlessAppContext, WindowHandle, px, size};
 use jihwi_app::{
     command::{
-        self, CleanUp, Delete, Dismiss, MoveRight, NewWork, Open, OpenSettings, ShowCommands,
-        Verify,
+        self, CleanUp, Delete, Dismiss, MoveDown, MoveRight, NewWork, Open, OpenSettings, PlanWork,
+        ShowCommands, Verify,
     },
     icons,
     theme::{DARK, LIGHT, Theme},
@@ -22,7 +22,8 @@ use jihwi_app::{
 use jihwi_core::{
     budget::BudgetState,
     model::{Certainty, Fact, LinkKind},
-    session::{Agent, Ask, Update},
+    planner,
+    session::{self, Agent, Ask, Choice, Provider, Update},
     transcript::{Usage, Vital},
     verify::Outcome,
 };
@@ -220,6 +221,10 @@ fn works(
             }),
         );
     })?;
+    window.update(cx, |view, _, cx| {
+        view.replace_split(Arc::new(|_, _, _| planner::parse(pieces())));
+        view.set_models(models(), cx);
+    })?;
     let shot = |cx: &mut HeadlessAppContext, file: &str| {
         cx.run_until_parked();
         cx.capture_screenshot(any)?
@@ -244,6 +249,13 @@ fn works(
     })?;
     press(cx, Box::new(Open))?;
     shot(cx, "draft")?;
+    press(cx, Box::new(PlanWork))?;
+    shot(cx, "plan")?;
+    for _ in 0..3 {
+        press(cx, Box::new(MoveDown))?;
+    }
+    shot(cx, "plan-step")?;
+    press(cx, Box::new(Dismiss))?;
     press(cx, Box::new(Open))?;
     let updates = [
         Update::Started {
@@ -291,6 +303,71 @@ fn works(
     shot(cx, "failed")?;
     press(cx, Box::new(CleanUp))?;
     shot(cx, "cleanup")
+}
+
+fn models() -> Vec<Choice> {
+    let mut models = session::claude_models();
+    for (provider, model) in [
+        (Provider::Codex, "gpt-6-luna"),
+        (Provider::Codex, "gpt-6.2-sol"),
+        (Provider::Codex, "gpt-6.3-astra"),
+        (Provider::Agy, "gemini-4-neon"),
+        (Provider::Agy, "gemini-helium"),
+    ] {
+        models.push(Choice {
+            provider,
+            model: model.into(),
+            name: model.into(),
+            efforts: ["low", "medium", "high"].map(Into::into).into(),
+        });
+    }
+    models
+}
+
+/// 모델이 나눴다고 치는 단계
+fn pieces() -> serde_json::Value {
+    let step = |title: &str, task: &str, duty: &str, after: &[u8], file: &str, check: &str| {
+        serde_json::json!({
+            "title": title, "task": task, "duty": duty, "after": after,
+            "files": if file.is_empty() { vec![] } else { vec![file] }, "check": check,
+        })
+    };
+    let mut steps = vec![
+        step(
+            "중복 요청 방지 방식 정하기",
+            "멱등 키를 어디에 얼마나 보관할지 정하고 이유를 적으세요. 파일은 고치지 마세요.",
+            "t2-judge",
+            &[],
+            "",
+            "",
+        ),
+        step(
+            "환불 API에 멱등 키 적용",
+            "정한 방식대로 같은 키의 요청에는 처음 결과를 돌려주세요. 응답 형식은 바꾸지 마세요.",
+            "t1-code",
+            &[1],
+            "src/refund",
+            "cargo test -p refund",
+        ),
+        step(
+            "키 보관 표와 마이그레이션",
+            "키, 응답, 만든 시각을 담는 표를 추가하세요. 24시간이 지난 키는 다시 쓸 수 있어야 합니다.",
+            "t1-code",
+            &[1],
+            "migrations",
+            "cargo run -p migrate -- --check",
+        ),
+        step(
+            "API 문서에 재시도 방법 추가",
+            "클라이언트가 키를 만들고 다시 보내는 방법을 예시와 함께 적으세요.",
+            "t2-writing",
+            &[1],
+            "docs/refund.md",
+            "",
+        ),
+    ];
+    steps[0]["done"] = "보관 위치와 기간이 정해짐".into();
+    serde_json::json!({ "steps": steps })
 }
 
 struct Still;

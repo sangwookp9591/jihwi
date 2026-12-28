@@ -21,7 +21,7 @@ use jihwi_core::{
 use crate::{
     command::{
         self, COMMANDS, Dismiss, MoveDown, MoveLeft, MoveRight, MoveUp, NextAttention, Open,
-        ShowCommands,
+        PlanWork, ShowCommands,
     },
     input::TextInput,
     progress::{Check, Progress, RunCheck, default_run, short_model, usage_text},
@@ -368,6 +368,16 @@ impl Jihwi {
             cx.notify();
             return;
         }
+        if self.purpose() == Purpose::Plan {
+            match step {
+                Step::Up => self.step_plan(-1, 0),
+                Step::Down => self.step_plan(1, 0),
+                Step::Left => self.step_plan(0, -1),
+                Step::Right => self.step_plan(0, 1),
+            }
+            cx.notify();
+            return;
+        }
         if self.purpose() == Purpose::Settings {
             match step {
                 Step::Up => self.step_settings(-1, 0, cx),
@@ -377,7 +387,10 @@ impl Jihwi {
             }
             return;
         }
-        if matches!(self.purpose(), Purpose::Confirm | Purpose::Check) {
+        if matches!(
+            self.purpose(),
+            Purpose::Confirm | Purpose::Check | Purpose::Planning | Purpose::EditStep
+        ) {
             return;
         }
         let next = if self.query.is_empty() || self.purpose() == Purpose::Instruct {
@@ -420,6 +433,9 @@ impl Jihwi {
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         self.works.calm();
+        if self.leave_plan(window, cx) {
+            return;
+        }
         if self.palette.take().is_some() || !self.query.is_empty() {
             self.clear_input(window, cx);
         } else if !self.browsing() {
@@ -447,6 +463,10 @@ impl Jihwi {
     }
 
     fn show_commands(&mut self, _: &ShowCommands, window: &mut Window, cx: &mut Context<Self>) {
+        // 나눈 계획을 잃지 않게 한다. 쓸 수 있는 키는 아래에 모두 나온다.
+        if self.planning() {
+            return;
+        }
         self.palette = Some(0);
         self.works.mode = Mode::Browse;
         self.clear_input(window, cx);
@@ -456,6 +476,11 @@ impl Jihwi {
     fn next_attention(&mut self, _: &NextAttention, window: &mut Window, cx: &mut Context<Self>) {
         if self.purpose() == Purpose::Folder {
             self.next_effort();
+            cx.notify();
+            return;
+        }
+        if self.purpose() == Purpose::Plan {
+            self.turn_plan();
             cx.notify();
             return;
         }
@@ -1052,6 +1077,7 @@ impl Jihwi {
                     arrows("↑↓", "폴더"),
                     ("←→".into(), "모델", Some(|| Box::new(MoveRight))),
                     ("tab".into(), "effort", effort),
+                    ("⌘P".into(), "단계로 나누기", Some(|| Box::new(PlanWork))),
                     enter("시작"),
                     close,
                 ];
@@ -1074,6 +1100,9 @@ impl Jihwi {
                 return hints;
             }
             Purpose::Check => return vec![enter("실행"), close],
+            Purpose::Planning => return vec![close],
+            Purpose::EditStep => return vec![enter("고치기"), close],
+            Purpose::Plan => return self.plan_hints(),
             Purpose::Settings => {
                 return vec![arrows("↑↓", "항목"), arrows("←→", "바꾸기"), close];
             }
@@ -1166,7 +1195,7 @@ impl Jihwi {
     }
 }
 
-type ActionOf = fn() -> Box<dyn gpui::Action>;
+pub(crate) type ActionOf = fn() -> Box<dyn gpui::Action>;
 
 /// 입력줄 바로 위에 뜨는 목록
 pub(crate) fn popup(
@@ -1233,6 +1262,7 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::next_attention))
             .on_action(cx.listener(Self::show_commands))
             .on_action(cx.listener(Self::new_work))
+            .on_action(cx.listener(Self::plan_work))
             .on_action(cx.listener(Self::approve))
             .on_action(cx.listener(Self::deny))
             .on_action(cx.listener(Self::interrupt))
@@ -1261,6 +1291,7 @@ impl Render for Jihwi {
             )
             .child(self.render_bottom(theme))
             .children(self.render_draft(theme, cx))
+            .children(self.render_plan(theme, cx))
             .children(self.render_confirm(theme))
             .children(self.render_check(theme))
             .children(self.render_settings(theme, cx))

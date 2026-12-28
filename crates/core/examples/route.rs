@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use jihwi_core::{budget::BudgetState, provider, routing, session};
+use jihwi_core::{budget::BudgetState, provider, routing::Rules, session};
 
 fn main() {
     let now = jiff::Timestamp::now().as_second();
@@ -23,8 +23,9 @@ fn main() {
         println!("{} {state:?} {}", provider.name(), note.unwrap_or_default());
         states.insert(provider, state);
     }
+    let rules = Rules::default();
     for task in std::env::args().skip(1) {
-        match routing::route(&task, &models, &states) {
+        match rules.route(&rules.guess(&task), &models, &states) {
             Some(route) => {
                 let choice = &models[route.model];
                 let effort = choice.efforts.get(route.effort);

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use jihwi_core::{
     budget::BudgetState::{self, *},
     model::Fact,
-    routing::{Kind, route},
+    routing::{Duty, Need, Rules, Topic},
     session::{
         Choice,
         Provider::{self, *},
@@ -11,13 +11,21 @@ use jihwi_core::{
     settings::{Settings, WhenFull},
 };
 
-fn models() -> Vec<Choice> {
-    let choice = |provider, model: &str| Choice {
+fn rules() -> &'static Rules {
+    static RULES: std::sync::LazyLock<Rules> = std::sync::LazyLock::new(Rules::default);
+    &RULES
+}
+
+fn choice(provider: Provider, model: &str) -> Choice {
+    Choice {
         provider,
         model: model.into(),
         name: model.into(),
-        efforts: ["low", "medium", "high"].map(Into::into).into(),
-    };
+        efforts: ["low", "medium", "high", "xhigh"].map(Into::into).into(),
+    }
+}
+
+fn models() -> Vec<Choice> {
     vec![
         choice(Claude, "opus"),
         choice(Claude, "sonnet"),
@@ -28,71 +36,251 @@ fn models() -> Vec<Choice> {
         choice(Codex, "gpt-6.3-astra"),
         choice(Codex, "gpt-6.2-sol"),
         choice(Agy, "gemini-4-neon"),
+        choice(Agy, "gemini-4-carbon"),
         choice(Agy, "gemini-helium"),
     ]
 }
 
-fn pick(task: &str, budgets: &[(Provider, BudgetState)]) -> (String, String) {
-    let models = models();
+fn place(need: &Need, models: &[Choice], budgets: &[(Provider, BudgetState)]) -> Option<String> {
     let budgets: HashMap<_, _> = budgets.iter().copied().collect();
-    let route = route(task, &models, &budgets).unwrap();
+    let route = rules().route(need, models, &budgets)?;
     let choice = &models[route.model];
-    (choice.model.clone(), choice.efforts[route.effort].clone())
+    Some(format!("{} {}", choice.model, choice.efforts[route.effort]))
 }
 
-fn is(found: (String, String), model: &str, effort: &str) {
-    assert_eq!((found.0.as_str(), found.1.as_str()), (model, effort));
+/// 낱말로 짐작해 고른 모델
+fn pick(task: &str, budgets: &[(Provider, BudgetState)]) -> String {
+    place(&rules().guess(task), &models(), budgets).unwrap()
+}
+
+/// 배치표의 모든 줄: 세 구독이 있을 때, Claude만, Codex만, agy만
+#[test]
+fn every_row_of_the_table() {
+    use Duty::*;
+    let table = [
+        (
+            T0Machine,
+            "gpt-6-luna low",
+            "haiku low",
+            "gpt-6-luna low",
+            "gemini-helium low",
+        ),
+        (
+            T1Code,
+            "gpt-6.2-sol medium",
+            "sonnet low",
+            "gpt-6.2-sol medium",
+            "gemini-helium medium",
+        ),
+        (
+            T1Judge,
+            "gpt-6.2-sol medium",
+            "sonnet medium",
+            "gpt-6.2-sol medium",
+            "gemini-4-neon medium",
+        ),
+        (
+            T1Vision,
+            "gpt-6.3-astra medium",
+            "sonnet medium",
+            "gpt-6.3-astra medium",
+            "gemini-helium medium",
+        ),
+        (
+            T1Facts,
+            "gpt-6.2-sol medium",
+            "sonnet low",
+            "gpt-6.2-sol medium",
+            "gemini-helium medium",
+        ),
+        (
+            T2Code,
+            "gpt-6.3-astra medium",
+            "opus medium",
+            "gpt-6.3-astra medium",
+            "gemini-4-neon high",
+        ),
+        (
+            T2Design,
+            "gpt-6.3-astra high",
+            "opus medium",
+            "gpt-6.3-astra high",
+            "gemini-4-neon high",
+        ),
+        (
+            T2Mockup,
+            "opus medium",
+            "opus medium",
+            "gpt-6.3-astra high",
+            "gemini-4-neon high",
+        ),
+        (
+            T2Facts,
+            "opus high",
+            "opus high",
+            "gpt-6.3-astra high",
+            "gemini-4-carbon medium",
+        ),
+        (
+            T2Judge,
+            "opus high",
+            "opus high",
+            "gpt-6.3-astra high",
+            "gemini-4-neon high",
+        ),
+        (
+            T2Boundary,
+            "opus medium",
+            "opus medium",
+            "gpt-6.2-sol medium",
+            "gemini-4-neon high",
+        ),
+        (
+            T2Writing,
+            "opus medium",
+            "opus medium",
+            "gpt-6.3-astra high",
+            "gemini-4-neon high",
+        ),
+        (
+            T3Code,
+            "opus high",
+            "opus high",
+            "gpt-6.3-astra high",
+            "gemini-4-neon xhigh",
+        ),
+        (
+            T3Research,
+            "gpt-6.3-astra high",
+            "opus high",
+            "gpt-6.3-astra high",
+            "gemini-4-carbon high",
+        ),
+    ];
+    assert_eq!(table.map(|row| row.0), Duty::ALL, "빠진 줄이 없다");
+    for (duty, all, claude, codex, agy) in table {
+        let need = Need::from(duty);
+        assert_eq!(place(&need, &models(), &[]).unwrap(), all, "{duty:?}");
+        for (provider, expected) in [(Claude, claude), (Codex, codex), (Agy, agy)] {
+            let mut only = models();
+            only.retain(|m| m.provider == provider);
+            assert_eq!(place(&need, &only, &[]).unwrap(), expected, "{duty:?}");
+        }
+    }
 }
 
 #[test]
-fn each_kind_of_work_gets_its_first_choice() {
-    is(pick("목록 화면에 정렬 추가", &[]), "opus", "medium");
-    is(pick("정렬 기능 추가", &[]), "gpt-6.2-sol", "medium");
-    is(
-        pick("앱이 꺼지는 원인 알아봐", &[]),
-        "gpt-6.3-astra",
-        "medium",
-    );
-    is(pick("결제 API 설계 검토", &[]), "opus", "medium");
-    is(pick("모듈 설계 검토", &[]), "opus", "high");
-    is(pick("쓰지 않는 함수 찾아줘", &[]), "gpt-6-luna", "low");
-    assert_eq!(Kind::guess("build the parser"), Kind::Build);
+fn excluded_models_never_appear() {
+    let banned = |topic| match topic {
+        Topic::Security | Topic::Pretraining => ["opus", "sonnet"],
+        Topic::Boundary => ["terra", "astra"],
+    };
+    let states = [Ample, Normal, Low, Exhausted, Unknown];
+    for (duty, topic) in Duty::ALL
+        .into_iter()
+        .flat_map(|d| Topic::ALL.map(|t| (d, t)))
+    {
+        let mut need = Need::from(duty);
+        need.topics.insert(topic);
+        for (a, b, c) in states
+            .into_iter()
+            .flat_map(|a| states.map(|b| (a, b)))
+            .flat_map(|(a, b)| states.map(|c| (a, b, c)))
+        {
+            let budgets = [(Claude, a), (Codex, b), (Agy, c)];
+            let Some(found) = place(&need, &models(), &budgets) else {
+                continue;
+            };
+            assert!(
+                !banned(topic).iter().any(|b| found.contains(b)),
+                "{duty:?} {topic:?} {budgets:?} {found}"
+            );
+        }
+    }
+    // 쓸 수 있는 모델이 없으면 제외한 모델로 바꾸지 않고 비운다.
+    let mut need = Need::from(Duty::T2Judge);
+    need.topics.insert(Topic::Security);
+    let claude: Vec<Choice> = models()
+        .into_iter()
+        .filter(|m| m.provider == Claude)
+        .collect();
+    assert_eq!(place(&need, &claude, &[]), None);
+}
+
+#[test]
+fn work_is_guessed_from_its_words() {
+    use Duty::*;
+    let rules = rules();
+    for (task, duty) in [
+        ("서버에 배포해줘", T2Boundary),
+        ("재배포 해줘", T2Boundary),
+        ("보안 취약점 점검", T2Judge),
+        ("사전학습 코드 수정", T2Code),
+        ("새 화면 만들기", T2Design),
+        ("목록 화면에 정렬 추가", T2Mockup),
+        ("모듈 설계 검토", T2Judge),
+        ("앱이 꺼지는 원인 알아봐", T2Code),
+        ("README 고쳐줘", T2Writing),
+        ("쓰지 않는 함수 찾아줘", T0Machine),
+        ("정렬 기능 추가", T1Code),
+        ("build the parser", T1Code),
+        ("계산기 프로그램 만들어줘", T1Code),
+        ("블로그 만들어줘", T1Code),
+        ("구글 지도 붙여줘", T1Code),
+        ("글로벌 상태 정리", T1Code),
+    ] {
+        assert_eq!(rules.guess(task).duty, duty, "{task}");
+    }
+    let topics = |task| rules.guess(task).topics.into_iter().collect::<Vec<_>>();
+    assert_eq!(topics("암호화 점검"), [Topic::Security]);
+    assert_eq!(topics("사전학습 코드 수정"), [Topic::Pretraining]);
 }
 
 #[test]
 fn plan_that_will_not_last_until_reset_is_avoided() {
-    is(pick("정렬 기능 추가", &[(Codex, Low)]), "sonnet", "low");
-    is(
-        pick("정렬 기능 추가", &[(Codex, Exhausted), (Claude, Low)]),
-        "gemini-helium",
-        "medium",
-    );
-    is(
-        pick("모듈 설계 검토", &[(Claude, Low)]),
-        "gpt-6.3-astra",
-        "high",
-    );
+    assert_eq!(pick("정렬 기능 추가", &[(Codex, Low)]), "sonnet low");
+    let budgets = [(Codex, Exhausted), (Claude, Low)];
+    assert_eq!(pick("정렬 기능 추가", &budgets), "gemini-helium medium");
+    let judged = pick("모듈 설계 검토", &[(Claude, Low)]);
+    assert_eq!(judged, "gpt-6.3-astra high");
+    let none = [(Claude, Exhausted), (Codex, Exhausted), (Agy, Exhausted)];
+    assert_eq!(place(&Duty::T1Code.into(), &models(), &none), None);
 }
 
 #[test]
 fn spare_quota_is_used_only_for_easily_checked_work() {
     let budgets = [(Codex, Normal), (Claude, Ample)];
-    is(pick("정렬 기능 추가", &budgets), "sonnet", "low");
+    assert_eq!(pick("정렬 기능 추가", &budgets), "sonnet low");
     let budgets = [(Claude, Normal), (Codex, Ample)];
-    is(pick("모듈 설계 검토", &budgets), "opus", "high");
+    assert_eq!(pick("모듈 설계 검토", &budgets), "opus high");
 }
 
 #[test]
-fn excluded_models_never_appear() {
-    let all_low = [(Claude, Low), (Codex, Low), (Agy, Low)];
-    for budgets in [&all_low[..], &[(Codex, Exhausted)], &[(Codex, Low)], &[]] {
-        let security = pick("보안 취약점 점검", budgets).0;
-        assert!(!["opus", "sonnet", "haiku"].contains(&security.as_str()));
-        let deploy = pick("서버에 배포해줘", budgets).0;
-        assert!(!deploy.contains("terra") && !deploy.contains("astra"));
+fn review_goes_to_another_provider_when_possible() {
+    let mut need = Need::from(Duty::T1Judge);
+    need.avoid.insert(Codex);
+    assert_eq!(place(&need, &models(), &[]).unwrap(), "sonnet medium");
+    let codex: Vec<Choice> = models()
+        .into_iter()
+        .filter(|m| m.provider == Codex)
+        .collect();
+    assert_eq!(place(&need, &codex, &[]).unwrap(), "gpt-6.2-sol medium");
+}
+
+#[test]
+fn broken_rules_are_rejected() {
+    let text = include_str!("../routing.toml");
+    assert!(Rules::parse(text).is_ok());
+    for (from, to) in [
+        ("duty = \"t3-research\"", "duty = \"t3-code\""),
+        ("\"luna low\"", "\"lunar low\""),
+        ("\"luna low\"", "\"luna lowest\""),
+        ("light = true", "lite = true"),
+        ("topic = \"boundary\"", "topic = \"security\""),
+    ] {
+        assert!(text.contains(from));
+        assert!(Rules::parse(&text.replacen(from, to, 1)).is_err(), "{to}");
     }
-    let none = [(Claude, Exhausted), (Codex, Exhausted), (Agy, Exhausted)];
-    assert!(route("아무 일", &models(), &none.into_iter().collect()).is_none());
 }
 
 #[test]

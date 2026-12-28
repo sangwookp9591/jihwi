@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -17,6 +17,9 @@ use jihwi_core::{
     control::{self, Job},
     graph::Node,
     model::{Certainty, Fact, LinkKind},
+    plan::Piece,
+    planner,
+    routing::Rules,
     session::{self, Agent, Ask, Choice, Line, Provider, Record, Session, Spec, State, Update},
     settings::{Settings, WhenFull},
     transcript::{self, Usage},
@@ -25,6 +28,7 @@ use jihwi_core::{
 
 use crate::{
     command::{Approve, CleanUp, Connect, Delete, Deny, Finish, Interrupt, NewWork, Quit, Verify},
+    plan::Planned,
     progress::{CheckState, Progress, RunCheck, usage_text},
     theme::{Theme, color},
     view::{Detail, Jihwi, LEAVE, gauge, mark, popup, row},
@@ -39,6 +43,9 @@ const MONO: &str = "Menlo";
 pub type Sink = Box<dyn Fn(Update) + Send>;
 pub type Launch = Box<dyn Fn(&Spec, Sink) -> Result<Box<dyn Agent>>>;
 pub type ReadHistory = Arc<dyn Fn(&str) -> Result<Vec<Line>> + Send + Sync>;
+/// 할 일을 조각으로 나누는 방법
+pub type SplitTask =
+    Arc<dyn Fn(&planner::Request, &Rules, &AtomicBool) -> Result<Vec<Piece>> + Send + Sync>;
 pub type Perform = Arc<dyn Fn(&Job) -> Result<()> + Send + Sync>;
 
 pub(crate) struct Work {
@@ -105,12 +112,18 @@ fn full_percent(usage: Option<Usage>, settings: &Settings) -> Option<u64> {
 }
 
 pub(crate) struct Draft {
-    prompt: String,
+    pub prompt: String,
     known: Vec<PathBuf>,
     folders: Vec<PathBuf>,
     folder: usize,
     /// 모델을 앱이 골랐으면 그 이유. 사람이 바꾸면 비운다.
     reason: Option<String>,
+}
+
+impl Draft {
+    pub fn cwd(&self) -> Option<&PathBuf> {
+        self.folders.get(self.folder)
+    }
 }
 
 /// 되돌리기 어려운 조작. 대상과 결과를 보여주고 확인받는다.
@@ -148,6 +161,12 @@ pub(crate) enum Mode {
     },
     Confirm(Confirm),
     Settings(usize),
+    /// 모델이 단계를 나누는 중. 취소하면 새 작업 화면으로 돌아간다.
+    Planning {
+        draft: Draft,
+        stop: Arc<AtomicBool>,
+    },
+    Plan(Planned),
     Check {
         address: String,
         cwd: PathBuf,
@@ -167,6 +186,9 @@ pub enum Purpose {
     Confirm,
     Check,
     Settings,
+    Planning,
+    Plan,
+    EditStep,
 }
 
 pub(crate) struct Works {
@@ -176,6 +198,8 @@ pub(crate) struct Works {
     pub mode: Mode,
     pub warning: Option<String>,
     pub settings: Settings,
+    pub rules: Rules,
+    pub(crate) split: SplitTask,
     pub models: Vec<Choice>,
     launch: Launch,
     perform: Perform,
@@ -199,6 +223,8 @@ impl Default for Works {
             warning: None,
             effort: models.first().map_or(0, Choice::default_effort),
             settings: Settings::default(),
+            rules: Rules::default(),
+            split: Arc::new(planner::split),
             models,
             launch: Box::new(|spec, sink| Ok(Box::new(Session::start(spec, sink)?))),
             perform: Arc::new(control::perform),
@@ -312,6 +338,10 @@ impl Jihwi {
         self.run = run;
     }
 
+    pub fn replace_split(&mut self, split: SplitTask) {
+        self.works.split = split;
+    }
+
     /// 지금 열린 대화
     pub fn chat(&self) -> &[Line] {
         match (self.selected_work(), &self.history) {
@@ -373,6 +403,10 @@ impl Jihwi {
     }
 
     pub(crate) fn verify(&mut self, _: &Verify, window: &mut Window, cx: &mut Context<Self>) {
+        if self.purpose() == Purpose::Plan {
+            self.edit_goal(window, cx);
+            return;
+        }
         let Some(node) = self.selected_node().filter(|_| self.can_verify()) else {
             return;
         };
@@ -450,6 +484,9 @@ impl Jihwi {
             Mode::Confirm(_) => Purpose::Confirm,
             Mode::Check { .. } => Purpose::Check,
             Mode::Settings(_) => Purpose::Settings,
+            Mode::Planning { .. } => Purpose::Planning,
+            Mode::Plan(ref planned) if planned.editing.is_some() => Purpose::EditStep,
+            Mode::Plan(_) => Purpose::Plan,
             Mode::Browse if self.detail != Detail::Open => Purpose::Find,
             Mode::Browse => match self.selected_work() {
                 Some(work) if !work.record.asks.is_empty() => Purpose::Answer,
@@ -560,6 +597,9 @@ impl Jihwi {
             Purpose::Check => "완료를 확인할 명령. 예: cargo test".into(),
             Purpose::Connect => "결과를 받을 세션 찾기".into(),
             Purpose::Settings => "↑↓ 고르기, ←→ 바꾸기".into(),
+            Purpose::Planning => "단계를 나누는 중".into(),
+            Purpose::Plan => "시작하기 전에 모두 바꿀 수 있습니다".into(),
+            Purpose::EditStep => self.edit_placeholder().into(),
             Purpose::Confirm => match &self.works.mode {
                 Mode::Confirm(Confirm {
                     word: Some(word), ..
@@ -591,6 +631,9 @@ impl Jihwi {
             Purpose::Confirm => self.proceed(&text, window, cx),
             Purpose::Check => self.start_check(&text, window, cx),
             Purpose::Settings => self.step_settings(0, 1, cx),
+            Purpose::Planning => {}
+            Purpose::Plan => self.enter_plan(window, cx),
+            Purpose::EditStep => self.finish_edit(&text, window, cx),
         }
         true
     }
@@ -684,10 +727,7 @@ impl Jihwi {
         let Mode::Draft(draft) = &works.mode else {
             return;
         };
-        let (Some(cwd), Some(model)) = (
-            draft.folders.get(draft.folder),
-            works.models.get(works.model),
-        ) else {
+        let (Some(cwd), Some(model)) = (draft.cwd(), works.models.get(works.model)) else {
             works.warning = Some("일할 폴더를 고르세요".into());
             return;
         };
@@ -703,7 +743,7 @@ impl Jihwi {
         self.launch(spec, auto, window, cx);
     }
 
-    fn launch(
+    pub(crate) fn launch(
         &mut self,
         spec: Spec,
         auto: bool,
@@ -987,6 +1027,10 @@ impl Jihwi {
     }
 
     pub(crate) fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.purpose() == Purpose::Plan {
+            self.remove_step(cx);
+            return;
+        }
         self.confirm_end(true, window, cx);
     }
 
@@ -1411,6 +1455,7 @@ impl Jihwi {
     }
 
     pub fn close_all(&mut self) {
+        self.stop_planning();
         for check in self.checks.values() {
             if let CheckState::Running(stop) = &check.state {
                 stop.store(true, std::sync::atomic::Ordering::Release);
@@ -1791,7 +1836,7 @@ fn fold_tools(lines: &[Line]) -> Vec<(usize, &Line)> {
     folded
 }
 
-fn shorten(path: &str) -> String {
+pub(crate) fn shorten(path: &str) -> String {
     let home = std::env::home_dir().unwrap_or_default();
     match path.strip_prefix(&*home.to_string_lossy()) {
         Some(rest) if home.is_absolute() => format!("~{rest}"),

@@ -7,7 +7,7 @@ use gpui::{
 };
 use jihwi_core::{
     budget::BudgetState,
-    routing::{self, Route},
+    routing::{Need, Route, Rules},
     session::{Choice, Provider},
     settings::{Settings, WhenFull},
 };
@@ -55,6 +55,10 @@ impl Jihwi {
             Ok(settings) => self.works.settings = settings,
             Err(e) => self.works.warning = Some(format!("{e:#}. 기본값을 씁니다")),
         }
+        match Rules::load(&path.with_file_name("routing.toml")) {
+            Ok(rules) => self.works.rules = rules,
+            Err(e) => self.works.warning = Some(format!("{e:#}. 기본 규칙을 씁니다")),
+        }
         self.settings_file = Some(path);
     }
 
@@ -101,13 +105,12 @@ impl Jihwi {
                 reason: "설정한 기본 모델".into(),
             });
         }
-        let models: Vec<Choice> = usable.iter().map(|(_, m)| (*m).clone()).collect();
-        let budgets: HashMap<Provider, BudgetState> = self
-            .budgets
-            .iter()
-            .filter_map(|b| Some((Provider::named(&b.name)?, b.state)))
-            .collect();
-        let route = routing::route(task, &models, &budgets);
+        let models = self.usable_models();
+        let need = self.works.rules.guess(task);
+        let route = self
+            .works
+            .rules
+            .route(&need, &models, &self.budget_states());
         let mut route = route.or_else(|| {
             Some(Route {
                 model: 0,
@@ -120,6 +123,35 @@ impl Jihwi {
             route.reason = format!("설정한 모델을 쓸 수 없음. {}", route.reason);
         }
         Some(route)
+    }
+
+    pub(crate) fn usable_models(&self) -> Vec<Choice> {
+        self.usable().into_iter().map(|(_, m)| m.clone()).collect()
+    }
+
+    pub(crate) fn budget_states(&self) -> HashMap<Provider, BudgetState> {
+        let states = self.budgets.iter();
+        states
+            .filter_map(|b| Some((Provider::named(&b.name)?, b.state)))
+            .collect()
+    }
+
+    /// 설정한 기본 모델과 상관없이 규칙대로 고른다.
+    pub(crate) fn choose_by_rule(&self, need: &Need) -> Option<Choice> {
+        let models = self.usable_models();
+        let route = self
+            .works
+            .rules
+            .route(need, &models, &self.budget_states())?;
+        let mut choice = models.into_iter().nth(route.model)?;
+        // 고른 effort만 남겨 하나로 정한다.
+        choice.efforts = choice
+            .efforts
+            .into_iter()
+            .skip(route.effort)
+            .take(1)
+            .collect();
+        Some(choice)
     }
 
     pub(crate) fn step_settings(&mut self, down: isize, right: isize, cx: &mut Context<Self>) {

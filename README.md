@@ -4,7 +4,7 @@ A native macOS orchestrator for the coding agents you already subscribe to. *Jih
 
 구독 중인 코딩 에이전트를 배치하고, 실행하고, 서로의 관계를 지켜보고, 결과를 검증하는 macOS 앱입니다.
 
-> **초기 단계입니다.** 세션과 관계를 보고, 세션을 만들고 지시하고 끝낼 수 있습니다. 모델 자동 배치와 결과 검증은 아직 없습니다. [명세](docs/SPEC.md), [아키텍처](docs/ARCHITECTURE.md), [디자인](docs/DESIGN.md), [구현 계획](docs/PLAN.md), [결정 기록](docs/DECISIONS.md)을 참고하세요.
+> **초기 단계입니다.** 세션과 관계를 보고, 세션을 만들고 지시하고 끝낼 수 있습니다. 할 일을 단계로 나눠 모델을 배치한 계획도 볼 수 있지만, 여러 세션으로 나눠 실행하는 기능은 아직 없습니다. [명세](docs/SPEC.md), [아키텍처](docs/ARCHITECTURE.md), [디자인](docs/DESIGN.md), [구현 계획](docs/PLAN.md), [결정 기록](docs/DECISIONS.md)을 참고하세요.
 
 ![지어낸 세션으로 그린 화면](docs/images/preview.png)
 
@@ -21,6 +21,7 @@ cargo run --bin probe             # 텍스트 출력
 | --- | --- |
 | 세션 찾기 | 글자를 입력. 맞는 세션이 없으면 `Enter`로 새 작업이 됩니다 |
 | 새 작업 | `⌘N`, 할 일 입력, 폴더와 모델 고르기, `Enter` |
+| 단계로 나누기 | 새 작업의 폴더를 고르는 화면에서 `⌘P`. 패턴, 단계, 모델, effort, 완료 조건을 고칠 수 있습니다. 지금은 `혼자` 패턴만 시작할 수 있습니다 |
 | 채팅 | 세션을 `Enter`로 열면 지난 대화가 나오고, 입력하면 보냅니다. 밖에서 시작한 세션은 확인한 뒤 이어받습니다 |
 | 작업이 끝났는지 확인 | `⌘T`, 성공해야 할 명령 입력(예: `cargo test`) |
 | 승인 | `⌘Y` 허용, `⌘⇧Y` 거부 |
