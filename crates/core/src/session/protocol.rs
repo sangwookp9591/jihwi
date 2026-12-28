@@ -35,6 +35,8 @@ pub fn driver(spec: &Spec) -> Box<dyn Driver> {
             turn: None,
             asks: HashMap::new(),
             changes: HashMap::new(),
+            sent: HashMap::new(),
+            held: Vec::new(),
             next: TURN,
         }),
         Provider::Agy => Box::new(Agy {
@@ -229,7 +231,17 @@ struct Codex {
     asks: HashMap<String, (Value, String, Value)>,
     /// 파일 변경 승인 요청에는 내용이 없어 앞서 온 항목을 기억한다.
     changes: HashMap<String, String>,
+    /// 답을 기다리는 요청
+    sent: HashMap<u64, Sent>,
+    /// 도는 차례에 덧붙이지 못해 끝난 뒤에 보낼 말
+    held: Vec<String>,
     next: u64,
+}
+
+enum Sent {
+    Turn,
+    Steer(String),
+    Interrupt,
 }
 
 impl Driver for Codex {
@@ -262,9 +274,16 @@ impl Driver for Codex {
         let mut updates = Vec::new();
         let params = &m["params"];
         let Some(method) = m["method"].as_str() else {
+            let sent = m["id"].as_u64().and_then(|id| self.sent.remove(&id));
             if let Some(error) = text(&m["error"], "message") {
-                updates.push(Update::Error(error));
-                updates.push(Update::Idle);
+                match sent {
+                    Some(Sent::Turn) => updates.extend([Update::Error(error), Update::Idle]),
+                    // 요청만 실패했고 하던 차례는 그대로 돈다.
+                    Some(Sent::Interrupt) => updates.push(Update::Error(error)),
+                    Some(Sent::Steer(text)) if self.turn.is_some() => self.held.push(text),
+                    Some(Sent::Steer(text)) => replies = self.prompt(&text),
+                    None => updates.push(Update::Broken(error)),
+                }
             } else if m["id"] == THREAD
                 && let Some(id) = text(&m["result"]["thread"], "id")
             {
@@ -371,7 +390,15 @@ impl Driver for Codex {
                     let error = text(&params["turn"]["error"], "message");
                     updates.push(Update::Error(error.unwrap_or_else(|| "실패함".into())));
                 }
-                updates.push(Update::Idle);
+                let held = std::mem::take(&mut self.held).join("\n\n");
+                if held.is_empty() {
+                    updates.push(Update::Idle);
+                } else if params["turn"]["status"] == "interrupted" {
+                    updates.push(Update::Error(format!("멈춰서 보내지 않은 말: {held}")));
+                    updates.push(Update::Idle);
+                } else {
+                    replies = self.prompt(&held);
+                }
             }
             _ => {}
         }
@@ -394,6 +421,7 @@ impl Driver for Codex {
         // 도는 중에 보낸 말은 새 차례가 아니라 지금 차례에 덧붙인다.
         let method = match &self.turn {
             Some(turn) => {
+                self.sent.insert(id, Sent::Steer(prompt.to_owned()));
                 params = json!({
                     "threadId": thread,
                     "expectedTurnId": turn,
@@ -401,7 +429,10 @@ impl Driver for Codex {
                 });
                 "turn/steer"
             }
-            None => "turn/start",
+            None => {
+                self.sent.insert(id, Sent::Turn);
+                "turn/start"
+            }
         };
         vec![json!({"id": id, "method": method, "params": params})]
     }
@@ -429,6 +460,7 @@ impl Driver for Codex {
         };
         let id = self.next;
         self.next += 1;
+        self.sent.insert(id, Sent::Interrupt);
         vec![json!({"id": id, "method": "turn/interrupt",
             "params": {"threadId": thread, "turnId": turn}})]
     }
@@ -477,9 +509,17 @@ impl Driver for Agy {
                 self.message = None;
             }
             if let Some(error) = text(&m["error"], "message") {
-                // 고른 모델을 쓸 수 없으면 다른 모델로 조용히 진행하지 않고 멈춘다.
-                updates.push(Update::Error(error));
-                updates.push(Update::Idle);
+                if id < PROMPT {
+                    // 고른 모델을 쓸 수 없으면 다른 모델로 조용히 진행하지 않고 끝낸다.
+                    self.session = None;
+                    updates.push(Update::Broken(error));
+                } else {
+                    updates.push(Update::Error(error));
+                    if self.turns == 0 {
+                        self.asks.clear();
+                        updates.push(Update::Idle);
+                    }
+                }
                 return (replies, updates);
             }
             match id {

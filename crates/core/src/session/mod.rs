@@ -18,6 +18,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -49,10 +50,10 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Agy];
+
     pub fn named(name: &str) -> Option<Self> {
-        [Self::Claude, Self::Codex, Self::Agy]
-            .into_iter()
-            .find(|p| p.name() == name)
+        Self::ALL.into_iter().find(|p| p.name() == name)
     }
 
     /// `claude-sub:1`처럼 하위 에이전트의 주소도 받는다.
@@ -154,6 +155,8 @@ pub enum Update {
     /// 한 차례가 끝나 다음 지시를 기다린다. 일이 제대로 됐다는 뜻은 아니다.
     Idle,
     Error(String),
+    /// 시작하지 못해 더 지시할 수 없다. 프로세스도 끝낸다.
+    Broken(String),
     Exited(Option<String>),
 }
 
@@ -248,6 +251,7 @@ impl Session {
             exited: Arc::default(),
         };
         let exited = session.exited.clone();
+        let pid = session.pid;
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -259,6 +263,10 @@ impl Session {
                     wire.write(replies);
                     updates
                 };
+                if updates.iter().any(|u| matches!(u, Update::Broken(_))) {
+                    lock(&wire).out = None;
+                    signal(pid, "-TERM");
+                }
                 updates.into_iter().for_each(&sink);
             }
             let closed = lock(&wire).out.take().is_none();
@@ -298,17 +306,31 @@ impl Agent for Session {
     fn close(&self) {
         lock(&self.wire).out = None;
         if !self.exited.load(Ordering::Acquire) {
-            Command::new("/bin/kill")
-                .args(["-TERM", "--", &format!("-{}", self.pid)])
-                .stderr(Stdio::null())
-                .status()
-                .ok();
+            signal(self.pid, "-TERM");
+            let (pid, exited) = (self.pid, self.exited.clone());
+            thread::spawn(move || {
+                thread::sleep(CLOSE_LIMIT);
+                if !exited.load(Ordering::Acquire) {
+                    signal(pid, "-KILL");
+                }
+            });
         }
     }
 
     fn closed(&self) -> bool {
         self.exited.load(Ordering::Acquire)
     }
+}
+
+const CLOSE_LIMIT: Duration = Duration::from_secs(3);
+
+/// 에이전트와 에이전트가 띄운 명령에 함께 신호를 보낸다.
+pub(crate) fn signal(group: u32, signal: &str) {
+    Command::new("/bin/kill")
+        .args([signal, "--", &format!("-{group}")])
+        .stderr(Stdio::null())
+        .status()
+        .ok();
 }
 
 impl Drop for Session {
@@ -390,6 +412,13 @@ impl Record {
                 self.state = State::Idle;
             }
             Update::Error(error) => self.push(Line::Error(error)),
+            Update::Broken(error) => {
+                self.asks.clear();
+                self.push(Line::Error(format!("시작하지 못함: {error}")));
+                self.state = State::Failed;
+            }
+            // 시작하지 못한 이유를 이미 적었다.
+            Update::Exited(_) if self.state == State::Failed => {}
             Update::Exited(error) => {
                 self.asks.clear();
                 self.push(Line::Error(error.unwrap_or_else(|| "세션이 끝남".into())));

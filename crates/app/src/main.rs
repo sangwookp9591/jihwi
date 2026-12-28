@@ -13,10 +13,16 @@ use jihwi_app::{
     command, icons,
     view::{BudgetLine, Jihwi},
 };
-use jihwi_core::{provider, session, store::Store, transcript};
+use jihwi_core::{
+    provider,
+    session::{self, Provider},
+    store::Store,
+    transcript,
+};
 
 const REFRESH: Duration = Duration::from_secs(2);
 const ORCA_REFRESH: Duration = Duration::from_secs(10);
+const MODEL_RETRY: Duration = Duration::from_secs(120);
 const BUDGET_REFRESH: Duration = Duration::from_secs(300);
 
 fn main() -> Result<()> {
@@ -40,6 +46,9 @@ fn main() -> Result<()> {
                     let mut view = Jihwi::new(window, cx);
                     let folder = home.join("Library/Application Support/jihwi");
                     view.load_settings(folder.join("settings.json"));
+                    // 공백이 든 경로를 못 다루는 도구가 많아 홈 폴더에 둔다.
+                    let grounds = home.join(".jihwi/worktrees");
+                    view.load_runs(&folder.join("runs.sqlite"), grounds);
                     view
                 });
                 let weak = view.downgrade();
@@ -68,13 +77,8 @@ fn main() -> Result<()> {
                 })
                 .detach();
                 let models = weak.clone();
-                cx.spawn(async move |cx: &mut AsyncApp| {
-                    let found = cx.background_spawn(async { session::models() }).await;
-                    models
-                        .update(cx, |view, cx| view.set_models(found, cx))
-                        .ok();
-                })
-                .detach();
+                cx.spawn(async move |cx: &mut AsyncApp| watch_models(models, cx).await)
+                    .detach();
                 cx.spawn({
                     let weak = weak.clone();
                     async move |cx: &mut AsyncApp| watch_sessions(home, weak, cx).await
@@ -135,6 +139,37 @@ async fn watch_sessions(home: PathBuf, view: WeakEntity<Jihwi>, cx: &mut AsyncAp
             return;
         }
         cx.background_executor().timer(REFRESH).await;
+    }
+}
+
+/// 모델 목록은 드물게 바뀌므로 구독 연결을 바꾸거나 못 읽은 것이 있을 때만 다시 읽는다.
+async fn watch_models(view: WeakEntity<Jihwi>, cx: &mut AsyncApp) {
+    loop {
+        let Ok(skip) = view.read_with(cx, |v, _| v.settings().disconnected.clone()) else {
+            return;
+        };
+        let skipped = skip.clone();
+        let found = cx
+            .background_spawn(async move { session::models(&skipped) })
+            .await;
+        let missing = Provider::ALL
+            .iter()
+            .any(|p| !skip.contains(p) && !found.iter().any(|m| m.provider == *p));
+        if view
+            .update(cx, |view, cx| view.set_models(found, cx))
+            .is_err()
+        {
+            return;
+        }
+        let read = Instant::now();
+        while !missing || read.elapsed() < MODEL_RETRY {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            match view.read_with(cx, |v, _| v.settings().disconnected == skip) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => return,
+            }
+        }
     }
 }
 

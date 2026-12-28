@@ -42,12 +42,14 @@ pub fn claude_models() -> Vec<Choice> {
 }
 
 /// 읽지 못한 프로바이더는 빼고 나머지를 돌려준다. CLI를 띄우므로 느리다.
-pub fn models() -> Vec<Choice> {
+/// `skip`에 든 프로바이더의 CLI는 띄우지 않는다.
+pub fn models(skip: &[Provider]) -> Vec<Choice> {
+    let wanted = |provider| !skip.contains(&provider);
     std::thread::scope(|s| {
-        let codex = s.spawn(codex);
-        let agy = s.spawn(agy);
+        let codex = wanted(Provider::Codex).then(|| s.spawn(codex));
+        let agy = wanted(Provider::Agy).then(|| s.spawn(agy));
         let mut models = claude_models();
-        for found in [codex, agy] {
+        for found in [codex, agy].into_iter().flatten() {
             models.extend(found.join().ok().and_then(Result::ok).unwrap_or_default());
         }
         models

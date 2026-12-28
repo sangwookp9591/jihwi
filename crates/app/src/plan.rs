@@ -56,7 +56,7 @@ impl Planned {
 }
 
 /// 지금 모델에서 `by`만큼 옆에 있는 모델
-fn turn_model(now: Option<&Assigned>, models: &[Choice], by: isize) -> Option<Assigned> {
+pub(crate) fn turn_model(now: Option<&Assigned>, models: &[Choice], by: isize) -> Option<Assigned> {
     let at = now.and_then(|a| {
         let mut all = models.iter();
         all.position(|m| m.provider == a.provider && m.model == a.model)
@@ -73,7 +73,7 @@ fn turn_model(now: Option<&Assigned>, models: &[Choice], by: isize) -> Option<As
     })
 }
 
-fn turn_effort(now: &mut Assigned, models: &[Choice]) {
+pub(crate) fn turn_effort(now: &mut Assigned, models: &[Choice]) {
     let found = models
         .iter()
         .find(|m| m.provider == now.provider && m.model == now.model);
@@ -99,11 +99,16 @@ impl Jihwi {
     }
 
     pub(crate) fn can_plan(&self) -> bool {
-        self.purpose() == Purpose::Folder
+        self.purpose() == Purpose::Folder || self.browsing() && self.has_run()
     }
 
     pub(crate) fn plan_work(&mut self, _: &PlanWork, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_plan() {
+        if self.browsing() && self.has_run() {
+            self.works.calm();
+            self.show_run(window, cx);
+            return;
+        }
+        if self.purpose() != Purpose::Folder {
             return;
         }
         self.works.calm();
@@ -328,8 +333,8 @@ impl Jihwi {
         };
         let plan = &planned.plan;
         if plan.pattern != Pattern::Alone {
-            self.works.warning =
-                Some("여러 세션으로 실행하기는 아직 없음. ←→로 혼자를 고르면 바로 시작".into());
+            let (plan, cwd) = (plan.clone(), planned.cwd.clone());
+            self.begin_run(plan, cwd, window, cx);
             return;
         }
         let Some(assigned) = plan.hardest().assigned.clone() else {
@@ -376,9 +381,7 @@ impl Jihwi {
                     Some(|| Box::new(NextAttention)),
                 ));
             }
-            if planned.plan.pattern == Pattern::Alone {
-                hints.push(hint("↩", "시작", Some(|| Box::new(Open))));
-            }
+            hints.push(hint("↩", "시작", Some(|| Box::new(Open))));
         }
         hints.push(hint("esc", "취소", Some(|| Box::new(Dismiss))));
         hints

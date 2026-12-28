@@ -9,7 +9,7 @@ use jihwi_core::{budget::BudgetState, provider, routing::Rules, session};
 fn main() {
     let now = jiff::Timestamp::now().as_second();
     let (models, budgets) = std::thread::scope(|s| {
-        let models = s.spawn(session::models);
+        let models = s.spawn(|| session::models(&[]));
         let budgets = provider::budgets(&[]);
         (models.join().unwrap_or_default(), budgets)
     });

@@ -1,0 +1,635 @@
+//! 성공, 실패, 멈춤, 거짓 완료를 흉내 내는 에이전트로 작업을 끝까지 돌린다. worktree는 진짜 git을 쓴다.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use jihwi_core::{
+    plan::{Assigned, DEBATERS, Pattern, Piece, Plan},
+    routing::Duty,
+    run::{Action, Journal, MAX_ATTEMPTS, Phase, ROUNDS, Run},
+    session::Provider,
+    verify,
+    worktree::{Ground, Repo},
+};
+
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn folder() -> Folder {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name = format!(
+        "jihwi-run-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let path = std::env::temp_dir().canonicalize().unwrap().join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    Folder(path)
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// 파일 하나를 커밋해 둔 저장소
+fn repo(folder: &Folder) -> PathBuf {
+    let top = folder.0.join("repo");
+    std::fs::create_dir_all(&top).unwrap();
+    git(&top, &["init", "-q", "-b", "main"]);
+    git(&top, &["config", "user.name", "test"]);
+    git(&top, &["config", "user.email", "test@example.com"]);
+    std::fs::write(top.join("base.txt"), "처음\n").unwrap();
+    git(&top, &["add", "-A"]);
+    git(&top, &["commit", "-q", "-m", "처음"]);
+    top
+}
+
+fn model(provider: Provider) -> Assigned {
+    Assigned {
+        provider,
+        model: format!("{}-model", provider.name()),
+        effort: None,
+        reason: String::new(),
+    }
+}
+
+fn piece(title: &str, after: &[usize], check: &str) -> Piece {
+    Piece {
+        title: title.into(),
+        task: format!("{title} 하기"),
+        duty: Some(Duty::T1Code),
+        after: after.to_vec(),
+        check: check.into(),
+        ..Piece::default()
+    }
+}
+
+fn plan(pieces: Vec<Piece>) -> Plan {
+    let mut plan = Plan::new("전체 할 일", pieces).unwrap();
+    for step in &mut plan.steps {
+        step.assigned = Some(model(Provider::Claude));
+        step.others = vec![model(Provider::Codex), model(Provider::Agy)];
+    }
+    plan
+}
+
+/// 모의 에이전트가 받은 일에 어떻게 답하는지
+type Behave<'a> = dyn FnMut(&Turn) -> Option<Result<String, String>> + 'a;
+
+struct Turn<'a> {
+    who: usize,
+    provider: Provider,
+    cwd: &'a Path,
+    prompt: &'a str,
+}
+
+struct World<'a> {
+    run: Run,
+    grounds: PathBuf,
+    behave: Box<Behave<'a>>,
+    sessions: HashMap<(usize, usize), (Provider, PathBuf)>,
+    started: usize,
+    /// 답하지 않고 남아 있는 세션
+    silent: Vec<(usize, usize)>,
+    most: usize,
+}
+
+impl<'a> World<'a> {
+    fn new(
+        plan: Plan,
+        root: &Path,
+        behave: impl FnMut(&Turn) -> Option<Result<String, String>> + 'a,
+    ) -> Self {
+        let run = Run::new("r1".into(), plan, root.into(), Repo::find(root));
+        Self {
+            run,
+            grounds: root.with_file_name("grounds"),
+            behave: Box::new(behave),
+            sessions: HashMap::new(),
+            started: 0,
+            silent: Vec::new(),
+            most: 0,
+        }
+    }
+
+    /// 더 할 일이 없을 때까지 돌린다. 끝없이 돌면 실패한다.
+    fn go(&mut self) {
+        let mut actions = self.run.start_ready();
+        for _ in 0..500 {
+            let active = self.run.parts.iter().filter(|p| p.phase.active()).count();
+            self.most = self.most.max(active);
+            if actions.is_empty() {
+                actions = self.run.start_ready();
+            }
+            if actions.is_empty() {
+                return;
+            }
+            let action = actions.remove(0);
+            actions.extend(self.act(action));
+        }
+        panic!("끝나지 않음");
+    }
+
+    fn act(&mut self, action: Action) -> Vec<Action> {
+        match action {
+            Action::Prepare {
+                part,
+                turn,
+                seat,
+                commits,
+            } => {
+                let ground = match &self.run.repo {
+                    Some(repo) => repo.prepare(&self.grounds.join(seat.to_string()), &commits),
+                    None => Ok(Ground {
+                        cwd: self.run.root.clone(),
+                        conflicts: Vec::new(),
+                    }),
+                };
+                self.run.prepared(part, turn, ground)
+            }
+            Action::Start {
+                seat,
+                who,
+                assigned,
+                cwd,
+                prompt,
+            } => {
+                self.started += 1;
+                self.sessions.insert((seat, who), (assigned.provider, cwd));
+                self.turn(seat, who, &prompt)
+            }
+            Action::Send { seat, who, prompt } => self.turn(seat, who, &prompt),
+            Action::Check {
+                part, command, cwd, ..
+            } => {
+                let outcome = verify::run(&command, &cwd, &AtomicBool::new(false));
+                self.run.checked(part, outcome.map_err(|e| e.to_string()))
+            }
+            Action::Seal {
+                part,
+                turn,
+                seat,
+                title,
+                wanted,
+            } => {
+                let folder = self.grounds.join(seat.to_string());
+                let commit = self
+                    .run
+                    .repo
+                    .as_ref()
+                    .map(|r| r.seal(&folder, &title, &wanted));
+                self.run.sealed(part, turn, commit.transpose())
+            }
+            Action::Close { seat, who } => {
+                assert!(self.sessions.remove(&(seat, who)).is_some());
+                Vec::new()
+            }
+        }
+    }
+
+    fn turn(&mut self, seat: usize, who: usize, prompt: &str) -> Vec<Action> {
+        let (provider, cwd) = self.sessions[&(seat, who)].clone();
+        let answer = (self.behave)(&Turn {
+            who,
+            provider,
+            cwd: &cwd,
+            prompt,
+        });
+        match answer {
+            Some(answer) => self.run.answered(seat, who, answer),
+            None => {
+                self.silent.push((seat, who));
+                Vec::new()
+            }
+        }
+    }
+
+    fn phases(&self) -> Vec<&Phase> {
+        self.run.parts.iter().map(|p| &p.phase).collect()
+    }
+}
+
+/// 단계 이름은 받은 글의 첫 줄이다.
+fn title(turn: &Turn) -> String {
+    turn.prompt.lines().next().unwrap().to_owned()
+}
+
+fn write(turn: &Turn) -> Option<Result<String, String>> {
+    let name = title(turn);
+    std::fs::write(turn.cwd.join(format!("{name}.txt")), &name).unwrap();
+    Some(Ok(format!("{name} 끝")))
+}
+
+#[test]
+fn steps_run_in_order_and_each_sees_the_one_before() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut seen = Vec::new();
+    let steps = plan(vec![
+        piece("a", &[], "test -f a.txt"),
+        piece("b", &[1], "test -f a.txt && test -f b.txt"),
+    ]);
+    assert_eq!(steps.pattern, Pattern::Sequence);
+    let mut world = World::new(steps, &top, |turn| {
+        seen.push(turn.prompt.to_owned());
+        write(turn)
+    });
+    world.go();
+    assert_eq!(world.phases(), [&Phase::Passed, &Phase::Passed]);
+    assert_eq!(world.most, 1);
+    assert!(!top.join("a.txt").exists(), "승인 전에는 폴더가 그대로다");
+
+    let run = world.run.clone();
+    drop(world);
+    let results = run.results();
+    assert_eq!(results.len(), 1, "마지막 결과에 앞의 것이 들어 있다");
+    let (repo, grounds) = (run.repo.unwrap(), folder.0.join("grounds"));
+    assert!(repo.summary(&results).unwrap().unwrap().contains("2 files"));
+    repo.merge(&results, "합침", &grounds.join("merge"))
+        .unwrap();
+    assert!(top.join("a.txt").exists() && top.join("b.txt").exists());
+    assert_eq!(git(&top, &["log", "-1", "--format=%s"]), "합침");
+    repo.remove(&grounds).unwrap();
+    assert_eq!(git(&top, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(git(&top, &["branch", "--list"]).lines().count(), 1);
+    assert!(seen[1].contains("a 끝"), "앞 단계의 결과를 받는다");
+}
+
+#[test]
+fn independent_steps_run_together_and_are_joined() {
+    let folder = folder();
+    let top = repo(&folder);
+    let steps = plan(vec![piece("a", &[], ""), piece("b", &[], "")]);
+    assert_eq!(steps.pattern, Pattern::Split);
+    let mut world = World::new(steps, &top, |turn| match title(turn).as_str() {
+        "결과 합치기" => {
+            assert!(turn.cwd.join("a.txt").exists() && turn.cwd.join("b.txt").exists());
+            Some(Ok("합침".into()))
+        }
+        _ => write(turn),
+    });
+    world.go();
+    assert!(world.run.done());
+    assert_eq!(
+        world.phases()[0],
+        &Phase::Unchecked,
+        "확인하지 않은 것은 통과가 아니다"
+    );
+    assert_eq!(world.most, 2);
+}
+
+#[test]
+fn conflicting_results_are_resolved_by_the_next_session() {
+    let folder = folder();
+    let top = repo(&folder);
+    let steps = plan(vec![piece("a", &[], ""), piece("b", &[], "")]);
+    let mut tries = 0;
+    let mut world = World::new(steps, &top, |turn| {
+        let shared = turn.cwd.join("base.txt");
+        if turn.prompt.contains("git merge <커밋>") {
+            let commit = turn.prompt.split("커밋하세요: ").nth(1).unwrap();
+            let commit = commit.lines().next().unwrap();
+            let merge = Command::new("git")
+                .arg("-C")
+                .arg(turn.cwd)
+                .args(["merge", commit])
+                .output()
+                .unwrap();
+            assert!(!merge.status.success());
+            std::fs::write(&shared, "둘 다\n").unwrap();
+            git(turn.cwd, &["add", "-A"]);
+            return Some(Ok("해결함".into()));
+        }
+        if turn.prompt.contains("앱이 직접 확인했는데") {
+            tries += 1;
+            return Some(Ok("이미 했음".into()));
+        }
+        std::fs::write(&shared, format!("{}\n", title(turn))).unwrap();
+        Some(Ok("끝".into()))
+    });
+    world.go();
+    assert!(world.run.done(), "{:?}", world.phases());
+    let commit = world.run.results()[0].clone();
+    assert_eq!(git(&top, &["show", &format!("{commit}:base.txt")]), "둘 다");
+    drop(world);
+    assert_eq!(tries, 0);
+}
+
+#[test]
+fn ignoring_a_conflict_is_not_accepted() {
+    let folder = folder();
+    let top = repo(&folder);
+    let steps = plan(vec![piece("a", &[], ""), piece("b", &[], "")]);
+    let mut world = World::new(steps, &top, |turn| {
+        if ["a", "b"].contains(&title(turn).as_str()) {
+            std::fs::write(turn.cwd.join("base.txt"), title(turn)).unwrap();
+        }
+        Some(Ok("모두 합쳤습니다".into()))
+    });
+    world.go();
+    assert!(matches!(world.phases()[2], Phase::Failed(e) if e.contains("합쳐지지 않음")));
+}
+
+#[test]
+fn false_completion_is_sent_back_with_evidence_and_stops() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut turns: Vec<(Provider, String)> = Vec::new();
+    let steps = plan(vec![
+        piece("a", &[], "echo 증거; test -f never"),
+        piece("b", &[1], ""),
+    ]);
+    let mut world = World::new(steps, &top, |turn| {
+        turns.push((turn.provider, turn.prompt.to_owned()));
+        Some(Ok("모두 완료했습니다".into()))
+    });
+    world.go();
+    assert!(matches!(world.phases()[0], Phase::Failed(_)));
+    assert_eq!(
+        world.phases()[1],
+        &Phase::Waiting,
+        "뒤 단계는 시작하지 않는다"
+    );
+    assert_eq!(world.run.parts[0].attempts, MAX_ATTEMPTS);
+    drop(world);
+    assert_eq!(turns.len(), MAX_ATTEMPTS as usize);
+    assert!(turns[1].1.contains("증거") && turns[2].1.contains("증거"));
+    let providers: Vec<Provider> = turns.iter().map(|t| t.0).collect();
+    assert_eq!(
+        providers,
+        [Provider::Claude, Provider::Claude, Provider::Codex],
+        "같은 모델이 두 번 실패하면 넘긴다"
+    );
+}
+
+#[test]
+fn a_fixed_step_passes_and_a_person_can_retry() {
+    let folder = folder();
+    let top = repo(&folder);
+    let works = AtomicBool::new(false);
+    let steps = plan(vec![piece("a", &[], "test -f a.txt")]);
+    let mut world = World::new(steps, &top, |turn| {
+        if works.load(Ordering::Relaxed) {
+            return write(&Turn {
+                prompt: "a",
+                ..*turn
+            });
+        }
+        Some(Err("사용 한도".into()))
+    });
+    world.go();
+    assert!(matches!(world.phases()[0], Phase::Failed(e) if e == "사용 한도"));
+    works.store(true, Ordering::Relaxed);
+    assert!(world.run.retry(0));
+    world.go();
+    assert_eq!(world.phases(), [&Phase::Passed]);
+}
+
+#[test]
+fn a_silent_session_does_not_hold_the_others_and_can_be_halted() {
+    let folder = folder();
+    let top = repo(&folder);
+    let steps = plan(vec![piece("a", &[], ""), piece("b", &[], "")]);
+    let quiet = AtomicBool::new(true);
+    let mut world = World::new(steps, &top, |turn| {
+        if title(turn) == "a" && quiet.load(Ordering::Relaxed) {
+            return None;
+        }
+        write(turn)
+    });
+    world.go();
+    assert_eq!(
+        world.phases(),
+        [&Phase::Running, &Phase::Unchecked, &Phase::Waiting]
+    );
+    world.run.halt();
+    let (seat, who) = world.silent[0];
+    assert!(
+        world
+            .run
+            .answered(seat, who, Ok("늦은 답".into()))
+            .is_empty()
+    );
+    assert!(
+        world.run.start_ready().is_empty(),
+        "멈춘 뒤에는 시작하지 않는다"
+    );
+    quiet.store(false, Ordering::Relaxed);
+    world.run.resume();
+    world.go();
+    assert!(world.run.done());
+}
+
+#[test]
+fn board_reuses_a_fixed_number_of_sessions() {
+    let folder = folder();
+    let top = repo(&folder);
+    let pieces = (0..6)
+        .map(|i| piece(&format!("p{i}"), &[], &format!("test -f p{i}.txt")))
+        .collect();
+    let steps = plan(pieces);
+    assert_eq!(steps.pattern, Pattern::Board);
+    let together = steps.together;
+    let mut world = World::new(steps, &top, write);
+    world.go();
+    assert!(world.run.done(), "{:?}", world.phases());
+    assert_eq!(world.started, together, "남은 조각을 같은 세션이 가져간다");
+    let last = world.run.results()[0].clone();
+    let files = git(&top, &["ls-tree", "--name-only", &last]);
+    assert!((0..6).all(|i| files.contains(&format!("p{i}.txt"))));
+}
+
+#[test]
+fn debate_stops_after_the_fixed_rounds() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut compare = piece("고르기", &[], "");
+    compare.compare = true;
+    let mut turns: Vec<(usize, Provider, String)> = Vec::new();
+    let steps = plan(vec![compare]);
+    assert_eq!(steps.pattern, Pattern::Debate);
+    let mut world = World::new(steps, &top, |turn| {
+        turns.push((turn.who, turn.provider, turn.prompt.to_owned()));
+        Some(Ok(format!("{}번의 의견", turn.who)))
+    });
+    world.go();
+    assert!(world.run.done());
+    assert_eq!(world.sessions.len(), 1, "결론을 쓴 세션만 남는다");
+    drop(world);
+    assert_eq!(turns.len(), DEBATERS * ROUNDS as usize + 1);
+    let last = turns.last().unwrap();
+    assert!(last.0 == 0 && last.2.contains("1번의 의견") && last.2.contains("2번의 의견"));
+    assert_eq!(turns[1].1, Provider::Codex, "다른 구독의 의견을 듣는다");
+}
+
+#[test]
+fn debate_goes_on_without_one_member_but_not_without_two() {
+    for (gone, passes) in [(vec![2], true), (vec![1, 2], false)] {
+        let folder = folder();
+        let top = repo(&folder);
+        let mut compare = piece("고르기", &[], "");
+        compare.compare = true;
+        let mut world = World::new(plan(vec![compare]), &top, |turn| {
+            Some(if gone.contains(&turn.who) {
+                Err("끊김".into())
+            } else {
+                Ok("의견".into())
+            })
+        });
+        world.go();
+        assert_eq!(world.run.done(), passes);
+    }
+}
+
+#[test]
+fn remaining_steps_can_change_pattern() {
+    let folder = folder();
+    let top = repo(&folder);
+    let steps = plan((0..3).map(|i| piece(&format!("p{i}"), &[], "")).collect());
+    let mut world = World::new(steps, &top, |_| None);
+    let first = world.run.start_ready();
+    assert_eq!(first.len(), 3);
+    while world.run.plan.pattern != Pattern::Sequence {
+        world.run.turn_pattern(1);
+    }
+    assert_eq!(world.run.together(), 1);
+    assert!(
+        world.run.start_ready().is_empty(),
+        "도는 단계가 끝나길 기다린다"
+    );
+    assert!(world.run.active(), "도는 단계는 그대로 둔다");
+}
+
+#[test]
+fn short_budget_only_slows_down() {
+    let folder = folder();
+    let top = repo(&folder);
+    let steps = plan(vec![piece("a", &[], ""), piece("b", &[], "")]);
+    let mut world = World::new(steps, &top, write);
+    assert!(!world.run.slow_down(&[Provider::Agy]));
+    assert!(world.run.slow_down(&[Provider::Claude]));
+    world.go();
+    assert_eq!(world.most, 1);
+    assert!(world.run.done());
+}
+
+#[test]
+fn a_plain_folder_runs_one_step_at_a_time() {
+    let folder = folder();
+    let root = folder.0.join("plain");
+    std::fs::create_dir_all(&root).unwrap();
+    let steps = plan(vec![piece("a", &[], ""), piece("b", &[], "")]);
+    let mut world = World::new(steps, &root, write);
+    world.go();
+    assert!(world.run.done());
+    assert_eq!(world.most, 1);
+    assert!(root.join("a.txt").exists());
+}
+
+#[test]
+fn a_run_survives_a_sudden_exit() {
+    let folder = folder();
+    let top = repo(&folder);
+    let file = folder.0.join("runs.sqlite");
+    let steps = plan(vec![piece("a", &[], ""), piece("b", &[1], "")]);
+    let mut world = World::new(steps, &top, |turn| match title(turn).as_str() {
+        "a" => write(turn),
+        _ => None,
+    });
+    world.go();
+    Journal::open(&file).unwrap().save(&world.run).unwrap();
+
+    let journal = Journal::open(&file).unwrap();
+    let run = journal.last().unwrap().unwrap();
+    assert_eq!(run.parts[0].phase, Phase::Unchecked);
+    assert_eq!(run.parts[1].phase, Phase::Stopped);
+    let mut again = World::new(run.plan.clone(), &top, |turn| {
+        assert_eq!(title(turn), "b", "끝난 단계를 다시 하지 않는다");
+        assert!(turn.prompt.contains("도중에 멈췄습니다"));
+        write(turn)
+    });
+    again.run = run;
+    again.go();
+    assert!(!again.run.done(), "사람이 이어 하기를 고를 때까지 기다린다");
+    again.run.resume();
+    again.go();
+    assert!(again.run.done());
+    journal.close("r1").unwrap();
+    assert!(journal.last().unwrap().is_none());
+}
+
+#[test]
+fn a_conflict_with_the_user_leaves_the_folder_alone() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut world = World::new(plan(vec![piece("a", &[], "")]), &top, |turn| {
+        std::fs::write(turn.cwd.join("base.txt"), "에이전트\n").unwrap();
+        Some(Ok("끝".into()))
+    });
+    world.go();
+    std::fs::write(top.join("base.txt"), "사용자\n").unwrap();
+    git(&top, &["commit", "-qam", "사용자"]);
+    std::fs::write(top.join("draft.txt"), "커밋 안 함").unwrap();
+    let head = git(&top, &["rev-parse", "HEAD"]);
+    let (results, repo) = (world.run.results(), world.run.repo.clone().unwrap());
+    let grounds = folder.0.join("grounds");
+    assert!(
+        repo.merge(&results, "합침", &grounds.join("merge"))
+            .is_err()
+    );
+    assert_eq!(git(&top, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&top, &["status", "--porcelain"]), "?? draft.txt");
+}
+
+#[test]
+fn a_message_during_the_check_starts_the_check_again() {
+    let folder = folder();
+    let root = folder.0.clone();
+    let mut world = World::new(plan(vec![piece("a", &[], "true")]), &root, |_| None);
+    world.go();
+    let check = world.run.answered(0, 0, Ok("끝".into()));
+    assert!(matches!(check[..], [Action::Check { .. }]));
+    let again = world.run.answered(0, 0, Ok("고침".into()));
+    assert_eq!(check, again);
+}
+
+#[test]
+fn a_session_ended_by_a_person_is_not_restarted() {
+    let folder = folder();
+    let mut world = World::new(plan(vec![piece("a", &[], "")]), &folder.0, |_| None);
+    world.go();
+    assert!(
+        world
+            .run
+            .exited(0, 0, "사람이 끝냄".into(), true)
+            .is_empty()
+    );
+    assert!(matches!(world.phases()[0], Phase::Failed(_)));
+
+    assert!(world.run.retry(0));
+    world.go();
+    let again = world.run.exited(0, 0, "비정상 종료".into(), false);
+    assert!(
+        matches!(&again[..], [Action::Start { assigned, .. }] if assigned.provider == Provider::Codex)
+    );
+}

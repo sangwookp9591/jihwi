@@ -5,17 +5,22 @@ use std::{
     os::unix::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 
-use crate::provider::process::INTERNAL;
+use crate::{provider::process::INTERNAL, session::signal};
 
 const LIMIT: Duration = Duration::from_secs(15 * 60);
 const KEEP: usize = 4000;
+const GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -44,15 +49,18 @@ pub fn run(command: &str, cwd: &Path, stop: &AtomicBool) -> Result<Outcome> {
         .spawn()
         .context("확인 명령을 실행할 수 없음")?;
     let mut stdout = child.stdout.take().context("출력을 읽을 수 없음")?;
-    let reader = thread::spawn(move || {
-        let mut kept: Vec<u8> = Vec::new();
+    let kept: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let (closed, output_closed) = mpsc::channel();
+    let keep = kept.clone();
+    thread::spawn(move || {
         let mut buffer = [0; 8192];
         while let Ok(n @ 1..) = stdout.read(&mut buffer) {
+            let mut kept = keep.lock().unwrap_or_else(PoisonError::into_inner);
             kept.extend_from_slice(&buffer[..n]);
             let extra = kept.len().saturating_sub(KEEP * 4);
             kept.drain(..extra);
         }
-        String::from_utf8_lossy(&kept).into_owned()
+        closed.send(()).ok();
     });
     let started = Instant::now();
     let status = loop {
@@ -64,20 +72,25 @@ pub fn run(command: &str, cwd: &Path, stop: &AtomicBool) -> Result<Outcome> {
         }
         thread::sleep(Duration::from_millis(50));
     };
-    // 명령이 뒤에 남긴 프로세스까지 끝내야 출력이 닫힌다.
-    Command::new("/bin/kill")
-        .args(["-TERM", "--", &format!("-{}", child.id())])
-        .stderr(Stdio::null())
-        .status()
-        .ok();
+    // 명령이 뒤에 남긴 프로세스까지 끝낸다. 신호를 무시하면 강제로 끝낸다.
+    let group = child.id();
+    signal(group, "-TERM");
+    if output_closed.recv_timeout(GRACE).is_err() {
+        signal(group, "-KILL");
+        // 묶음을 벗어난 프로세스가 출력을 쥐고 있어도 끝없이 기다리지 않는다.
+        output_closed.recv_timeout(GRACE).ok();
+    }
     let Some(status) = status else {
+        // 출력을 먼저 닫고 신호를 무시하는 명령도 있다.
+        signal(group, "-KILL");
         child.wait()?;
         if stop.load(Ordering::Acquire) {
             bail!("확인을 멈춤");
         }
         bail!("15분 안에 끝나지 않음");
     };
-    let output = reader.join().unwrap_or_default();
+    let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    let output = String::from_utf8_lossy(&kept);
     let skip = output.chars().count().saturating_sub(KEEP);
     Ok(Outcome {
         code: status.code(),

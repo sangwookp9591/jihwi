@@ -94,6 +94,10 @@ impl Jihwi {
 
     /// 설정한 모델이 있으면 그것을, 없으면 할 일과 남은 사용량에 맞는 것을 고른다.
     pub(crate) fn choose_model(&self, task: &str) -> Option<Route> {
+        self.choose(&self.works.rules.guess(task))
+    }
+
+    pub(crate) fn choose(&self, need: &Need) -> Option<Route> {
         let usable = self.usable();
         let settings = &self.works.settings;
         if let Some(wanted) = &settings.model
@@ -108,11 +112,7 @@ impl Jihwi {
             });
         }
         let models = self.usable_models();
-        let need = self.works.rules.guess(task);
-        let route = self
-            .works
-            .rules
-            .route(&need, &models, &self.budget_states());
+        let route = self.works.rules.route(need, &models, &self.budget_states());
         let mut route = route.or_else(|| {
             Some(Route {
                 model: 0,

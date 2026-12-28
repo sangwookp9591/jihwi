@@ -131,6 +131,11 @@ impl Jihwi {
             }
         }
         for address in again {
+            // 여러 세션의 작업은 답이 끝난 순간 이미 확인을 시작했다.
+            let running = |c: &Check| matches!(c.state, CheckState::Running(_));
+            if self.checks.get(&address).is_some_and(running) {
+                continue;
+            }
             self.run_check(&address, cx);
         }
     }
@@ -166,16 +171,30 @@ impl Jihwi {
                 if let Some(check) = this.checks.get_mut(&address)
                     && matches!(&check.state, CheckState::Running(now) if Arc::ptr_eq(now, &mine))
                 {
+                    let outcome = result.as_ref().map(Clone::clone);
+                    let outcome = outcome.map_err(|e| format!("{e:#}"));
                     check.state = match result {
                         Ok(outcome) => CheckState::Done(outcome),
                         Err(e) => CheckState::Broken(format!("{e:#}")),
                     };
+                    this.seat_checked(&address, outcome, cx);
                     cx.notify();
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// 도는 명령까지 멈추고 확인을 없앤다.
+    pub(crate) fn drop_check(&mut self, address: &str) {
+        if let Some(Check {
+            state: CheckState::Running(stop),
+            ..
+        }) = self.checks.remove(address)
+        {
+            stop.store(true, Ordering::Release);
+        }
     }
 
     pub(crate) fn stop_check(&mut self) -> bool {

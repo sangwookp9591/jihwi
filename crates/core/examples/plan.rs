@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     let cwd = args.next().context("폴더가 필요함")?.into();
     let task = args.next().context("할 일이 필요함")?;
     let rules = Rules::default();
-    let models = session::models();
+    let models = session::models(&[]);
     let own: Vec<_> = models
         .iter()
         .filter(|m| m.provider == provider)

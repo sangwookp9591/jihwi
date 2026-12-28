@@ -153,3 +153,36 @@ fn live_sessions_and_subagents_are_read_from_their_files() {
     assert_eq!(sub.model.as_deref(), Some("claude-haiku-5-5"));
     assert_eq!(sub.usage.unwrap().percent(), Some(1));
 }
+
+#[test]
+fn stubborn_check_can_still_be_stopped() {
+    let stop = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    std::thread::scope(|s| {
+        let run = s.spawn(|| {
+            run(
+                "trap '' TERM; while :; do sleep 0.2; done",
+                &std::env::temp_dir(),
+                &stop,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        assert!(run.join().unwrap().is_err());
+    });
+    assert!(started.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn process_that_left_the_group_does_not_hold_the_result() {
+    let started = std::time::Instant::now();
+    // 새 묶음으로 옮겨 가 출력을 쥐고 있는 프로세스
+    let outcome = run(
+        "echo 결과; perl -e 'setpgrp(0,0); sleep 8' & sleep 0.3; exit 0",
+        &std::env::temp_dir(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(outcome.passed() && outcome.output.contains("결과"));
+    assert!(started.elapsed().as_secs() < 7);
+}

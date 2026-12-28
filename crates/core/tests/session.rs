@@ -228,7 +228,11 @@ fn agy_does_not_run_with_another_model() {
     let (replies, updates) =
         d.receive(&json!({"id": 2, "error": {"code": -32602, "message": "없는 모델"}}));
     assert!(replies.is_empty());
-    assert_eq!(updates[0], Update::Error("없는 모델".into()));
+    assert_eq!(updates, [Update::Broken("없는 모델".into())]);
+    assert!(
+        d.prompt("그래도 해줘").is_empty(),
+        "기본 모델로 보내지 않는다"
+    );
 }
 
 #[test]
@@ -412,4 +416,67 @@ fn context_usage_comes_from_each_cli() {
     let used = json!({"method": "session/update", "params": {"update": {
         "sessionUpdate": "usage_update", "used": 3, "size": 9}}});
     assert_eq!(updates(&mut *agy(), used), [usage(3, 9)]);
+}
+
+#[test]
+fn codex_that_cannot_start_says_so() {
+    let mut d = driver(&spec(Provider::Codex));
+    d.open();
+    let failed = json!({"id": 1, "error": {"code": -1, "message": "없는 스레드"}});
+    assert_eq!(
+        updates(&mut *d, failed),
+        [Update::Broken("없는 스레드".into())]
+    );
+}
+
+#[test]
+fn codex_steer_failure_does_not_end_the_turn_or_lose_the_message() {
+    let done = json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"status": "completed"}}});
+    let failed = |id: &Value| json!({"id": id, "error": {"code": -1, "message": "덧붙일 수 없음"}});
+
+    // 차례가 아직 돌면 끝난 뒤에 보낸다.
+    let mut d = codex();
+    let steer = d.prompt("추가 지시").remove(0);
+    assert_eq!(steer["method"], "turn/steer");
+    assert_eq!(d.receive(&failed(&steer["id"])), (vec![], vec![]));
+    let (replies, updates) = d.receive(&done);
+    assert_eq!(replies[0]["method"], "turn/start");
+    assert_eq!(replies[0]["params"]["input"][0]["text"], "추가 지시");
+    assert!(updates.is_empty(), "쉬는 중으로 바뀌지 않는다");
+
+    // 그사이 차례가 끝났으면 바로 새 차례로 보낸다.
+    let mut d = codex();
+    let steer = d.prompt("추가 지시").remove(0);
+    d.receive(&done);
+    let (replies, _) = d.receive(&failed(&steer["id"]));
+    assert_eq!(replies[0]["method"], "turn/start");
+}
+
+#[test]
+fn broken_start_ends_the_process() {
+    let (tx, rx) = mpsc::channel();
+    let _session = Session::spawn(
+        Command::new("/bin/sh").args([
+            "-c",
+            r#"echo '{"id":1,"error":{"message":"없음"}}'; sleep 60"#,
+        ]),
+        driver(&spec(Provider::Codex)),
+        move |u| drop(tx.send(u)),
+    )
+    .unwrap();
+    let mut record = Record::new(spec(Provider::Codex), "new:0".into());
+    for _ in 0..2 {
+        record.apply(next(&rx));
+    }
+    assert_eq!(record.state, State::Failed);
+    assert_eq!(record.lines.len(), 2, "이유를 한 번만 적는다");
+}
+
+#[test]
+fn close_ends_a_process_that_ignores_the_signal() {
+    let (session, rx) =
+        mock("trap '' TERM; echo '{\"type\":\"result\"}'; while :; do sleep 0.2; done");
+    assert_eq!(next(&rx), Update::Idle);
+    session.close();
+    assert_eq!(next(&rx), Update::Exited(None));
 }

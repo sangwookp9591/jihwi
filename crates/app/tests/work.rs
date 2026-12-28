@@ -17,6 +17,7 @@ use jihwi_core::{
     model::{Certainty, Fact, LinkKind},
     plan::{Pattern, Piece, Plan},
     routing::Duty,
+    run::Phase,
     session::{Agent, Ask, Line, Spec, Update},
     transcript::Usage,
     verify::Outcome,
@@ -790,9 +791,7 @@ async fn everything_in_a_plan_can_be_changed_before_it_runs(cx: &mut TestAppCont
     assert_eq!(app.plan().pattern, Pattern::Sequence);
     app.keys("cmd-k");
     assert_eq!(app.purpose(), Purpose::Plan, "계획을 잃지 않는다");
-    app.keys("up up enter");
-    assert!(app.warning().contains("혼자"), "아직 못 하는 일은 알린다");
-    assert!(app.log.lock().unwrap().specs.is_empty());
+    assert!(app.log.lock().unwrap().specs.is_empty(), "시작 전이다");
     app.keys("escape");
     assert_eq!(app.purpose(), Purpose::Folder);
 }
@@ -839,6 +838,21 @@ async fn failed_or_broken_split_returns_to_the_draft(cx: &mut TestAppContext) {
     assert!(app.warning().contains("답이 없음"));
     app.keys("enter");
     assert_eq!(app.log.lock().unwrap().specs[0].prompt, "표 만들기");
+}
+
+#[gpui::test]
+async fn handover_keeps_the_difficulty_of_the_first_task(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let old = app.begin("아키텍처 설계 검토해줘", "claude:old");
+    let first = app.log.lock().unwrap().specs[0].clone();
+    app.event(old, usage(85));
+    app.event(old, Update::Idle);
+    app.text("계속해줘");
+    app.keys("enter");
+    app.event(old, Update::Text("메모".into()));
+    app.event(old, Update::Idle);
+    let next = app.log.lock().unwrap().specs[1].clone();
+    assert_eq!((next.model, next.effort), (first.model, first.effort));
 }
 
 /// 데스크톱 앱 안의 세션은 자기 프로세스가 없다.
@@ -904,4 +918,277 @@ async fn cleanup_hides_sessions_inside_another_app(cx: &mut TestAppContext) {
     app.keys("cmd-,");
     app.keys("down down down down down down down right");
     assert!(app.hidden().is_empty());
+}
+
+/// 사용자의 파일 하나를 커밋해 둔 저장소. 끝나면 지운다.
+struct Repo(std::path::PathBuf);
+
+impl Repo {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let root = root.join(format!("jihwi-app-{}-{name}", std::process::id()));
+        let repo = Self(root);
+        std::fs::create_dir_all(repo.top()).unwrap();
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo.git(&["config", "user.name", "test"]);
+        repo.git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.top().join("mine.txt"), "내 것").unwrap();
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-qm", "처음"]);
+        repo
+    }
+
+    fn top(&self) -> std::path::PathBuf {
+        self.0.join("repo")
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(self.top())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+impl App {
+    /// 저장소에서 여러 세션의 작업을 시작한다.
+    fn run_in(&mut self, repo: &Repo, pieces: Vec<Piece>) {
+        let mut fact = external("codex:ext", 77);
+        if let Fact::Node { cwd, .. } = &mut fact {
+            *cwd = Some(repo.top().display().to_string());
+        }
+        self.load_runs(repo);
+        self.see(vec![fact]);
+        self.split(pieces);
+        self.keys("enter");
+    }
+
+    fn load_runs(&mut self, repo: &Repo) {
+        let (file, grounds) = (repo.0.join("runs.sqlite"), repo.0.join("grounds"));
+        self.view
+            .update(&mut self.cx, |view, _| view.load_runs(&file, grounds));
+    }
+
+    fn phases(&self) -> Vec<Phase> {
+        self.view.read_with(&self.cx, |v, _| {
+            let run = v.run_now().expect("작업이 없음");
+            run.parts.iter().map(|p| p.phase.clone()).collect()
+        })
+    }
+
+    /// 세션이 파일을 하나 만들고 끝났다고 답한다.
+    fn work_and_answer(&mut self, session: usize, file: &str) {
+        let cwd = self.log.lock().unwrap().specs[session].cwd.clone();
+        std::fs::write(cwd.join(file), file).unwrap();
+        self.answer(session);
+    }
+
+    fn answer(&mut self, session: usize) {
+        let address = format!("claude:{session}");
+        self.event(
+            session,
+            Update::Started {
+                address,
+                model: None,
+            },
+        );
+        self.event(session, Update::Working);
+        self.event(session, Update::Text("모두 완료했습니다".into()));
+        self.event(session, Update::Idle);
+    }
+
+    fn started(&self) -> usize {
+        self.log.lock().unwrap().specs.len()
+    }
+}
+
+#[gpui::test]
+async fn a_split_run_is_merged_only_after_a_person_agrees(cx: &mut TestAppContext) {
+    let repo = Repo::new("merge");
+    let mut app = App::open(cx).await;
+    let mut first = piece("가", &[], "a");
+    first.check = "make test".into();
+    app.run_in(&repo, vec![first, piece("나", &[], "b")]);
+    assert_eq!(app.purpose(), Purpose::Run);
+    assert_eq!(app.started(), 2, "독립인 단계는 함께 시작한다");
+    app.work_and_answer(0, "a.txt");
+    app.work_and_answer(1, "b.txt");
+    assert_eq!(
+        app.log.lock().unwrap().checks,
+        ["make test"],
+        "한 번만 확인"
+    );
+    assert_eq!(app.phases()[..2], [Phase::Passed, Phase::Unchecked]);
+    assert_eq!(app.started(), 3, "합치는 단계가 뒤따른다");
+    app.answer(2);
+    assert!(app.phases().iter().all(Phase::done));
+    assert!(!repo.top().join("a.txt").exists(), "아직 합치지 않았다");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+    app.keys("escape");
+    assert!(!repo.top().join("a.txt").exists(), "취소하면 그대로다");
+    app.keys("cmd-p enter");
+    app.keys("enter");
+    app.wait(200);
+    assert!(repo.top().join("a.txt").exists() && repo.top().join("b.txt").exists());
+    assert_eq!(app.warning(), "작업을 끝맺음");
+    assert!(app.view.read_with(&app.cx, |v, _| v.run_now().is_none()));
+    assert_eq!(repo.git(&["worktree", "list"]).lines().count(), 1);
+    let closed = app.calls().iter().filter(|c| c.ends_with("close")).count();
+    assert_eq!(closed, 3);
+}
+
+#[gpui::test]
+async fn false_completion_goes_back_and_a_person_can_retry(cx: &mut TestAppContext) {
+    let repo = Repo::new("retry");
+    let mut app = App::open(cx).await;
+    app.log.lock().unwrap().code = 1;
+    let mut first = piece("가", &[], "a");
+    first.check = "make test".into();
+    app.run_in(&repo, vec![first, piece("나", &[1], "b")]);
+    for _ in 0..3 {
+        let last = app.started() - 1;
+        app.answer(last);
+    }
+    assert!(matches!(app.phases()[0], Phase::Failed(_)));
+    assert_eq!(app.phases()[1], Phase::Waiting);
+    assert_eq!(app.log.lock().unwrap().checks.len(), 3);
+    assert!(app.calls().iter().any(|c| c.contains("종료 코드 1")));
+
+    app.log.lock().unwrap().code = 0;
+    app.keys("down tab");
+    let last = app.started() - 1;
+    app.answer(last);
+    assert_eq!(app.phases()[0], Phase::Passed);
+    assert_eq!(app.phases()[1], Phase::Running);
+}
+
+#[gpui::test]
+async fn throwing_a_run_away_needs_the_word(cx: &mut TestAppContext) {
+    let repo = Repo::new("discard");
+    let mut app = App::open(cx).await;
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[], "b")]);
+    app.keys("cmd-backspace enter");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+    app.text("삭제");
+    app.keys("enter");
+    app.wait(200);
+    assert_eq!(app.warning(), "작업을 버림");
+    assert!(!repo.0.join("grounds").join("0").exists());
+    assert_eq!(repo.git(&["worktree", "list"]).lines().count(), 1);
+    assert_eq!(repo.git(&["status", "--porcelain"]), "");
+}
+
+#[gpui::test]
+async fn a_run_waits_for_a_person_after_a_restart(cx: &mut TestAppContext) {
+    let repo = Repo::new("restart");
+    let mut app = App::open(cx).await;
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[1], "b")]);
+    app.work_and_answer(0, "a.txt");
+    assert_eq!(app.started(), 2);
+    // 갑자기 꺼졌다 켜진 것처럼 저장된 것만으로 다시 연다.
+    app.view.update(&mut app.cx, |v, _| v.close_all());
+    app.load_runs(&repo);
+    assert_eq!(app.phases(), [Phase::Unchecked, Phase::Stopped]);
+    assert!(app.warning().contains("⌘P"));
+    app.keys("escape cmd-p");
+    assert_eq!(
+        app.started(),
+        2,
+        "이어 하기를 고르기 전에는 시작하지 않는다"
+    );
+    app.keys("enter");
+    assert_eq!(app.started(), 3);
+    let spec = app.log.lock().unwrap().specs[2].clone();
+    assert!(spec.prompt.starts_with("나") && spec.prompt.contains("모두 완료했습니다"));
+}
+
+#[gpui::test]
+async fn halting_a_run_ends_its_sessions(cx: &mut TestAppContext) {
+    let repo = Repo::new("halt");
+    let mut app = App::open(cx).await;
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[], "b")]);
+    app.keys("cmd-.");
+    assert_eq!(app.calls(), ["0 close", "1 close"]);
+    assert_eq!(app.phases()[..2], [Phase::Stopped, Phase::Stopped]);
+    app.keys("enter");
+    assert_eq!(app.started(), 4);
+}
+
+#[gpui::test]
+async fn ending_one_session_by_hand_does_not_restart_it(cx: &mut TestAppContext) {
+    let repo = Repo::new("byhand");
+    let mut app = App::open(cx).await;
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[], "b")]);
+    app.keys("down enter cmd-e enter");
+    assert!(matches!(&app.phases()[0], Phase::Failed(e) if e.contains("사람이")));
+    assert_eq!(app.phases()[1], Phase::Running);
+    assert_eq!(app.started(), 2);
+}
+
+#[gpui::test]
+async fn a_debate_only_reads(cx: &mut TestAppContext) {
+    let repo = Repo::new("debate");
+    let mut app = App::open(cx).await;
+    let mut compare = piece("고르기", &[], "a");
+    compare.files.clear();
+    compare.compare = true;
+    app.run_in(&repo, vec![compare]);
+    assert_eq!(app.started(), 3);
+    app.ask(1, "r1", None);
+    assert_eq!(app.calls(), ["1 answer r1 false"]);
+    for session in 0..3 {
+        app.answer(session);
+    }
+    let sent = app.calls();
+    assert_eq!(sent.len(), 3, "서로의 의견을 보낸다: {sent:?}");
+}
+
+#[gpui::test]
+async fn requests_from_every_session_are_answered_in_one_place(cx: &mut TestAppContext) {
+    let repo = Repo::new("inbox");
+    let mut app = App::open(cx).await;
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[], "b")]);
+    app.ask(0, "r0", None);
+    app.ask(1, "r1", Some("rm"));
+    app.keys("cmd-i");
+    assert_eq!(app.purpose(), Purpose::Inbox);
+    app.keys("cmd-y");
+    assert!(app.calls().is_empty(), "읽기 전에 눌린 키는 무시한다");
+    app.wait(500);
+    app.keys("cmd-y");
+    assert_eq!(app.calls(), ["0 answer r0 true"]);
+    app.wait(500);
+    app.keys("cmd-y");
+    assert!(app.calls().is_empty(), "위험한 명령은 낱말이 필요하다");
+    app.text("rm");
+    app.keys("cmd-y");
+    assert_eq!(app.calls(), ["1 answer r1 true"]);
+    assert_eq!(app.purpose(), Purpose::Find, "다 답하면 닫힌다");
+}
+
+#[gpui::test]
+async fn a_full_session_is_replaced_before_it_tries_again(cx: &mut TestAppContext) {
+    let repo = Repo::new("full");
+    let mut app = App::open(cx).await;
+    app.log.lock().unwrap().code = 1;
+    let mut first = piece("가", &[], "a");
+    first.check = "make test".into();
+    app.run_in(&repo, vec![first, piece("나", &[1], "b")]);
+    app.event(0, usage(90));
+    app.answer(0);
+    assert_eq!(app.started(), 2);
+    let spec = app.log.lock().unwrap().specs[1].clone();
+    assert!(spec.prompt.contains("가 하기") && spec.prompt.contains("종료 코드 1"));
+    assert!(app.calls().contains(&"0 close".to_owned()));
 }

@@ -11,8 +11,8 @@ use std::{
 use gpui::{AppContext, HeadlessAppContext, WindowHandle, px, size};
 use jihwi_app::{
     command::{
-        self, CleanUp, Delete, Dismiss, MoveDown, MoveRight, NewWork, Open, OpenSettings, PlanWork,
-        ShowCommands, Verify,
+        self, CleanUp, Delete, Dismiss, Inbox, MoveDown, MoveRight, MoveUp, NewWork, Open,
+        OpenSettings, PlanWork, ShowCommands, Verify,
     },
     icons,
     theme::{DARK, LIGHT, Theme},
@@ -255,7 +255,48 @@ fn works(
         press(cx, Box::new(MoveDown))?;
     }
     shot(cx, "plan-step")?;
+    for _ in 0..3 {
+        press(cx, Box::new(MoveUp))?;
+    }
+    press(cx, Box::new(Open))?;
+    if let Some(sink) = &*sink.lock().unwrap() {
+        sink(Update::Started {
+            address: "codex:first".into(),
+            model: None,
+        });
+        sink(Update::Working);
+        sink(Update::Text("요청 표에 키를 24시간 보관하는 방식을 골랐습니다. 이미 있는 트랜잭션 안에서 함께 저장할 수 있습니다.".into()));
+        sink(Update::Idle);
+    }
+    press(cx, Box::new(MoveDown))?;
+    shot(cx, "run")?;
+    if let Some(sink) = &*sink.lock().unwrap() {
+        sink(Update::Ask(Ask {
+            id: "1".into(),
+            title: "Bash".into(),
+            detail: "cargo run -p migrate -- --check".into(),
+            risk: None,
+        }));
+    }
+    cx.run_until_parked();
+    press(cx, Box::new(Inbox))?;
+    shot(cx, "inbox")?;
     press(cx, Box::new(Dismiss))?;
+    shot(cx, "run-graph")?;
+    press(cx, Box::new(PlanWork))?;
+    press(cx, Box::new(Delete))?;
+    shot(cx, "run-end")?;
+    press(cx, Box::new(Open))?;
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    press(cx, Box::new(NewWork))?;
+    window.update(cx, |view, window, cx| {
+        view.type_text(
+            "환불 API에 중복 요청 방지를 넣고 테스트까지 돌려줘",
+            window,
+            cx,
+        )
+    })?;
+    press(cx, Box::new(Open))?;
     press(cx, Box::new(Open))?;
     let updates = [
         Update::Started {

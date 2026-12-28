@@ -20,11 +20,12 @@ use jihwi_core::{
 
 use crate::{
     command::{
-        self, COMMANDS, Dismiss, MoveDown, MoveLeft, MoveRight, MoveUp, NextAttention, Open,
-        PlanWork, ShowCommands,
+        self, Approve, COMMANDS, Deny, Dismiss, MoveDown, MoveLeft, MoveRight, MoveUp,
+        NextAttention, Open, PlanWork, ShowCommands,
     },
     input::TextInput,
     progress::{Check, Progress, RunCheck, default_run, short_model, usage_text},
+    run::Runs,
     theme::{Theme, Tone, color, state_label, tone},
     work::{Mode, Purpose, Works},
 };
@@ -69,6 +70,7 @@ pub struct BudgetLine {
 pub struct Jihwi {
     pub(crate) input: Entity<TextInput>,
     pub(crate) works: Works,
+    pub(crate) runs: Runs,
     pub vitals: HashMap<String, Vital>,
     /// 서비스 이름과 아이콘 파일
     pub icons: HashMap<&'static str, PathBuf>,
@@ -127,6 +129,7 @@ impl Jihwi {
         Self {
             input,
             works: Works::default(),
+            runs: Runs::default(),
             vitals: HashMap::new(),
             icons: HashMap::new(),
             checks: HashMap::new(),
@@ -158,7 +161,11 @@ impl Jihwi {
 
     /// 밖에서 본 세션과 직접 띄운 세션을 합쳐 다시 배치한다.
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        let own = self.works.facts();
+        let mut own = self.works.facts();
+        own.extend(self.runs.links(|seat, who| {
+            let work = self.works.seated((seat, who))?;
+            Some(work.record.address.clone())
+        }));
         let keys: Vec<String> = own.iter().map(Fact::key).collect();
         let mut pids: HashMap<String, u32> = HashMap::new();
         let mut facts: Vec<Fact> = Vec::with_capacity(self.observed.len() + own.len());
@@ -229,6 +236,7 @@ impl Jihwi {
 
     pub fn set_budgets(&mut self, budgets: Vec<BudgetLine>, cx: &mut Context<Self>) {
         self.budgets = budgets;
+        self.slow_run();
         cx.notify();
     }
 
@@ -379,6 +387,24 @@ impl Jihwi {
             cx.notify();
             return;
         }
+        if self.purpose() == Purpose::Run {
+            match step {
+                Step::Up => self.step_run(-1, 0, cx),
+                Step::Down => self.step_run(1, 0, cx),
+                Step::Left => self.step_run(0, -1, cx),
+                Step::Right => self.step_run(0, 1, cx),
+            }
+            return;
+        }
+        if self.purpose() == Purpose::Inbox {
+            match step {
+                Step::Up => self.step_inbox(-1),
+                Step::Down => self.step_inbox(1),
+                Step::Left | Step::Right => {}
+            }
+            cx.notify();
+            return;
+        }
         if self.purpose() == Purpose::Settings {
             match step {
                 Step::Up => self.step_settings(-1, 0, cx),
@@ -485,6 +511,10 @@ impl Jihwi {
             cx.notify();
             return;
         }
+        if self.purpose() == Purpose::Run {
+            self.turn_run(cx);
+            return;
+        }
         if self.switch_scope() {
             cx.notify();
             return;
@@ -556,6 +586,7 @@ impl Jihwi {
             .items_center()
             .gap(px(20.0))
             .text_size(px(12.0))
+            .children(self.render_run_line(theme))
             .children(self.budgets.iter().map(|b| {
                 let connected = Provider::named(&b.name)
                     .is_none_or(|provider| self.works.settings.connected(provider));
@@ -1105,6 +1136,17 @@ impl Jihwi {
             Purpose::Planning => return vec![close],
             Purpose::EditStep => return vec![enter("고치기"), close],
             Purpose::Plan => return self.plan_hints(),
+            Purpose::Run => return self.run_hints(),
+            Purpose::Inbox => {
+                let allow: Option<ActionOf> = Some(|| Box::new(Approve));
+                let deny: Option<ActionOf> = Some(|| Box::new(Deny));
+                return vec![
+                    arrows("↑↓", "고르기"),
+                    ("⌘Y".into(), "허용", allow),
+                    ("⌘⇧Y".into(), "거부", deny),
+                    close,
+                ];
+            }
             Purpose::Settings => {
                 return vec![arrows("↑↓", "항목"), arrows("←→", "바꾸기"), close];
             }
@@ -1268,6 +1310,7 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::approve))
             .on_action(cx.listener(Self::deny))
             .on_action(cx.listener(Self::interrupt))
+            .on_action(cx.listener(Self::open_inbox))
             .on_action(cx.listener(Self::connect))
             .on_action(cx.listener(Self::verify))
             .on_action(cx.listener(Self::clean_up))
@@ -1294,6 +1337,8 @@ impl Render for Jihwi {
             .child(self.render_bottom(theme))
             .children(self.render_draft(theme, cx))
             .children(self.render_plan(theme, cx))
+            .children(self.render_run(theme, cx))
+            .children(self.render_inbox(theme, cx))
             .children(self.render_confirm(theme))
             .children(self.render_check(theme))
             .children(self.render_settings(theme, cx))

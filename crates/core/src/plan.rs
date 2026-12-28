@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     budget::BudgetState,
@@ -19,7 +19,7 @@ pub const MAX_PIECES: usize = 12;
 const MAX_SPLIT: usize = 4;
 const BOARD_SESSIONS: usize = 3;
 const MAX_TOGETHER: usize = 5;
-const DEBATERS: usize = 3;
+pub const DEBATERS: usize = 3;
 
 /// 모델이 나눈 조각. 번호는 1부터 센다.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -49,7 +49,7 @@ pub struct Piece {
     pub reviews: Vec<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assigned {
     pub provider: Provider,
     pub model: String,
@@ -58,7 +58,7 @@ pub struct Assigned {
 }
 
 /// 계획의 한 단계. `after`와 `reviews`는 0부터 세는 앞 단계의 자리다.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     pub title: String,
     pub task: String,
@@ -72,9 +72,12 @@ pub struct Step {
     pub reviews: BTreeSet<usize>,
     /// 쓸 수 있는 모델이 없으면 비어 있고, 사람이 골라야 한다.
     pub assigned: Option<Assigned>,
+    /// 다른 구독의 모델. 토론에 함께 들어가고, 두 번 실패하면 넘겨받는다.
+    #[serde(default)]
+    pub others: Vec<Assigned>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pattern {
     Alone,
     Sequence,
@@ -95,7 +98,7 @@ impl Pattern {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     /// 사람이 처음 적은 할 일
     pub task: String,
@@ -170,6 +173,7 @@ impl Plan {
             compare: false,
             reviews: BTreeSet::new(),
             assigned: None,
+            others: Vec::new(),
         });
     }
 
@@ -249,7 +253,10 @@ impl Plan {
     }
 
     pub fn turn_pattern(&mut self, by: isize) {
-        let options = self.options();
+        self.turn_among(&self.options(), by);
+    }
+
+    pub(crate) fn turn_among(&mut self, options: &[Pattern], by: isize) {
         let at = options.iter().position(|p| *p == self.pattern);
         let next = at.unwrap_or(0) as isize + by;
         let next = options[next.rem_euclid(options.len() as isize) as usize];
@@ -336,6 +343,42 @@ impl Plan {
         }
     }
 
+    /// 단계마다 이미 쓴 구독을 뺀 나머지에서 대신할 모델을 고른다.
+    pub fn assign_others(
+        &mut self,
+        rules: &Rules,
+        models: &[Choice],
+        budgets: &HashMap<Provider, BudgetState>,
+    ) {
+        for step in &mut self.steps {
+            let mut used: Vec<Provider> = step.assigned.iter().map(|a| a.provider).collect();
+            step.others.clear();
+            while step.others.len() + 1 < DEBATERS {
+                let left: Vec<Choice> = models
+                    .iter()
+                    .filter(|m| !used.contains(&m.provider))
+                    .cloned()
+                    .collect();
+                let need = Need {
+                    duty: step.duty,
+                    topics: step.topics.clone(),
+                    avoid: BTreeSet::new(),
+                };
+                let Some(route) = rules.route(&need, &left, budgets) else {
+                    break;
+                };
+                let choice = &left[route.model];
+                used.push(choice.provider);
+                step.others.push(Assigned {
+                    provider: choice.provider,
+                    model: choice.model.clone(),
+                    effort: choice.efforts.get(route.effort).cloned(),
+                    reason: route.reason,
+                });
+            }
+        }
+    }
+
     /// 혼자 할 때 쓸 모델. 가장 어려운 단계에 맞춘다.
     pub fn hardest(&self) -> &Step {
         let steps = self.steps.iter();
@@ -415,6 +458,7 @@ impl Step {
             done: line(&piece.done),
             reviews,
             assigned: None,
+            others: Vec::new(),
         };
         // 모델이 적은 명령은 앱이 승인 없이 실행하게 되므로 위험한 것은 받지 않는다.
         let check = piece.check.trim();

@@ -1,0 +1,225 @@
+//! 나눈 작업을 설치된 CLI로 끝까지 실행하고 합친다. 창은 뜨지 않고 구독 사용량이 조금 든다.
+//!
+//! `cargo run -p jihwi-app --example run -- <claude|codex|agy> <빈 폴더>`
+//!
+//! 두 단계를 동시에 하고 세 번째가 그 결과를 이어받는다. 폴더 안에 새 저장소를 만들어 쓴다.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use gpui::{Action, AppContext, HeadlessAppContext, px, size};
+use jihwi_app::{
+    command::{self, Approve, Inbox, NewWork, Open, PlanWork},
+    view::Jihwi,
+    work::Sink,
+};
+use jihwi_core::{
+    plan::{Pattern, Piece},
+    routing::Duty,
+    run::Phase,
+    session::{Choice, Provider, Session, Update},
+    transcript, verify,
+};
+
+const LIMIT: Duration = Duration::from_secs(240);
+
+fn git(folder: &Path, args: &[&str]) -> Result<()> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(args)
+        .output()?;
+    ensure!(output.status.success(), "git {args:?} 실패");
+    Ok(())
+}
+
+fn piece(title: &str, task: &str, after: &[usize], file: &str, check: &str) -> Piece {
+    Piece {
+        title: title.into(),
+        task: task.into(),
+        duty: Some(Duty::T1Code),
+        after: after.into(),
+        files: vec![file.into()],
+        check: check.into(),
+        ..Piece::default()
+    }
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    // 단계를 나눌 자격이 있는 모델과 코딩을 맡길 모델
+    let (provider, models) = match args.next().as_deref() {
+        Some("claude") => (Provider::Claude, vec!["sonnet"]),
+        Some("codex") => (Provider::Codex, vec!["gpt-6.2-sol"]),
+        Some("agy") => (Provider::Agy, vec!["gemini-4-neon", "gemini-helium"]),
+        _ => bail!("claude, codex, agy 중 하나를 고르세요"),
+    };
+    let folder = PathBuf::from(args.next().context("폴더가 필요함")?).canonicalize()?;
+    ensure!(folder.read_dir()?.next().is_none(), "빈 폴더가 아님");
+    let repo = folder.join("repo");
+    std::fs::create_dir(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    git(&repo, &["config", "user.name", "jihwi example"])?;
+    git(&repo, &["config", "user.email", "example@example.com"])?;
+    std::fs::write(repo.join("README.md"), "시험용 저장소\n")?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "처음"])?;
+
+    let mut cx = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let cx = &mut cx;
+    cx.update(command::bind);
+    let window = cx.open_window(size(px(1180.0), px(720.0)), |window, cx| {
+        cx.new(|cx| Jihwi::new(window, cx))
+    })?;
+    // 화면 쪽 실행기는 한 스레드만 받으므로 사건을 모았다가 여기서 넘긴다.
+    let (sender, updates) = mpsc::channel::<(usize, Update)>();
+    let sinks: Arc<Mutex<Vec<Sink>>> = Arc::default();
+    let kept = sinks.clone();
+    window.update(cx, |view, _, cx| {
+        view.replace_backend(
+            Box::new(move |spec, sink| {
+                let mut kept = kept.lock().unwrap();
+                let index = kept.len();
+                kept.push(sink);
+                let sender = sender.clone();
+                let sink = move |update| drop(sender.send((index, update)));
+                Ok(Box::new(Session::start(spec, sink)?))
+            }),
+            Arc::new(|_| bail!("쓰지 않음")),
+            Arc::new(transcript::history),
+            Arc::new(verify::run),
+        );
+        view.replace_split(Arc::new(|_, _, _| {
+            Ok(vec![
+                piece(
+                    "낱말 파일",
+                    "Create word.txt containing exactly the word jihwi.",
+                    &[],
+                    "word.txt",
+                    "test \"$(cat word.txt)\" = jihwi",
+                ),
+                piece(
+                    "숫자 파일",
+                    "Create number.txt containing exactly the number 7.",
+                    &[],
+                    "number.txt",
+                    "test \"$(cat number.txt)\" = 7",
+                ),
+                piece(
+                    "합친 파일",
+                    "Read word.txt and number.txt, then create both.txt with one line: the word, a hyphen, the number.",
+                    &[1, 2],
+                    "both.txt",
+                    "test \"$(cat both.txt)\" = jihwi-7",
+                ),
+            ])
+        }));
+        view.load_runs(&folder.join("runs.sqlite"), folder.join("worktrees"));
+        view.set_models(
+            models
+                .into_iter()
+                .map(|model| Choice {
+                    provider,
+                    model: model.into(),
+                    name: model.into(),
+                    efforts: vec!["low".into()],
+                })
+                .collect(),
+            cx,
+        );
+    })?;
+    let press = |cx: &mut HeadlessAppContext, action: Box<dyn Action>| -> Result<()> {
+        window.update(cx, |_, window, cx| window.dispatch_action(action, cx))?;
+        cx.run_until_parked();
+        Ok(())
+    };
+    let write = |cx: &mut HeadlessAppContext, text: &str| -> Result<()> {
+        window.update(cx, |view, window, cx| view.type_text(text, window, cx))?;
+        cx.run_until_parked();
+        Ok(())
+    };
+    press(cx, Box::new(NewWork))?;
+    write(cx, "시험용 파일 세 개 만들기")?;
+    press(cx, Box::new(Open))?;
+    write(cx, &repo.display().to_string())?;
+    press(cx, Box::new(PlanWork))?;
+    let pattern = window.update(cx, |view, _, _| view.plan().map(|p| p.pattern))?;
+    let warning = window.update(cx, |view, _, _| view.warning().map(str::to_owned))?;
+    ensure!(
+        pattern == Some(Pattern::Split),
+        "분담이 아님: {pattern:?} {warning:?}"
+    );
+    press(cx, Box::new(Open))?;
+
+    let start = Instant::now();
+    let mut shown = Vec::new();
+    loop {
+        let phases = window.update(cx, |view, _, _| {
+            let run = view.run_now();
+            run.map(|r| r.parts.iter().map(|p| p.phase.clone()).collect::<Vec<_>>())
+        })?;
+        let warning = window.update(cx, |view, _, _| view.warning().map(str::to_owned))?;
+        let phases = phases.with_context(|| format!("시작하지 못함: {warning:?}"))?;
+        if phases != shown {
+            println!("{:>3}초 {phases:?}", start.elapsed().as_secs());
+            shown = phases.clone();
+        }
+        if phases.iter().all(Phase::done) {
+            break;
+        }
+        let failed = phases.iter().any(|p| matches!(p, Phase::Failed(_)));
+        if failed || start.elapsed() > LIMIT {
+            window.update(cx, |view, _, _| view.close_all())?;
+            bail!("끝까지 가지 못함");
+        }
+        if let Ok((index, update)) = updates.recv_timeout(Duration::from_millis(200)) {
+            let ask = match &update {
+                Update::Ask(ask) => Some(ask.clone()),
+                Update::Error(_) | Update::Exited(_) => {
+                    println!("  {index}: {update:?}");
+                    None
+                }
+                _ => None,
+            };
+            (sinks.lock().unwrap()[index])(update);
+            cx.run_until_parked();
+            if let Some(ask) = ask {
+                println!("  {index}: 허용 {} {:?}", ask.title, ask.detail);
+                ensure!(ask.risk.is_none(), "예상하지 못한 위험한 명령");
+                press(cx, Box::new(Inbox))?;
+                cx.advance_clock(Duration::from_millis(500));
+                press(cx, Box::new(Approve))?;
+            }
+        }
+        cx.run_until_parked();
+    }
+    ensure!(!repo.join("both.txt").exists(), "승인하기 전에 합쳐짐");
+    // 승인 요청을 모아 보는 화면을 닫고 작업 화면으로 돌아온다.
+    let open = window.update(cx, |view, _, _| view.purpose())?;
+    if open != jihwi_app::work::Purpose::Run {
+        press(cx, Box::new(PlanWork))?;
+    }
+    press(cx, Box::new(Open))?;
+    press(cx, Box::new(Open))?;
+    for _ in 0..50 {
+        if window.update(cx, |view, _, _| view.run_now().is_none())? {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    let both = std::fs::read_to_string(repo.join("both.txt")).context("합쳐지지 않음")?;
+    ensure!(both.trim() == "jihwi-7", "내용이 다름: {both}");
+    ensure!(
+        !folder.join("worktrees").join("0").exists(),
+        "작업용 폴더가 남음"
+    );
+    println!("합침: {}", both.trim());
+    Ok(())
+}
