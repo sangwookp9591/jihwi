@@ -1,6 +1,9 @@
 //! 사용자가 고른 설정. 사람이 읽을 수 있는 JSON 파일 하나에 저장한다.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -61,6 +64,20 @@ impl Settings {
         let fresh = path.with_extension("tmp");
         std::fs::write(&fresh, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&fresh, path).context("설정을 저장할 수 없음")
+    }
+
+    /// 읽지 못한 파일을 덮어쓰지 않게 다른 이름으로 옮긴다. 옮긴 파일이 있으면 그 경로
+    pub fn set_aside(path: &Path) -> Result<Option<PathBuf>> {
+        let mut names = (1..).map(|n| match n {
+            1 => path.with_extension("broken.json"),
+            n => path.with_extension(format!("broken-{n}.json")),
+        });
+        let kept = names.find(|p| !p.exists()).expect("이름은 끝이 없다");
+        match std::fs::rename(path, &kept) {
+            Ok(()) => Ok(Some(kept)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("읽지 못한 설정 파일을 옮길 수 없어 저장하지 않음"),
+        }
     }
 
     pub fn connected(&self, provider: Provider) -> bool {

@@ -510,3 +510,13 @@ fn claude_reports_the_model_that_really_answered() {
     );
     assert_eq!(said("<synthetic>"), [text], "CLI가 만든 글은 모델이 아니다");
 }
+
+#[test]
+fn conversation_is_kept_short() {
+    let mut record = Record::new(spec(Provider::Claude), "new:0".into());
+    record.lines = (0..500).map(|n| Line::Tool(n.to_string())).collect();
+    record.lines.extend([Line::Tool("500".into())]);
+    record.push(Line::Tool("501".into()));
+    assert_eq!(record.lines.len(), 500);
+    assert_eq!(record.lines[0], Line::Tool("2".into()));
+}

@@ -139,8 +139,22 @@ impl Jihwi {
         let mut again = Vec::new();
         for placed in &self.layout.nodes {
             let node = &placed.node;
+            // 짧은 차례는 관측하는 사이에 시작하고 끝나 상태만 봐서는 알 수 없다.
+            let answer = self
+                .vitals
+                .get(&node.address)
+                .and_then(|v| v.answer.clone());
+            let missed = match answer.filter(|_| self.record(&node.address).is_none()) {
+                Some(answer) => {
+                    let old = self
+                        .last_answers
+                        .insert(node.address.clone(), answer.clone());
+                    old.is_some_and(|old| old != answer)
+                }
+                None => false,
+            };
             let active = matches!(tone(&node.state), Tone::Active | Tone::Attention);
-            if active {
+            if active || missed {
                 self.answered.remove(&node.address);
                 if let Some(check) = self.checks.get_mut(&node.address) {
                     if let CheckState::Running(stop) = &check.state {
@@ -148,12 +162,17 @@ impl Jihwi {
                     }
                     check.state = CheckState::Stale;
                 }
+            }
+            if active {
                 continue;
             }
             let was_active = before.iter().any(|(address, state)| {
                 *address == node.address && matches!(tone(state), Tone::Active | Tone::Attention)
             });
-            if was_active && node.state == "idle" && !self.was_interrupted(&node.address) {
+            if (was_active || missed)
+                && node.state == "idle"
+                && !self.was_interrupted(&node.address)
+            {
                 self.answered.insert(node.address.clone());
                 again.push(node.address.clone());
             }

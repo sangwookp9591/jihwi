@@ -9,7 +9,6 @@ pub mod protocol;
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Write},
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -27,7 +26,7 @@ use serde_json::Value;
 pub use models::{Choice, claude_models, models};
 use protocol::Driver;
 
-use crate::{model::Fact, transcript::Usage};
+use crate::{living, model::Fact, transcript::Usage};
 
 /// 부모 터미널의 세션을 가리키는 값. 물려주면 새 세션이 부모로 오인된다.
 const PARENT_ENV: [&str; 5] = [
@@ -210,14 +209,13 @@ impl Session {
         for name in PARENT_ENV {
             command.env_remove(name);
         }
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // 끝낼 때 에이전트가 띄운 명령까지 함께 끝내려고 묶는다.
-            .process_group(0)
-            .spawn()
-            .with_context(|| format!("{program} 실행 불가"))?;
+            .stderr(Stdio::piped());
+        // 끝낼 때 에이전트가 띄운 명령까지 함께 끝내려고 묶는다.
+        let (mut child, living) =
+            living::spawn(command).with_context(|| format!("{program} 실행 불가"))?;
         let mut stdin = child.stdin.take().context("stdin 없음")?;
         let stdout = child.stdout.take().context("stdout 없음")?;
         let stderr = child.stderr.take().context("stderr 없음")?;
@@ -275,6 +273,7 @@ impl Session {
             let status = child.wait();
             exited.store(true, Ordering::Release);
             let errors = errors.join().unwrap_or_default();
+            drop(living);
             let failed = !closed && !status.is_ok_and(|s| s.success());
             sink(Update::Exited(failed.then(|| {
                 format!("{program}가 비정상 종료됨\n{errors}")
@@ -430,11 +429,11 @@ impl Record {
         }
     }
 
-    fn push(&mut self, line: Line) {
+    /// 오래된 줄부터 지워 `MAX_LINES`를 넘지 않게 한다.
+    pub fn push(&mut self, line: Line) {
         self.lines.push(line);
-        if self.lines.len() > MAX_LINES {
-            self.lines.remove(0);
-        }
+        let extra = self.lines.len().saturating_sub(MAX_LINES);
+        self.lines.drain(..extra);
     }
 
     pub fn working(&self) -> bool {

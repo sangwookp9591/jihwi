@@ -51,6 +51,9 @@ pub struct Vital {
     pub working: Option<bool>,
     /// 기록이 마지막으로 늘어난 뒤 지난 시간
     pub quiet: Option<Duration>,
+    /// 마지막 답을 가리키는 값. 바뀌었으면 그사이 새로 답했다. 파일의 크기나 시각은 답이
+    /// 끝난 뒤에도 바뀌어서 쓸 수 없다.
+    pub answer: Option<String>,
 }
 
 /// 파일 크기가 그대로면 다시 읽지 않는다.
@@ -260,8 +263,8 @@ fn claude(records: &[Value]) -> Vital {
             }),
             effort: text(m, "effort"),
             model,
-            working: None,
-            quiet: None,
+            answer: text(m, "uuid"),
+            ..Vital::default()
         };
     }
     Vital::default()
@@ -292,7 +295,10 @@ fn codex(records: &[Value]) -> Vital {
         }
         match payload["type"].as_str() {
             Some("task_started") => vital.working = Some(true),
-            Some("task_complete" | "turn_aborted") => vital.working = Some(false),
+            Some("task_complete" | "turn_aborted") => {
+                vital.working = Some(false);
+                vital.answer = text(payload, "turn_id").or(vital.answer);
+            }
             Some("token_count") => {
                 let info = &payload["info"];
                 if let Some(used) = info["last_token_usage"]["total_tokens"].as_u64() {
@@ -331,6 +337,7 @@ fn agy(records: &[Value]) -> Vital {
         }),
         model: Some(model.to_owned()),
         effort: effort.map(Into::into),
+        answer: last["step_index"].as_u64().map(|n| n.to_string()),
         ..Vital::default()
     }
 }

@@ -20,7 +20,7 @@ use jihwi_core::{
     routing::Duty,
     run::Phase,
     session::{Agent, Ask, Choice, Line, Provider, Spec, Update},
-    transcript::Usage,
+    transcript::{Usage, Vital},
     verify::Outcome,
 };
 
@@ -1334,4 +1334,113 @@ async fn another_model_answering_is_noticed(cx: &mut TestAppContext) {
         v.run_now().unwrap().parts[0].answered_by.clone()
     });
     assert_eq!(other.as_deref(), Some("claude-old-1"));
+}
+
+#[gpui::test]
+async fn broken_settings_file_is_kept(cx: &mut TestAppContext) {
+    let folder = std::env::temp_dir().join(format!("jihwi-settings-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("settings.json");
+    let mut app = App::open(cx).await;
+    let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+    for (broken, kept) in [
+        ("{ 처음", "settings.broken.json"),
+        ("{ 다음", "settings.broken-2.json"),
+    ] {
+        std::fs::write(&file, broken).unwrap();
+        app.view
+            .update(&mut app.cx, |v, _| v.load_settings(file.clone()));
+        assert!(app.warning().contains("기본값"));
+        assert_eq!(read("settings.json"), broken, "바꾸기 전에는 그대로다");
+        app.keys("cmd-, down down right");
+        assert_eq!(read(kept), broken);
+        assert!(app.warning().contains(kept), "{}", app.warning());
+        assert!(read("settings.json").contains("full_percent"));
+        app.keys("right escape");
+    }
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[gpui::test]
+async fn message_waiting_for_a_memo_is_not_lost_silently(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let old = app.begin("작업", "claude:old");
+    app.event(old, usage(85));
+    app.event(old, Update::Idle);
+    app.text("다음 일");
+    app.keys("enter");
+    app.event(old, Update::Exited(None));
+    assert!(app.warning().contains("넘기지 못함"), "{}", app.warning());
+    let chat = app.chat();
+    assert!(chat.contains(&Line::You("다음 일".into())));
+    assert!(matches!(chat.last(), Some(Line::Error(e)) if e.contains("넘기지 못함")));
+}
+
+#[gpui::test]
+async fn text_of_new_work_survives_the_folder_screen(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.keys("cmd-n");
+    app.text("긴 할 일");
+    app.keys("enter cmd-k");
+    assert_eq!(app.purpose(), Purpose::Folder, "⌘K로 잃지 않는다");
+    app.text("없는폴더");
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Folder, "찾던 글만 지운다");
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Compose);
+    app.text(" 더");
+    app.keys("enter enter");
+    assert_eq!(app.log.lock().unwrap().specs[0].prompt, "긴 할 일 더");
+}
+
+#[gpui::test]
+async fn forbidden_model_is_only_chosen_by_a_person(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.view.update(&mut app.cx, |view, cx| {
+        let models = ["opus", "sonnet"].map(|model| Choice {
+            provider: Provider::Claude,
+            model: model.into(),
+            name: model.into(),
+            efforts: vec!["medium".into()],
+        });
+        view.set_models(models.into(), cx);
+    });
+    app.keys("cmd-n");
+    app.text("보안 취약점 찾기");
+    app.keys("enter enter");
+    assert!(app.log.lock().unwrap().specs.is_empty(), "제외한 모델이다");
+    assert!(app.warning().contains("직접 고르세요"), "{}", app.warning());
+    app.keys("right enter");
+    assert_eq!(app.log.lock().unwrap().specs.len(), 1);
+}
+
+#[gpui::test]
+async fn short_turn_between_two_looks_is_checked_again(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let look = |app: &mut App, answer: &str| {
+        let vital = Vital {
+            answer: Some(answer.into()),
+            ..Vital::default()
+        };
+        app.view.update(&mut app.cx, |v, _| {
+            v.vitals = [("claude:out".to_owned(), vital)].into();
+        });
+        app.see(vec![idle("claude:out", 5)]);
+    };
+    look(&mut app, "u1");
+    app.keys("cmd-t");
+    app.text("make check");
+    app.keys("enter");
+    look(&mut app, "u1");
+    assert_eq!(app.progress("claude:out"), Progress::Passed);
+    assert_eq!(
+        app.log.lock().unwrap().checks.len(),
+        1,
+        "그대로면 다시 안 한다"
+    );
+    app.log.lock().unwrap().code = 1;
+    look(&mut app, "u2");
+    assert_eq!(app.log.lock().unwrap().checks.len(), 2);
+    assert_eq!(app.progress("claude:out"), Progress::Failed);
 }

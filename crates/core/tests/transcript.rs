@@ -12,7 +12,7 @@ use serde_json::json;
 #[test]
 fn claude_uses_the_latest_real_answer() {
     let answer = |model: &str, input: u64, side: bool| {
-        json!({"type": "assistant", "effort": "high",
+        json!({"type": "assistant", "effort": "high", "uuid": format!("u{input}"),
         "isSidechain": side, "message": {"model": model, "content": [{"type": "text", "text": "답"}],
         "usage": {"input_tokens": input, "cache_read_input_tokens": 1000, "output_tokens": 7}}})
     };
@@ -28,6 +28,7 @@ fn claude_uses_the_latest_real_answer() {
     assert_eq!(vital.model.as_deref(), Some("claude-opus-5-6"));
     assert_eq!(vital.effort.as_deref(), Some("high"));
     assert_eq!(vital.usage.unwrap().percent(), Some(10));
+    assert_eq!(vital.answer.as_deref(), Some("u39000"));
     assert_eq!(
         lines(Provider::Claude, &records)[..2],
         [Line::You("질문".into()), Line::Agent("답".into())]
@@ -61,8 +62,10 @@ fn codex_knows_whether_it_is_working() {
     );
     assert_eq!(vital.effort.as_deref(), Some("medium"));
     assert_eq!(lines(Provider::Codex, &records), [Line::Tool("ls".into())]);
-    records.push(json!({"payload": {"type": "task_complete"}}));
-    assert_eq!(parse(Provider::Codex, &records).working, Some(false));
+    records.push(json!({"payload": {"type": "task_complete", "turn_id": "t1"}}));
+    let vital = parse(Provider::Codex, &records);
+    assert_eq!(vital.working, Some(false));
+    assert_eq!(vital.answer.as_deref(), Some("t1"));
 }
 
 #[test]
@@ -70,12 +73,13 @@ fn agy_model_name_carries_the_effort() {
     let records = [
         json!({"type": "USER_INPUT", "content": "<USER_REQUEST>\n안녕\n</USER_REQUEST>\n<META>x</META>"}),
         json!({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "content": "네",
-            "input_tokens": 1000, "cache_read_tokens": 500}),
+            "step_index": 5, "input_tokens": 1000, "cache_read_tokens": 500}),
     ];
     let vital = parse(Provider::Agy, &records);
     assert_eq!(vital.model.as_deref(), Some("gemini-4-neon"));
     assert_eq!(vital.effort.as_deref(), Some("xhigh"));
     assert_eq!(vital.usage.unwrap().used, 1500);
+    assert_eq!(vital.answer.as_deref(), Some("5"));
     assert_eq!(
         lines(Provider::Agy, &records),
         [Line::You("안녕".into()), Line::Agent("네".into())]

@@ -3,6 +3,7 @@ pub mod budget;
 pub mod control;
 pub mod graph;
 pub mod layout;
+pub mod living;
 pub mod model;
 pub mod plan;
 pub mod planner;

@@ -149,6 +149,7 @@ fn show(
                     }),
                     working: None,
                     quiet: None,
+                    answer: None,
                 };
                 view.vitals.insert(address.into(), vital);
             }

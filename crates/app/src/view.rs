@@ -78,6 +78,8 @@ pub struct Jihwi {
     pub(crate) checks: HashMap<String, Check>,
     /// 앱을 켠 뒤로 응답이 끝난 세션
     pub(crate) answered: HashSet<String>,
+    /// 밖에서 시작한 세션마다 마지막으로 본 답
+    pub(crate) last_answers: HashMap<String, String>,
     pub(crate) run: RunCheck,
     /// 답을 못 받거나 멈춘 듯한 세션
     pub(crate) troubles: HashMap<String, Trouble>,
@@ -98,6 +100,8 @@ pub struct Jihwi {
     query: String,
     pub(crate) budgets: Vec<BudgetLine>,
     pub(crate) settings_file: Option<PathBuf>,
+    /// 설정 파일을 읽지 못했는지. 처음 저장할 때 그 파일을 따로 남긴다.
+    pub(crate) settings_unread: bool,
     scroll: Point<Pixels>,
     notice: Option<SharedString>,
     /// 화면 견본을 찍을 때만 시스템 설정 대신 쓴다.
@@ -139,6 +143,7 @@ impl Jihwi {
             icons: HashMap::new(),
             checks: HashMap::new(),
             answered: HashSet::new(),
+            last_answers: HashMap::new(),
             run: default_run(),
             troubles: HashMap::new(),
             since: HashMap::new(),
@@ -153,6 +158,7 @@ impl Jihwi {
             query: String::new(),
             budgets: Vec::new(),
             settings_file: None,
+            settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
             notice: Some("세션을 찾는 중".into()),
             theme: None,
@@ -504,6 +510,8 @@ impl Jihwi {
         }
         if self.palette.take().is_some() || !self.query.is_empty() {
             self.clear_input(window, cx);
+        } else if self.leave_draft(window, cx) {
+            // 적은 글을 고칠 수 있는 화면으로 돌아갔다.
         } else if !self.browsing() {
             self.works.mode = Mode::Browse;
         } else if self.detail == Detail::Open {
@@ -529,8 +537,8 @@ impl Jihwi {
     }
 
     fn show_commands(&mut self, _: &ShowCommands, window: &mut Window, cx: &mut Context<Self>) {
-        // 나눈 계획을 잃지 않게 한다. 쓸 수 있는 키는 아래에 모두 나온다.
-        if self.planning() {
+        // 적은 글과 나눈 계획을 잃지 않게 한다. 쓸 수 있는 키는 아래에 모두 나온다.
+        if self.planning() || matches!(self.works.mode, Mode::Draft(_)) {
             return;
         }
         self.palette = Some(0);

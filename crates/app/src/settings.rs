@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, path::PathBuf};
 
+use anyhow::Result;
 use gpui::{
     Animation, AnimationExt, Context, FontWeight, Role, Window, div, ease_out_quint, prelude::*, px,
 };
@@ -55,7 +56,10 @@ impl Jihwi {
     pub fn load_settings(&mut self, path: PathBuf) {
         match Settings::load(&path) {
             Ok(settings) => self.works.settings = settings,
-            Err(e) => self.works.warning = Some(format!("{e:#}. 기본값을 씁니다")),
+            Err(e) => {
+                self.settings_unread = true;
+                self.works.warning = Some(format!("{e:#}. 기본값을 씁니다"));
+            }
         }
         match Rules::load(&path.with_file_name("routing.toml")) {
             Ok(rules) => self.works.rules = rules,
@@ -97,6 +101,7 @@ impl Jihwi {
         self.choose(&self.works.rules.guess(task))
     }
 
+    /// 써도 되는 모델이 하나도 없으면 `None`이다. 그때는 사람이 직접 고른다.
     pub(crate) fn choose(&self, need: &Need) -> Option<Route> {
         let usable = self.usable();
         let settings = &self.works.settings;
@@ -112,12 +117,15 @@ impl Jihwi {
             });
         }
         let models = self.usable_models();
-        let route = self.works.rules.route(need, &models, &self.budget_states());
-        let mut route = route.or_else(|| {
+        let (rules, budgets) = (&self.works.rules, self.budget_states());
+        let mut route = rules.route(need, &models, &budgets).or_else(|| {
+            let model = models
+                .iter()
+                .position(|m| rules.allows(need, m, &budgets))?;
             Some(Route {
-                model: 0,
-                effort: models.first()?.default_effort(),
-                reason: "맞는 모델이 없어 첫 모델".into(),
+                model,
+                effort: models[model].default_effort(),
+                reason: "맞는 모델이 없어 쓸 수 있는 첫 모델".into(),
             })
         })?;
         route.model = usable[route.model].0;
@@ -209,13 +217,25 @@ impl Jihwi {
 
     /// 저장하고 바로 화면에 반영한다.
     pub(crate) fn keep(&mut self, settings: Settings, cx: &mut Context<Self>) {
-        if let Some(path) = &self.settings_file
-            && let Err(e) = settings.save(path)
-        {
+        if let Err(e) = self.save_settings(&settings) {
             self.works.warning = Some(format!("{e:#}"));
         }
         self.works.settings = settings;
         self.refresh(cx);
+    }
+
+    fn save_settings(&mut self, settings: &Settings) -> Result<()> {
+        let Some(path) = &self.settings_file else {
+            return Ok(());
+        };
+        if self.settings_unread {
+            if let Some(kept) = Settings::set_aside(path)? {
+                let name = kept.file_name().unwrap_or_default().to_string_lossy();
+                self.works.warning = Some(format!("읽지 못한 설정 파일은 {name}으로 남김"));
+            }
+            self.settings_unread = false;
+        }
+        settings.save(path)
     }
 
     fn default_choice(&self) -> Option<&Choice> {

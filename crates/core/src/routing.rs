@@ -219,6 +219,27 @@ impl Rules {
         need
     }
 
+    /// 배치표에 맞는 모델이 없을 때 대신 써도 되는지. 제외한 모델과 한도를 다 쓴 모델은 안 된다.
+    pub fn allows(
+        &self,
+        need: &Need,
+        choice: &Choice,
+        budgets: &HashMap<Provider, BudgetState>,
+    ) -> bool {
+        // 되돌리기 어려운 조작은 배치표에 적힌 모델만 쓴다.
+        let boundary = need.topics.contains(&Topic::Boundary) || need.duty == Duty::T2Boundary;
+        let named = |name: &String| {
+            let family = &self.models[name];
+            choice.provider == family.provider && choice.model.contains(&family.id)
+        };
+        let excluded = self
+            .exclude
+            .iter()
+            .filter(|e| need.topics.contains(&e.topic))
+            .any(|e| e.models.iter().any(named));
+        !boundary && !excluded && budgets.get(&choice.provider) != Some(&BudgetState::Exhausted)
+    }
+
     /// `models`에는 연결된 구독의 모델만 넣는다. 맞는 모델이 없으면 `None`이다.
     pub fn route(
         &self,

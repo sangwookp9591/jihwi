@@ -4,7 +4,6 @@
 
 use std::{
     io::{Read, Write},
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -17,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    living,
     plan::{MAX_PIECES, Piece},
     provider::process::INTERNAL,
     routing::{Duty, Rules, Topic},
@@ -193,13 +193,12 @@ fn command(request: &Request, prompt: &str, schema: &Value, folder: &Path) -> Re
 
 fn run(command: &mut Command, prompt: &str, stop: &AtomicBool) -> Result<String> {
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("{program} 실행 불가"))?;
+        .stderr(Stdio::piped());
+    let (mut child, _living) =
+        living::spawn(command).with_context(|| format!("{program} 실행 불가"))?;
     let mut stdin = child.stdin.take().context("stdin 없음")?;
     let mut stdout = child.stdout.take().context("stdout 없음")?;
     let mut stderr = child.stderr.take().context("stderr 없음")?;

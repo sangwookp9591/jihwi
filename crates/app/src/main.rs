@@ -14,7 +14,7 @@ use jihwi_app::{
     view::{BudgetLine, Jihwi},
 };
 use jihwi_core::{
-    provider,
+    living, provider,
     session::{self, Provider},
     store::Store,
     transcript,
@@ -62,6 +62,8 @@ fn main() -> Result<()> {
                 cx.on_app_quit(move |cx| {
                     // 창이 이미 닫혔으면 세션은 Drop에서 끝난다.
                     quitting.update(cx, |view, _| view.close_all()).ok();
+                    // 여기서 돌려준 일은 0.2초만 기다려 주므로 끝날 때까지 직접 기다린다.
+                    living::end_all();
                     async {}
                 })
                 .detach();

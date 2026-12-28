@@ -41,6 +41,8 @@ use crate::{
 const READ_TIME: Duration = Duration::from_millis(400);
 pub(crate) const EXIT_LIMIT: Duration = Duration::from_secs(8);
 const FOLDER_ROWS: usize = 7;
+/// 제외 조건에 걸리거나 한도를 다 쓴 모델만 남았을 때
+const UNFIT: &str = "이 일에 쓸 수 있는 모델이 없음. ←→로 직접 고르세요";
 const MONO: &str = "Menlo";
 
 pub type Sink = Box<dyn Fn(Update) + Send>;
@@ -92,14 +94,14 @@ impl Work {
         if let Some(message) = &mut self.handoff {
             message.push_str("\n\n");
             message.push_str(text);
-            self.record.lines.push(Line::You(text.to_owned()));
+            self.record.push(Line::You(text.to_owned()));
             return;
         }
         let full = full_percent(self.record.usage, settings);
         match full.filter(|_| self.record.state == State::Idle) {
             Some(percent) => {
                 self.tell(text, HANDOFF);
-                self.record.lines.push(relay_note(percent));
+                self.record.push(relay_note(percent));
                 self.handoff = Some(text.to_owned());
             }
             None => self.tell(text, text),
@@ -132,6 +134,8 @@ pub(crate) struct Draft {
     folder: usize,
     /// 모델을 앱이 골랐으면 그 이유. 사람이 바꾸면 비운다.
     reason: Option<String>,
+    /// 앱이 고를 수 있는 모델이 없는지. 사람이 고르기 전에는 시작하지 않는다.
+    unfit: bool,
 }
 
 impl Draft {
@@ -702,7 +706,7 @@ impl Jihwi {
         works.models = models;
         // 목록이 늦게 와도 자동으로 고른 모델은 다시 맞춘다.
         if let Mode::Draft(draft) = &works.mode
-            && draft.reason.is_some()
+            && (draft.reason.is_some() || draft.unfit)
         {
             let prompt = draft.prompt.clone();
             self.pick_model(&prompt);
@@ -792,7 +796,12 @@ impl Jihwi {
 
     fn pick_model(&mut self, task: &str) {
         let route = self.choose_model(task);
-        if let (Mode::Draft(draft), Some(route)) = (&mut self.works.mode, route) {
+        let Mode::Draft(draft) = &mut self.works.mode else {
+            return;
+        };
+        draft.unfit = route.is_none();
+        draft.reason = None;
+        if let Some(route) = route {
             draft.reason = Some(route.reason);
             self.works.model = route.model;
             self.works.effort = route.effort;
@@ -822,9 +831,21 @@ impl Jihwi {
             known,
             folder: 0,
             reason: None,
+            unfit: false,
         });
         self.pick_model(&task);
         self.clear_input(window, cx);
+    }
+
+    /// 폴더를 고르다 그만두면 적은 글을 고치는 화면으로 돌아간다.
+    pub(crate) fn leave_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Mode::Draft(draft) = &mut self.works.mode else {
+            return false;
+        };
+        let prompt = std::mem::take(&mut draft.prompt);
+        self.works.mode = Mode::Compose;
+        self.type_text(&prompt, window, cx);
+        true
     }
 
     pub(crate) fn find_folders(&mut self, query: &str) {
@@ -841,6 +862,7 @@ impl Jihwi {
         if let Mode::Draft(draft) = &mut works.mode {
             if right != 0 {
                 draft.reason = None;
+                draft.unfit = false;
             }
             let last = draft.folders.len().saturating_sub(1);
             draft.folder = draft.folder.saturating_add_signed(down).min(last);
@@ -865,6 +887,10 @@ impl Jihwi {
         let Mode::Draft(draft) = &works.mode else {
             return;
         };
+        if draft.unfit {
+            works.warning = Some(UNFIT.into());
+            return;
+        }
         let (Some(cwd), Some(model)) = (draft.cwd(), works.models.get(works.model)) else {
             works.warning = Some("일할 폴더를 고르세요".into());
             return;
@@ -989,7 +1015,7 @@ impl Jihwi {
         if spec.effort.is_none() {
             spec.effort = self.vitals.get(&old).and_then(|v| v.effort.clone());
         }
-        let mut lines = work.record.lines.clone();
+        let lines = work.record.lines.clone();
         let mut note = "새 세션으로 넘어옴".to_owned();
         // "계속해줘" 같은 말만 보면 어려운 일이 약한 모델로 갈 수 있다.
         let (first, last) = (
@@ -1009,7 +1035,6 @@ impl Jihwi {
             spec.effort = choice.efforts.get(route.effort).cloned();
             note = format!("{note}. {}", route.reason);
         }
-        lines.push(Line::Tool(note));
         let Some((new, address)) = self.open_session(spec, auto, cx) else {
             // 새 세션을 못 띄웠으면 하던 세션을 남겨 둔다.
             if let Some(work) = self.works.by_key_mut(key) {
@@ -1020,6 +1045,7 @@ impl Jihwi {
         };
         if let Some(work) = self.works.by_key_mut(new) {
             work.record.lines = lines;
+            work.record.push(Line::Tool(note));
             work.task = task;
             work.seat = seat;
             work.member = member;
@@ -1069,7 +1095,7 @@ impl Jihwi {
             work.agent.answer(&id, false);
             work.record.apply(Update::Settled(id));
             let note = format!("토론에서는 읽기만 하므로 앱이 거부함: {title}");
-            work.record.lines.push(Line::Tool(note));
+            work.record.push(Line::Tool(note));
         }
         if work.record.state != State::Starting {
             for text in std::mem::take(&mut work.waiting) {
@@ -1098,12 +1124,22 @@ impl Jihwi {
             None
         };
         let left = left.map(|seat| (seat, last_answer(&work.record.lines)));
+        // 메모를 쓰다가 세션이 끝나면 넘길 곳이 없다. 끝난 이유를 읽은 뒤에 적는다.
+        let lost = work.record.state == State::Failed && work.handoff.take().is_some();
+        if lost {
+            let note = "인계 메모를 쓰다가 세션이 끝나 마지막 메시지를 넘기지 못함";
+            work.record.push(Line::Error(note.into()));
+        }
         if self.selected.as_ref() == Some(&old) {
             self.selected = Some(work.record.address.clone());
             self.follow();
         }
         if stopped {
             self.works.warning = Some("넘기기를 멈춤. 마지막 메시지는 보내지 않음".into());
+        }
+        if lost {
+            self.works.warning =
+                Some("세션이 끝나 마지막 메시지를 넘기지 못함. 글은 그 세션의 대화에 있음".into());
         }
         if relays {
             self.works.relay(key);
@@ -1569,8 +1605,8 @@ impl Jihwi {
                         let work = key.and_then(|key| this.works.by_key_mut(key));
                         if let (Some(work), Some((percent, message))) = (work, confirm.handoff) {
                             work.record.lines.pop();
-                            work.record.lines.push(Line::You(message.clone()));
-                            work.record.lines.push(relay_note(percent));
+                            work.record.push(Line::You(message.clone()));
+                            work.record.push(relay_note(percent));
                             work.handoff = Some(message);
                         }
                     }
@@ -1846,9 +1882,13 @@ impl Jihwi {
                 )
                 .child(
                     row(theme, false)
-                        .child(div().text_color(muted).child(model.provider.name()))
-                        .child(model.name.clone())
-                        .children(effort)
+                        .map(|el| match draft.unfit {
+                            true => el.child(div().text_color(color(theme.attention)).child(UNFIT)),
+                            false => el
+                                .child(div().text_color(muted).child(model.provider.name()))
+                                .child(model.name.clone())
+                                .children(effort),
+                        })
                         .children(draft.reason.clone().map(|reason| {
                             div()
                                 .flex_1()

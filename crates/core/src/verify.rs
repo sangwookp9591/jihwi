@@ -2,7 +2,6 @@
 
 use std::{
     io::Read,
-    os::unix::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
     sync::{
@@ -16,7 +15,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-use crate::{provider::process::INTERNAL, session::signal};
+use crate::{living, provider::process::INTERNAL, session::signal};
 
 const LIMIT: Duration = Duration::from_secs(15 * 60);
 const KEEP: usize = 4000;
@@ -44,16 +43,15 @@ impl Outcome {
 pub fn run(command: &str, cwd: &Path, stop: &AtomicBool) -> Result<Outcome> {
     // 사람이 터미널에 치던 명령을 그대로 쓰도록 로그인 셸의 PATH로 실행한다.
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
-    let mut child = Command::new(shell)
+    let mut shell = Command::new(shell);
+    shell
         .args(["-lc", &format!("exec 2>&1\n{command}")])
         .current_dir(cwd)
         .env(INTERNAL, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .context("확인 명령을 실행할 수 없음")?;
+        .stderr(Stdio::null());
+    let (mut child, _living) = living::spawn(&mut shell).context("확인 명령을 실행할 수 없음")?;
     let mut stdout = child.stdout.take().context("출력을 읽을 수 없음")?;
     let kept: Arc<Mutex<Vec<u8>>> = Arc::default();
     let (closed, output_closed) = mpsc::channel();

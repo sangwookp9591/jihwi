@@ -323,3 +323,22 @@ fn settings_survive_a_restart_and_reject_broken_files() {
     settings.toggle(Claude);
     assert!(!settings.visible(&facts).contains(&&facts[1]));
 }
+
+#[test]
+fn fallback_never_takes_a_forbidden_model() {
+    let free = HashMap::new();
+    let spent = HashMap::from([(Claude, Exhausted)]);
+    let plain = Need::from(Duty::T2Design);
+    let mut security = plain.clone();
+    security.topics.insert(Topic::Security);
+    let allows =
+        |need: &Need, model: &str, budgets| rules().allows(need, &choice(Claude, model), budgets);
+    assert!(allows(&plain, "opus", &free) && allows(&security, "haiku", &free));
+    assert!(!allows(&plain, "opus", &spent), "한도를 다 썼다");
+    assert!(
+        !allows(&security, "claude-opus-5-6", &free),
+        "제외한 주제다"
+    );
+    let boundary = Need::from(Duty::T2Boundary);
+    assert!(!allows(&boundary, "haiku", &free), "배치표의 모델만 쓴다");
+}
