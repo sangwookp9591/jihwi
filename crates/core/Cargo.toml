@@ -8,6 +8,7 @@ rust-version = "1.95"
 
 [dependencies]
 anyhow = "1"
+jiff = "0.2"
 petgraph = "0.8.3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

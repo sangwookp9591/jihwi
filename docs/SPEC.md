@@ -2,6 +2,8 @@
 
 구독 중인 CLI 에이전트를 규칙에 따라 배치하고, 실행하고, 관계를 지켜보고, 결과를 검증하는 macOS 앱이다.
 
+초기 프로바이더는 `claude`, `codex`, `agy`다. 구조는 [ARCHITECTURE.md](ARCHITECTURE.md), 구현 순서는 [PLAN.md](PLAN.md), 결정한 이유는 [DECISIONS.md](DECISIONS.md)에 있다.
+
 ## 원칙
 
 - 버튼을 두지 않는다. 입력줄, 방향키, 드래그, `⌘K`로 조작하고 지금 쓸 수 있는 키를 하단에 흐리게 보여준다.
@@ -55,7 +57,8 @@
 | Claude 하위 에이전트 | 세션의 `subagents/` 폴더. 활성 여부는 기록 시각으로 추정 | 관계는 확인, 상태는 추정 |
 | Codex 부모·자식 | `state_5.sqlite`의 `thread_spawn_edges` | 확인 |
 | Codex 프로세스와 세션 | `lsof`로 본 열린 rollout 파일 | 확인 |
-| 세션 간 메시지 | `orca orchestration inbox` | 확인 |
+| agy 부모·자식 | `conversation_summaries.db`의 부모와 spawner ID | 확인 |
+| 세션 간 메시지 | `orca orchestration inbox` (Orca가 있을 때) | 확인 |
 | 메시지 주소와 세션 | `worker-list`와 프로세스의 `ORCA_*` 환경 변수 | 확인 |
 | Run 조정자 | `run-list`. 비어 있으면 handoff를 보낸 세션 | 확인, 비어 있으면 추정 |
 
@@ -70,3 +73,7 @@
 | Rust | 1.101.0 | `rust-toolchain.toml`에 고정 |
 | sysinfo | 0.40.5 | 문서 확인, 테스트 통과. Rust 1.95 이상 필요 |
 | gpui, gpui_platform | 0.3.0 | 문서 확인. Rust 1.101.0에서 점선 그리기 예제 빌드 성공, 1.94에서는 실패. 창 실행은 아직 확인하지 않음 |
+| jiff | 0.2 | 문서 확인, 테스트 통과 |
+| Claude Code | 2.1.358 | 세션, 한도 읽기 확인 |
+| Codex CLI | 0.180.0 | 세션, 한도, 모델 목록 읽기 확인 |
+| agy | 1.6.4 | 세션, 한도, 모델 목록 읽기 확인 |

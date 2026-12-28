@@ -1,0 +1,188 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::Value;
+
+use super::{
+    command::run_budget,
+    process::{Procs, open_files, pids},
+    text,
+};
+use crate::{
+    budget::{Budget, Window},
+    model::{Certainty, Fact, LinkKind},
+};
+
+struct Summary {
+    id: String,
+    title: String,
+    status: String,
+    waiting: bool,
+    parent: String,
+    spawner: String,
+}
+
+pub(crate) fn sessions(home: &Path, procs: &Procs) -> Result<Vec<Fact>> {
+    let open = open_conversations(&open_files(&pids(procs, "agy"))?);
+    let mut folders: BTreeSet<PathBuf> = open.values().map(|(_, folder)| folder.clone()).collect();
+    folders.insert(home.join(".gemini/antigravity-cli"));
+
+    let mut summaries = HashMap::new();
+    for folder in &folders {
+        let path = folder.join("conversation_summaries.db");
+        if path.is_file() {
+            for summary in read_summaries(&path)? {
+                summaries.insert(summary.id.clone(), summary);
+            }
+        }
+    }
+    Ok(facts(&open, &summaries))
+}
+
+/// 열린 대화 파일이나 잠금 파일로 살아 있는 대화와 기록 폴더를 찾는다.
+pub fn open_conversations(files: &[(u32, String)]) -> BTreeMap<String, (u32, PathBuf)> {
+    let mut open = BTreeMap::new();
+    for (pid, path) in files {
+        let path = Path::new(path);
+        let (Some(stem), Some(extension), Some(parent)) = (
+            path.file_stem().and_then(|s| s.to_str()),
+            path.extension().and_then(|s| s.to_str()),
+            path.parent(),
+        ) else {
+            continue;
+        };
+        let kind = parent.file_name().and_then(|s| s.to_str());
+        if matches!(
+            (kind, extension),
+            (Some("conversations"), "db") | (Some("presence"), "lock")
+        ) && let Some(folder) = parent.parent()
+        {
+            open.entry(stem.to_owned())
+                .or_insert((*pid, folder.to_owned()));
+        }
+    }
+    open
+}
+
+fn read_summaries(path: &Path) -> Result<Vec<Summary>> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .context("agy 대화 목록을 열 수 없음")?;
+    db.busy_timeout(Duration::from_secs(2))?;
+    let mut query = db.prepare(
+        "SELECT conversation_id, title, status, has_waiting_steps, parent_conversation_id, spawner_conversation_id
+         FROM conversation_summaries",
+    )?;
+    let rows = query.query_map([], |r| {
+        Ok(Summary {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            status: r.get(2)?,
+            waiting: r.get(3)?,
+            parent: r.get(4)?,
+            spawner: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn facts(
+    open: &BTreeMap<String, (u32, PathBuf)>,
+    summaries: &HashMap<String, Summary>,
+) -> Vec<Fact> {
+    let mut facts = Vec::new();
+    for (id, (pid, _)) in open {
+        let summary = summaries.get(id);
+        facts.push(Fact::Node {
+            address: format!("agy:{id}"),
+            agent: "agy".into(),
+            label: summary
+                .map(|s| s.title.clone())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| id.clone()),
+            state: summary.map_or("open", state).into(),
+            cwd: None,
+            pid: Some(*pid),
+            model: None,
+        });
+    }
+    for summary in summaries.values() {
+        let (parent, evidence) = if summary.parent.is_empty() {
+            (&summary.spawner, "spawner_conversation_id")
+        } else {
+            (&summary.parent, "parent_conversation_id")
+        };
+        if parent.is_empty() {
+            continue;
+        }
+        facts.push(Fact::Link {
+            id: format!("agy/{}", summary.id),
+            from: format!("agy:{parent}"),
+            to: format!("agy:{}", summary.id),
+            kind: LinkKind::Spawned,
+            certainty: Certainty::Confirmed,
+            evidence: evidence.into(),
+            at: None,
+        });
+    }
+    facts
+}
+
+fn state(summary: &Summary) -> &'static str {
+    if summary.waiting {
+        return "waiting";
+    }
+    match summary.status.as_str() {
+        "CASCADE_RUN_STATUS_IDLE" => "idle",
+        "CASCADE_RUN_STATUS_RUNNING" | "CASCADE_RUN_STATUS_BUSY" => "busy",
+        "CASCADE_RUN_STATUS_CANCELING" => "canceling",
+        _ => "open",
+    }
+}
+
+pub(crate) fn budgets() -> Result<Vec<Budget>> {
+    let output = run_budget(Command::new("agy").args(["usage", "--json"]))?;
+    parse_budgets(&serde_json::from_str(&output).context("agy usage 해석 실패")?)
+}
+
+pub fn parse_budgets(value: &Value) -> Result<Vec<Budget>> {
+    let groups = value["command"]["data"]["groups"]
+        .as_array()
+        .context("agy usage에 한도 정보가 없음")?;
+    groups
+        .iter()
+        .map(|group| {
+            let mut windows = Vec::new();
+            for bucket in group["buckets"].as_array().into_iter().flatten() {
+                let minutes = match bucket["window"].as_str() {
+                    Some("weekly") => 7 * 24 * 60,
+                    Some("5h") => 5 * 60,
+                    _ => continue,
+                };
+                let Some(remaining) = bucket["remaining_fraction"].as_f64() else {
+                    continue;
+                };
+                let resets_at = text(bucket, "reset_time")
+                    .map(|t| t.parse::<jiff::Timestamp>())
+                    .transpose()?
+                    .map(|t| t.as_second());
+                windows.push(Window {
+                    used_percent: (1.0 - remaining) * 100.0,
+                    minutes,
+                    resets_at,
+                });
+            }
+            Ok(Budget {
+                provider: "agy".into(),
+                group: text(group, "name").unwrap_or_default(),
+                windows,
+                reached: false,
+            })
+        })
+        .collect()
+}
