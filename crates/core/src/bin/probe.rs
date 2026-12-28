@@ -17,7 +17,7 @@ fn main() -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME이 없음")?);
     let started = Instant::now();
     let budgets = std::thread::spawn(provider::budgets);
-    let batches = provider::scan(&home)?;
+    let batches = provider::scan(&home, true)?;
     let mut store = Store::open(&home.join("Library/Application Support/jihwi/events.sqlite"))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
 

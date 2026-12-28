@@ -21,7 +21,8 @@ use crate::{
     model::{Batch, Fact},
 };
 
-pub fn scan(home: &Path) -> Result<Vec<Batch>> {
+/// `with_orca`가 false면 느린 Orca 기록을 건너뛴다. 이미 저장한 관계는 그대로 남는다.
+pub fn scan(home: &Path, with_orca: bool) -> Result<Vec<Batch>> {
     let procs = process::processes()?;
     let mut profiles: BTreeSet<PathBuf> = procs
         .values()
@@ -46,7 +47,7 @@ pub fn scan(home: &Path) -> Result<Vec<Batch>> {
             s.spawn(|| codex::sessions(&home.join(".codex"), &procs)),
         ));
         handles.push(("agy".into(), s.spawn(|| agy::sessions(home, &procs))));
-        let orca = s.spawn(orca::scan);
+        let orca = s.spawn(move || if with_orca { orca::scan() } else { Vec::new() });
         let mut batches: Vec<_> = handles
             .into_iter()
             .map(|(source, h)| Batch {

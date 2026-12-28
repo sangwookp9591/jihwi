@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use petgraph::stable_graph::{NodeIndex, StableDiGraph};
 
@@ -34,6 +34,18 @@ pub fn build(facts: &[Fact]) -> Graph {
     let mut aliases: HashMap<&str, &str> = HashMap::new();
 
     for fact in facts {
+        if let Fact::Alias { address, target } = fact {
+            aliases.insert(address, target);
+        }
+    }
+    let known: HashSet<&str> = facts
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::Node { address, .. } => Some(address.as_str()),
+            _ => None,
+        })
+        .collect();
+    for fact in facts {
         match fact {
             Fact::Node {
                 address,
@@ -44,6 +56,11 @@ pub fn build(facts: &[Fact]) -> Graph {
                 pid,
                 model,
             } => {
+                // 터미널 안의 세션을 이미 찾았으면 같은 것을 두 번 그리지 않는다.
+                let resolved = resolve(&aliases, address);
+                if resolved != address && known.contains(resolved) {
+                    continue;
+                }
                 let node = Node {
                     address: address.clone(),
                     agent: agent.clone(),
@@ -58,10 +75,7 @@ pub fn build(facts: &[Fact]) -> Graph {
                     .entry(address.clone())
                     .or_insert_with(|| graph.add_node(node));
             }
-            Fact::Alias { address, target } => {
-                aliases.insert(address, target);
-            }
-            Fact::Link { .. } => {}
+            Fact::Alias { .. } | Fact::Link { .. } => {}
         }
     }
 

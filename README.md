@@ -4,15 +4,20 @@ A native macOS orchestrator for the coding agents you already subscribe to. *Jih
 
 구독 중인 코딩 에이전트를 배치하고, 실행하고, 서로의 관계를 지켜보고, 결과를 검증하는 macOS 앱입니다.
 
-> **초기 단계입니다.** 지금은 살아 있는 세션과 관계를 찾아 텍스트로 출력하는 `probe`만 동작합니다. 화면, 배치, 실행, 검증 기능은 아직 없습니다. [명세](docs/SPEC.md), [아키텍처](docs/ARCHITECTURE.md), [구현 계획](docs/PLAN.md), [결정 기록](docs/DECISIONS.md)을 참고하세요.
+> **초기 단계입니다.** 지금은 살아 있는 세션과 관계, 남은 구독 한도를 보여주기만 합니다. 배치, 실행, 검증 기능은 아직 없습니다. [명세](docs/SPEC.md), [아키텍처](docs/ARCHITECTURE.md), [디자인](docs/DESIGN.md), [구현 계획](docs/PLAN.md), [결정 기록](docs/DECISIONS.md)을 참고하세요.
+
+![지어낸 세션으로 그린 화면](docs/images/preview.png)
 
 ## 실행
 
 macOS와 [rustup](https://rustup.rs)이 필요합니다. Rust 버전은 `rust-toolchain.toml`을 따라 자동으로 설치됩니다.
 
 ```sh
-cargo run --bin probe
+cargo run --release --bin jihwi   # 화면
+cargo run --bin probe             # 텍스트 출력
 ```
+
+방향키로 이동하고 `Enter`로 자세히 봅니다. 글자를 입력하면 세션을 찾고, `⌘K`를 누르면 쓸 수 있는 명령이 모두 나옵니다.
 
 Claude Code, Codex, Antigravity CLI(`agy`)의 세션과 남은 구독 한도를 읽습니다. [Orca](https://github.com/stablyai/orca)가 있으면 세션끼리 주고받은 메시지도 읽습니다. 설치되지 않은 도구는 실패로 표시하고 나머지를 계속 읽습니다.
 
@@ -24,4 +29,4 @@ Claude Code, Codex, Antigravity CLI(`agy`)의 세션과 남은 구독 한도를 
 
 ## 라이선스
 
-[MIT](LICENSE)
+[MIT](LICENSE). 입력줄(`crates/app/src/input.rs`)은 GPUI 예제를 고친 것으로 [Apache-2.0](licenses/GPUI-LICENSE-APACHE)을 따릅니다.

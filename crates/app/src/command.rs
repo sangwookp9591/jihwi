@@ -1,0 +1,60 @@
+//! 모든 조작의 목록. 키 연결, `⌘K` 목록, 하단 안내를 이 표 하나에서 만든다.
+
+use gpui::{Action, App, KeyBinding, actions};
+
+use crate::view::Jihwi;
+
+pub struct Command {
+    pub label: &'static str,
+    pub key: &'static str,
+    pub action: fn() -> Box<dyn Action>,
+    /// 지금 쓸 수 있는 조작인지
+    pub when: fn(&Jihwi) -> bool,
+}
+
+macro_rules! commands {
+    ($($action:ident $key:literal $label:literal $when:expr;)*) => {
+        actions!(jihwi, [$($action),*]);
+
+        pub const COMMANDS: &[Command] = &[$(Command {
+            label: $label,
+            key: $key,
+            action: || Box::new($action),
+            when: $when,
+        }),*];
+
+        fn bindings() -> Vec<KeyBinding> {
+            vec![$(KeyBinding::new($key, $action, Some("Jihwi"))),*]
+        }
+    };
+}
+
+commands! {
+    Open "enter" "자세히" Jihwi::can_open;
+    NextAttention "tab" "답을 기다리는 세션으로" Jihwi::has_attention;
+    Dismiss "escape" "닫기" Jihwi::can_dismiss;
+    MoveUp "up" "위로" Jihwi::has_nodes;
+    MoveDown "down" "아래로" Jihwi::has_nodes;
+    MoveLeft "left" "띄운 쪽으로" Jihwi::can_move_sideways;
+    MoveRight "right" "띄운 세션으로" Jihwi::can_move_sideways;
+    ShowCommands "cmd-k" "모든 명령" |_| true;
+    Quit "cmd-q" "끝내기" |_| true;
+}
+
+pub fn bind(cx: &mut App) {
+    cx.bind_keys(bindings());
+    crate::input::bind(cx);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+}
+
+pub fn key_label(key: &str) -> String {
+    key.replace("cmd-", "⌘")
+        .replace("up", "↑")
+        .replace("down", "↓")
+        .replace("left", "←")
+        .replace("right", "→")
+        .replace("enter", "↩")
+        .replace("escape", "esc")
+        .replace("⌘k", "⌘K")
+        .replace("⌘q", "⌘Q")
+}

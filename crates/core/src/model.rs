@@ -55,3 +55,19 @@ pub struct Batch {
     pub source: String,
     pub facts: anyhow::Result<Vec<Fact>>,
 }
+
+/// 기록에 적힌 시각이 지금부터 몇 초 전인지
+pub fn age_seconds(at: &str) -> Option<i64> {
+    let at: jiff::Timestamp = at.parse().ok()?;
+    Some(jiff::Timestamp::now().as_second() - at.as_second())
+}
+
+pub fn ago(at: &str) -> Option<String> {
+    let age = age_seconds(at)?;
+    Some(match age {
+        ..60 => "방금".into(),
+        60..3600 => format!("{}분 전", age / 60),
+        3600..86400 => format!("{}시간 전", age / 3600),
+        _ => format!("{}일 전", age / 86400),
+    })
+}

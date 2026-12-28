@@ -1,0 +1,25 @@
+[package]
+name = "jihwi-app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/sangwookp9591/jihwi"
+rust-version = "1.101"
+
+[lib]
+name = "jihwi_app"
+
+[[bin]]
+name = "jihwi"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+jihwi-core = { path = "../core" }
+unicode-segmentation = "1"
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "test-support"] }
