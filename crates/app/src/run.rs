@@ -359,6 +359,7 @@ impl Jihwi {
                     cwd,
                     resume: None,
                     prompt,
+                    read_only: self.may_not_act((seat, who)),
                 };
                 if let Some((key, _)) = self.open_session(spec, false, cx) {
                     self.works.seat(key, (seat, who));

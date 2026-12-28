@@ -36,6 +36,7 @@ fn main() -> Result<()> {
         effort: Some("low".into()),
         cwd: cwd.clone(),
         prompt: run("touch allowed.txt"),
+        read_only: false,
     };
     let session = Session::start(&spec, move |u| drop(tx.send(u)))?;
     let address = RefCell::new(None);

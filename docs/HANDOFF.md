@@ -6,7 +6,8 @@
 
 - [PLAN.md](PLAN.md)의 M1~M5를 모두 끝냈고 `main`에 올렸다.
 - 리뷰에서 나온 낮은 등급 문제 7건을 고쳤다. 바뀐 동작은 아래 "고친 문제"에 있다.
-- 테스트 170개, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
+- 작업판(codex)과 토론(세 구독)도 실제 CLI로 끝까지 돌렸다. 토론에서 Codex가 파일을 읽지 못하던 문제를 찾아 고쳤다.
+- 테스트 172개, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
 - 실제 claude, codex, agy로 나눈 작업을 실행하고 합치는 것까지 확인했다. Claude가 만들고 agy가 검토하는 `mixed`도 한 번 통과했다.
 - 정해진 다음 단계는 없다. 아래 "남은 일"에서 사용자가 고른다.
 
@@ -74,7 +75,7 @@ cargo run --release -p jihwi-app --example preview -- <저장할 폴더>
 CLI를 부르는 부분을 바꿨으면 실제 CLI로 돌린다. 구독 사용량이 조금 든다. 폴더는 저장소 밖의 빈 폴더를 쓴다.
 
 ```sh
-cargo run -p jihwi-app --example run -- <claude|codex|agy|mixed> <빈 폴더>
+cargo run -p jihwi-app --example run -- <claude|codex|agy|mixed|all> <빈 폴더> [split|board|debate]
 cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴더>
 ```
 
@@ -96,6 +97,7 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 | 쓰면 안 되는 모델을 고름 | 제외했거나 한도를 다 쓴 모델은 고르지 않는다. 남는 모델이 없으면 사람이 `←→`로 골라야 시작한다 |
 | 밖에서 시작한 세션의 `완료 확인됨`이 낡음 | 마지막 답의 ID가 바뀌면 다시 확인한다. 다음 관측까지 2초 남짓은 전 결과가 보인다 |
 | 앱을 꺼도 프로세스가 남음 | 끝날 때까지 기다린다. 신호를 무시하면 3초 뒤 강제로 끝내므로 그동안 창이 멈춰 보일 수 있다 |
+| 토론에서 Codex가 파일을 읽지 못함 | 토론 세션을 읽기 전용 샌드박스로 띄운다. 결론이 나온 뒤에는 그 세션을 다른 단계에 다시 쓰지 않는다 |
 | 대화 500줄 제한을 건너뜀 | 모두 `Record::push`를 거친다 |
 
 ## 남은 일
@@ -104,7 +106,7 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 
 - 앱을 다시 켰을 때 세션이 나오기까지 25초가 넘은 적이 있다. 그때 컴퓨터 부하가 130을 넘었다. 부하 50에서 수집만 따로 재니 Orca를 포함해 1.0~1.6초였다. 앱을 다시 켜서 재지는 않았다.
 - Orca의 답 없는 질문(`question_status`가 `pending`)은 Orca 코드와 모의 자료로만 확인했다. 실제 기록에서는 본 적이 없다. 2026-12-28에 다시 읽었을 때도 0건이었다.
-- 토론과 작업판은 모의 에이전트로만 시험했다.
+- 작업판은 codex로만 돌렸다. 토론에서 claude와 agy가 셸 명령을 쓰려 하면 앱이 거부한다. 두 CLI는 읽기 도구가 따로 있어 파일은 읽는다.
 - 앱을 끌 때의 정리는 신호를 무시하는 가짜 프로세스로 시험했다. 실제 앱을 꺼서 보지는 않았다.
 
 ### 2. 제안만 한 것

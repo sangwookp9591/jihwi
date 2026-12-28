@@ -430,6 +430,11 @@ impl Jihwi {
         self.works.split = split;
     }
 
+    /// 사람의 답을 기다리는 승인 요청의 수
+    pub fn waiting_asks(&self) -> usize {
+        self.works.asking().map(|r| r.asks.len()).sum()
+    }
+
     /// 지금 열린 대화
     pub fn chat(&self) -> &[Line] {
         match (self.selected_work(), &self.history) {
@@ -902,6 +907,7 @@ impl Jihwi {
             cwd: cwd.clone(),
             resume: None,
             prompt: draft.prompt.clone(),
+            read_only: false,
         };
         let auto = draft.reason.is_some() && works.settings.model.is_none();
         self.launch(spec, auto, window, cx);
@@ -1201,6 +1207,7 @@ impl Jihwi {
             cwd,
             resume: Some(id.to_owned()),
             prompt: full.map_or(text, |_| HANDOFF.to_owned()),
+            read_only: false,
         };
         let mut detail = vec![
             "원래 터미널의 세션을 끝내고 같은 대화를 여기서 이어 갑니다.".to_owned(),

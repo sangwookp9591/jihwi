@@ -507,6 +507,22 @@ fn debate_stops_after_the_fixed_rounds() {
 }
 
 #[test]
+fn a_session_that_debated_is_not_given_files_to_change() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut pieces: Vec<Piece> = (0..6).map(|i| piece(&format!("p{i}"), &[], "")).collect();
+    pieces[0].compare = true;
+    let steps = plan(pieces);
+    assert_eq!(steps.pattern, Pattern::Board);
+    let together = steps.together;
+    let mut world = World::new(steps, &top, |_| Some(Ok("답".into())));
+    world.go();
+    assert!(world.run.done());
+    // 토론 셋, 나머지 자리, 토론한 자리를 이어받은 새 세션 하나
+    assert_eq!(world.started, DEBATERS + (together - 1) + 1);
+}
+
+#[test]
 fn debate_goes_on_without_one_member_but_not_without_two() {
     for (gone, passes) in [(vec![2], true), (vec![1, 2], false)] {
         let folder = folder();

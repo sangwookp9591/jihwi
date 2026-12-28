@@ -349,6 +349,7 @@ impl Jihwi {
             cwd: cwd.clone(),
             resume: None,
             prompt: plan.prompt(),
+            read_only: false,
         };
         if self.launch(spec, false, window, cx).is_some()
             && let (Some(check), Some(address)) = (check, self.selected.clone())

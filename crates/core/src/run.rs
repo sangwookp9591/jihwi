@@ -558,6 +558,8 @@ impl Run {
                 return Vec::new();
             }
             self.parts[part].talk = None;
+            // 토론한 세션은 읽기만 할 수 있어 파일을 고치는 단계가 이어 쓰면 안 된다.
+            self.seats[seat].live = None;
             let mut actions: Vec<Action> = (1..DEBATERS)
                 .map(|who| Action::Close { seat, who })
                 .collect();

@@ -81,6 +81,9 @@ pub struct Spec {
     /// 이어받을 세션의 ID
     pub resume: Option<String>,
     pub prompt: String,
+    /// 파일을 읽기만 하는 세션인지. Codex는 셸로 읽으므로 승인을 묻는 대신 샌드박스로 쓰기를 막는다.
+    /// claude와 agy는 읽기를 묻지 않아 그대로 두고, 쓰려는 요청은 화면이 거부한다.
+    pub read_only: bool,
 }
 
 impl Spec {

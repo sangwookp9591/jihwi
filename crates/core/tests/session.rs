@@ -20,6 +20,7 @@ fn spec(provider: Provider) -> Spec {
         effort: Some("low".into()),
         cwd: std::env::temp_dir(),
         prompt: "파일을 만들어줘".into(),
+        read_only: false,
     }
 }
 
@@ -519,4 +520,15 @@ fn conversation_is_kept_short() {
     record.push(Line::Tool("501".into()));
     assert_eq!(record.lines.len(), 500);
     assert_eq!(record.lines[0], Line::Tool("2".into()));
+}
+
+#[test]
+fn read_only_codex_reads_without_asking() {
+    let reader = Spec {
+        read_only: true,
+        ..spec(Provider::Codex)
+    };
+    let start = driver(&reader).open().pop().unwrap();
+    assert_eq!(start["params"]["sandbox"], "read-only");
+    assert_eq!(start["params"]["approvalPolicy"], "never");
 }

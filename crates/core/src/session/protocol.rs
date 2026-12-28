@@ -256,10 +256,14 @@ enum Sent {
 
 impl Driver for Codex {
     fn open(&mut self) -> Vec<Value> {
+        let (approval, sandbox) = match self.spec.read_only {
+            true => ("never", "read-only"),
+            false => ("untrusted", "workspace-write"),
+        };
         let mut params = json!({
             "cwd": self.spec.cwd,
-            "approvalPolicy": "untrusted",
-            "sandbox": "workspace-write",
+            "approvalPolicy": approval,
+            "sandbox": sandbox,
         });
         if let Some(model) = &self.spec.model {
             params["model"] = json!(model);
