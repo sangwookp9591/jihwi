@@ -79,6 +79,8 @@ cargo run -p jihwi-app --example run -- <claude|codex|agy|mixed|all> <빈 폴더
 cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴더>
 ```
 
+`main`에 올리거나 PR을 열면 GitHub Actions(`.github/workflows/test.yml`)가 macOS 26에서 형식, clippy, 테스트를 돌린다. 실제 CLI와 화면 그림은 거기서 확인하지 않는다. 결과는 `gh run list`로 본다.
+
 주의할 점:
 
 - `preview`가 끝에 찍는 프레임 시간은 컴퓨터가 바쁘면 몇 배로 늘어난다. 한가할 때 중앙값은 4.86ms였다. 느려진 것 같으면 이전 빌드와 번갈아 잰다.
@@ -114,5 +116,4 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 사용자가 하기로 정하지 않았다. 시작하기 전에 묻는다.
 
 - `.app` 묶음으로 만들어 Dock에서 실행하기
-- GitHub Actions로 테스트 돌리기
 - 나눈 작업을 동시에 여러 개 실행하기. 지금은 하나만 된다
