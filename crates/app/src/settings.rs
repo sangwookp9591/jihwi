@@ -247,7 +247,7 @@ impl Jihwi {
         settings.save(path)
     }
 
-    fn default_choice(&self) -> Option<&Choice> {
+    pub(crate) fn default_choice(&self) -> Option<&Choice> {
         let wanted = self.works.settings.model.as_ref()?;
         self.works.models.iter().find(|m| m.model == *wanted)
     }

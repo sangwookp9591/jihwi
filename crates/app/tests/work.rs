@@ -2025,3 +2025,167 @@ async fn check_command_can_be_edited_by_a_person_during_a_run(cx: &mut TestAppCo
     let proofs = app.view.read_with(&app.cx, |v, _| v.proofs().to_vec());
     assert!(proofs.iter().any(|p| p.kind == "완료 명령 변경"));
 }
+
+#[gpui::test]
+async fn system_and_session_metrics_update_cleanly(cx: &mut TestAppContext) {
+    use jihwi_core::metrics::{HostMetrics, ProcMetrics, SystemSnapshot};
+    use std::collections::HashMap;
+
+    let mut app = App::open(cx).await;
+    app.see(vec![external("claude:metric", 42)]);
+    let pids = app.view.read_with(&app.cx, |v, _| v.known_pids());
+    assert_eq!(pids.get(&42).map(String::as_str), Some("claude:metric"));
+
+    let snapshot = SystemSnapshot {
+        host: HostMetrics {
+            cpu_percent: 37.2,
+            used_memory: 16 * 1024 * 1024 * 1024,
+            total_memory: 32 * 1024 * 1024 * 1024,
+            process_count: 321,
+        },
+        sessions: HashMap::from([(
+            "claude:metric".to_owned(),
+            ProcMetrics {
+                cpu_percent: 18.4,
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 2,
+                start_time: 1_798_550_000,
+                run_time: 180,
+            },
+        )]),
+        processes: Vec::new(),
+    };
+    app.view.update(&mut app.cx, |v, cx| {
+        v.set_metrics(snapshot.clone(), cx);
+    });
+    app.cx.run_until_parked();
+    let stored = app.view.read_with(&app.cx, |v, _| v.metrics.clone());
+    assert_eq!(stored, snapshot);
+}
+
+#[gpui::test]
+async fn process_list_opens_sorts_filters_and_jumps_to_session(cx: &mut TestAppContext) {
+    use jihwi_core::metrics::{HostMetrics, ProcessEntry, SystemSnapshot};
+    use std::collections::HashMap;
+
+    let mut app = App::open(cx).await;
+    app.see(vec![
+        external("claude:first", 10),
+        external("codex:second", 20),
+    ]);
+    let snapshot = SystemSnapshot {
+        host: HostMetrics {
+            cpu_percent: 45.0,
+            used_memory: 16 * 1024 * 1024 * 1024,
+            total_memory: 32 * 1024 * 1024 * 1024,
+            process_count: 3,
+        },
+        sessions: HashMap::new(),
+        processes: vec![
+            ProcessEntry {
+                pid: 100,
+                name: "WindowServer".into(),
+                cpu_percent: 90.0,
+                memory_bytes: 200 * 1024 * 1024,
+                start_time: 1_798_500_000,
+                run_time: 5000,
+                session: None,
+            },
+            ProcessEntry {
+                pid: 20,
+                name: "codex".into(),
+                cpu_percent: 15.0,
+                memory_bytes: 1200 * 1024 * 1024,
+                start_time: 1_798_550_000,
+                run_time: 600,
+                session: Some("codex:second".into()),
+            },
+            ProcessEntry {
+                pid: 10,
+                name: "claude".into(),
+                cpu_percent: 5.0,
+                memory_bytes: 400 * 1024 * 1024,
+                start_time: 1_798_552_000,
+                run_time: 300,
+                session: Some("claude:first".into()),
+            },
+        ],
+    };
+    app.view.update(&mut app.cx, |v, cx| {
+        v.set_metrics(snapshot.clone(), cx);
+    });
+    app.cx.run_until_parked();
+
+    app.keys("cmd-u");
+    assert_eq!(app.purpose(), Purpose::Processes);
+
+    // tab으로 메모리 순 정렬로 바꾸면 가장 메모리가 큰 codex 세션이 첫 줄로 온다.
+    app.keys("tab");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Find);
+    assert_eq!(
+        app.view
+            .read_with(&app.cx, |v, _| v.selected().map(str::to_owned)),
+        Some("codex:second".into())
+    );
+    assert!(
+        app.view
+            .read_with(&app.cx, |v, _| v.metrics.processes.is_empty()),
+        "jump-to-session should release the process list"
+    );
+
+    // 다시 열고 이름으로 필터링한 뒤 esc로 닫으면 메모리도 비워진다.
+    app.view.update(&mut app.cx, |v, cx| {
+        v.set_metrics(snapshot, cx);
+    });
+    app.cx.run_until_parked();
+    app.keys("cmd-u");
+    assert_eq!(app.purpose(), Purpose::Processes);
+    app.text("claude");
+    app.keys("enter");
+    assert_eq!(
+        app.view
+            .read_with(&app.cx, |v, _| v.selected().map(str::to_owned)),
+        Some("claude:first".into())
+    );
+
+    app.keys("cmd-u");
+    assert!(app.view.read_with(&app.cx, |v, _| v.processes_open()));
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Find);
+    assert!(
+        app.view
+            .read_with(&app.cx, |v, _| v.metrics.processes.is_empty())
+    );
+}
+
+#[gpui::test]
+async fn supervisor_bot_mentions_and_routes_to_session(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let id = app.begin("테스트 세션", "claude:target");
+    app.event(id, Update::Idle);
+
+    app.keys("cmd-b");
+    assert_eq!(app.purpose(), Purpose::Bot);
+
+    app.text("@");
+    app.keys("tab");
+    let inserted = app.view.read_with(&app.cx, |v, cx| v.input_text(cx));
+    assert!(
+        inserted.starts_with('@') && inserted.ends_with(' '),
+        "{inserted}"
+    );
+
+    app.text("hello");
+    app.keys("enter");
+    assert_eq!(app.calls(), ["0 send hello"]);
+
+    // 선택적으로 붙인 @end도 제거하고 전달한다.
+    let tag = inserted.trim().to_owned();
+    app.text(&format!("{tag} second @end"));
+    app.keys("enter");
+    assert_eq!(app.calls(), ["0 send second"]);
+
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Find);
+}

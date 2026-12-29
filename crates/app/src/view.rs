@@ -13,27 +13,33 @@ use jihwi_core::{
     budget::BudgetState,
     graph,
     layout::{self, Layout, Link, Placed, Step},
+    metrics::{
+        SystemSnapshot, format_bytes, format_cpu, format_duration, format_memory_pair, format_since,
+    },
     model::{Certainty, Fact, LinkKind, age_seconds, ago},
     session::{Line, Provider},
+    supervisor::MentionState,
     transcript::Vital,
     watch::{self, Trouble},
 };
 
 use crate::{
+    bot::BotState,
     command::{
         self, Approve, COMMANDS, Delete, Deny, Dismiss, MoveDown, MoveLeft, MoveRight, MoveUp,
-        NextAttention, Open, PlanWork, ShowCommands,
+        NextAttention, Open, PlanWork, Processes, ShowCommands,
     },
     input::TextInput,
+    processes::Diagnosis,
     progress::{Check, Progress, RunCheck, default_run, short_model, usage_text},
     run::Runs,
     theme::{Theme, Tone, color, state_label, tone},
     work::{Mode, Purpose, Works},
 };
 
-const NODE_WIDTH: f32 = 232.0;
+const NODE_WIDTH: f32 = 272.0;
 const NODE_HEIGHT: f32 = 60.0;
-const COLUMN: f32 = 296.0;
+const COLUMN: f32 = 332.0;
 const ROW: f32 = 72.0;
 pub(crate) const MARGIN: f32 = 24.0;
 const TOP: f32 = 40.0;
@@ -99,6 +105,9 @@ pub struct Jihwi {
     pub(crate) palette: Option<usize>,
     query: String,
     pub(crate) budgets: Vec<BudgetLine>,
+    pub metrics: SystemSnapshot,
+    pub(crate) diagnosis: Diagnosis,
+    pub(crate) bot: BotState,
     pub(crate) settings_file: Option<PathBuf>,
     /// 설정 파일을 읽지 못했는지. 처음 저장할 때 그 파일을 따로 남긴다.
     pub(crate) settings_unread: bool,
@@ -157,6 +166,9 @@ impl Jihwi {
             palette: None,
             query: String::new(),
             budgets: Vec::new(),
+            metrics: SystemSnapshot::default(),
+            diagnosis: Diagnosis::default(),
+            bot: BotState::default(),
             settings_file: None,
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
@@ -281,6 +293,19 @@ impl Jihwi {
         cx.notify();
     }
 
+    pub fn set_metrics(&mut self, metrics: SystemSnapshot, cx: &mut Context<Self>) {
+        self.metrics = metrics;
+        cx.notify();
+    }
+
+    pub fn known_pids(&self) -> HashMap<u32, String> {
+        self.layout
+            .nodes
+            .iter()
+            .filter_map(|n| n.node.pid.map(|pid| (pid, n.node.address.clone())))
+            .collect()
+    }
+
     pub fn set_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.notice = Some(message.into());
         cx.notify();
@@ -296,6 +321,10 @@ impl Jihwi {
 
     pub fn palette_open(&self) -> bool {
         self.palette.is_some()
+    }
+
+    pub fn input_text(&self, cx: &App) -> String {
+        self.input.read(cx).text().to_owned()
     }
 
     pub(crate) fn selected_index(&self) -> Option<usize> {
@@ -335,7 +364,9 @@ impl Jihwi {
             | Purpose::Run
             | Purpose::Runs
             | Purpose::Inbox
-            | Purpose::Proofs => true,
+            | Purpose::Proofs
+            | Purpose::Processes
+            | Purpose::Bot => true,
         }
     }
 
@@ -369,11 +400,19 @@ impl Jihwi {
             .collect()
     }
 
+    pub(crate) fn input_query(&self) -> &str {
+        &self.query
+    }
+
     fn query_changed(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         if self.palette.is_some() {
             self.palette = Some(0);
         } else if self.purpose() == Purpose::Folder {
             self.find_folders(text);
+        } else if self.purpose() == Purpose::Processes {
+            self.reset_process_row();
+        } else if self.purpose() == Purpose::Bot {
+            self.reset_bot_pick();
         } else if let Some(first) = self.in_reading_order().first().copied()
             && self
                 .selected_index()
@@ -480,6 +519,24 @@ impl Jihwi {
             cx.notify();
             return;
         }
+        if self.purpose() == Purpose::Processes {
+            match step {
+                Step::Up => self.step_processes(-1),
+                Step::Down => self.step_processes(1),
+                Step::Left | Step::Right => {}
+            }
+            cx.notify();
+            return;
+        }
+        if self.purpose() == Purpose::Bot {
+            match step {
+                Step::Up => self.step_bot_pick(-1, cx),
+                Step::Down => self.step_bot_pick(1, cx),
+                Step::Left | Step::Right => {}
+            }
+            cx.notify();
+            return;
+        }
         if self.purpose() == Purpose::Settings {
             match step {
                 Step::Up => self.step_settings(-1, 0, cx),
@@ -552,7 +609,11 @@ impl Jihwi {
         } else if self.leave_run() {
             // 작업 목록으로 돌아갔다.
         } else if !self.browsing() {
+            let was_processes = self.processes_open();
             self.works.mode = Mode::Browse;
+            if was_processes {
+                self.clear_processes();
+            }
         } else if self.detail == Detail::Open {
             self.detail = Detail::Closing;
             cx.spawn(async move |this, cx| {
@@ -579,7 +640,11 @@ impl Jihwi {
         // 적은 글과 나눈 계획을 잃지 않게 한다. 쓸 수 있는 키는 아래에 모두 나온다.
         let typing = matches!(
             self.purpose(),
-            Purpose::Compose | Purpose::Instruct | Purpose::Answer
+            Purpose::Compose
+                | Purpose::Instruct
+                | Purpose::Answer
+                | Purpose::Processes
+                | Purpose::Bot
         ) && !self.input.read(cx).text().trim().is_empty();
         if !self.can_show_commands() || typing {
             return;
@@ -603,6 +668,13 @@ impl Jihwi {
         }
         if self.purpose() == Purpose::Run {
             self.turn_run(cx);
+            return;
+        }
+        if self.purpose() == Purpose::Processes {
+            self.toggle_process_sort(cx);
+            return;
+        }
+        if self.purpose() == Purpose::Bot && self.complete_bot_mention(window, cx) {
             return;
         }
         if self.switch_scope() {
@@ -671,37 +743,104 @@ impl Jihwi {
         cx.notify();
     }
 
-    fn render_top(&self, theme: Theme) -> impl IntoElement {
+    fn render_top(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let host = self.metrics.host;
+        let host_line = (host.total_memory > 0).then(|| {
+            let cpu = format_cpu(host.cpu_percent);
+            let mem = format_memory_pair(host.used_memory, host.total_memory);
+            let mem_pct = host.memory_percent();
+            let diag_note = match &self.diagnosis {
+                Diagnosis::Running { .. } => " · 요약 중",
+                Diagnosis::Ready { .. } if host.high() => " · 요약됨",
+                _ => "",
+            };
+            let text = format!(
+                "CPU {cpu} · {mem} ({mem_pct}%) · {}개{diag_note}",
+                host.process_count
+            );
+            let ink = if host.high() {
+                theme.attention
+            } else {
+                theme.muted
+            };
+            div()
+                .id("pc-metrics")
+                .flex_none()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(color(theme.selection)))
+                .flex()
+                .gap(px(6.0))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("PC {text}")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_processes(&Processes, window, cx);
+                }))
+                .child(div().text_color(color(theme.text)).child("PC"))
+                .child(div().text_color(color(ink)).child(text))
+        });
+        let bot_active = self.bot_open();
+        let bot_button = div()
+            .id("bot-toggle")
+            .flex_none()
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .when(bot_active, |el| el.bg(color(theme.selection)))
+            .hover(|s| s.bg(color(theme.selection)))
+            .role(Role::Button)
+            .aria_label("감독 봇")
+            .text_color(color(if bot_active { theme.text } else { theme.muted }))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_bot(&command::Bot, window, cx);
+            }))
+            .child("감독 봇");
         div()
             .h(px(TOP))
             .px(px(MARGIN))
             .flex()
             .items_center()
-            .gap(px(20.0))
+            .gap(px(12.0))
             .text_size(px(12.0))
-            .children(self.render_run_line(theme))
-            .children(self.budgets.iter().map(|b| {
-                let connected = Provider::named(&b.name)
-                    .is_none_or(|provider| self.works.settings.connected(provider));
-                if !connected {
-                    return div()
-                        .text_color(color(theme.muted))
-                        .child(format!("{} 연결 해제", b.name));
-                }
-                let (label, ink) = match b.state {
-                    BudgetState::Ample => ("여유", theme.muted),
-                    BudgetState::Normal => ("보통", theme.muted),
-                    BudgetState::Low => ("부족", theme.attention),
-                    BudgetState::Exhausted => ("소진", theme.attention),
-                    BudgetState::Unknown => ("알 수 없음", theme.muted),
-                };
-                let used = b.note.as_ref().map(|n| format!(" {n}")).unwrap_or_default();
+            .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
-                    .gap(px(6.0))
-                    .child(div().text_color(color(theme.text)).child(b.name.clone()))
-                    .child(div().text_color(color(ink)).child(format!("{label}{used}")))
-            }))
+                    .items_center()
+                    .gap(px(12.0))
+                    .children(self.render_run_line(theme))
+                    .children(self.budgets.iter().map(|b| {
+                        let connected = Provider::named(&b.name)
+                            .is_none_or(|provider| self.works.settings.connected(provider));
+                        if !connected {
+                            return div()
+                                .flex_none()
+                                .text_color(color(theme.muted))
+                                .child(format!("{} 연결 해제", b.name));
+                        }
+                        let (label, ink) = match b.state {
+                            BudgetState::Ample => ("여유", theme.muted),
+                            BudgetState::Normal => ("보통", theme.muted),
+                            BudgetState::Low => ("부족", theme.attention),
+                            BudgetState::Exhausted => ("소진", theme.attention),
+                            BudgetState::Unknown => ("알 수 없음", theme.muted),
+                        };
+                        let used = b.note.as_ref().map(|n| format!(" {n}")).unwrap_or_default();
+                        div()
+                            .flex_none()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(div().text_color(color(theme.text)).child(b.name.clone()))
+                            .child(div().text_color(color(ink)).child(format!("{label}{used}")))
+                    })),
+            )
+            .child(bot_button)
+            .children(host_line)
     }
 
     fn render_graph(
@@ -831,6 +970,7 @@ impl Jihwi {
             facts.push(format!("끝남 {}", placed.ended));
         }
         let percent = vital.usage.and_then(|u| u.percent());
+        let proc_metrics = self.metrics.sessions.get(&node.address).copied();
         let status = self.progress_label(node);
         let stuck = self.troubles.contains_key(&node.address);
         let progress = if stuck { Progress::Waiting } else { progress };
@@ -838,6 +978,19 @@ impl Jihwi {
             service(&node.agent).to_owned(),
             model.clone(),
             effort.clone(),
+            proc_metrics
+                .map(|m| {
+                    let mut text = format!(
+                        "CPU {}, 메모리 {}",
+                        format_cpu(m.cpu_percent),
+                        format_bytes(m.memory_bytes)
+                    );
+                    if m.start_time > 0 || m.run_time > 0 {
+                        text.push_str(&format!(", {}", format_since(m.start_time, m.run_time)));
+                    }
+                    text
+                })
+                .unwrap_or_default(),
             percent
                 .map(|p| format!("컨텍스트 {p}%"))
                 .unwrap_or_default(),
@@ -881,6 +1034,12 @@ impl Jihwi {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     // 확인하는 동안 다른 세션이 대상처럼 보이지 않게 한다.
                     if index < this.layout.nodes.len() && !this.asking() {
+                        if this.bot_open() && !run {
+                            let addr = this.layout.nodes[index].node.address.clone();
+                            this.select(index, window, cx);
+                            this.insert_session_mention(&addr, window, cx);
+                            return;
+                        }
                         this.select(index, window, cx);
                         if event.click_count == 2 {
                             this.open(&Open, window, cx);
@@ -938,7 +1097,22 @@ impl Jihwi {
                             } else {
                                 model
                             }))
-                            .child(div().flex_none().child(effort)),
+                            .child(div().flex_none().child(effort))
+                            .children(proc_metrics.map(|m| {
+                                div()
+                                    .ml_auto()
+                                    .flex_none()
+                                    .text_color(color(if m.high() {
+                                        theme.attention
+                                    } else {
+                                        theme.muted
+                                    }))
+                                    .child(format!(
+                                        "{} · {}",
+                                        format_cpu(m.cpu_percent),
+                                        format_bytes(m.memory_bytes)
+                                    ))
+                            })),
                     )
                     .child(
                         div()
@@ -950,6 +1124,12 @@ impl Jihwi {
                                     .text_color(color(status_ink))
                                     .child(status),
                             )
+                            .children(proc_metrics.filter(|m| m.run_time > 0).map(|m| {
+                                div()
+                                    .flex_none()
+                                    .text_color(color(theme.muted))
+                                    .child(format_duration(m.run_time))
+                            }))
                             .child(div().flex_1().min_w_0().truncate().child(facts.join("  ")))
                             .children(percent.map(|p| gauge(p, 20.0, theme))),
                     ),
@@ -988,6 +1168,20 @@ impl Jihwi {
         }
         if let Some(pid) = node.pid {
             facts.push(("PID", pid.to_string()));
+        }
+        if let Some(m) = self.metrics.sessions.get(&node.address) {
+            facts.push((
+                "자원",
+                format!(
+                    "CPU {} · 메모리 {} (프로세스 {}개)",
+                    format_cpu(m.cpu_percent),
+                    format_bytes(m.memory_bytes),
+                    m.process_count
+                ),
+            ));
+            if m.start_time > 0 || m.run_time > 0 {
+                facts.push(("시작", format_since(m.start_time, m.run_time)));
+            }
         }
         if placed.ended > 0 {
             facts.push(("끝난 상대", format!("{}개", placed.ended)));
@@ -1260,6 +1454,23 @@ impl Jihwi {
                     ("esc".into(), "닫기", Some(|| Box::new(Dismiss))),
                 ];
             }
+            Purpose::Processes => {
+                let sort: Option<ActionOf> = Some(|| Box::new(NextAttention));
+                let mut hints = vec![arrows("↑↓", "이동"), ("tab".into(), "CPU/메모리 순", sort)];
+                if self.selected_process_has_session() {
+                    hints.push(enter("세션으로"));
+                }
+                hints.push(("esc".into(), "닫기", Some(|| Box::new(Dismiss))));
+                return hints;
+            }
+            Purpose::Bot => {
+                return vec![
+                    arrows("↑↓", "세션 고르기"),
+                    ("tab".into(), "자동완성", Some(|| Box::new(NextAttention))),
+                    enter("보내기"),
+                    close,
+                ];
+            }
             Purpose::Settings => {
                 return vec![arrows("↑↓", "항목"), arrows("←→", "바꾸기"), close];
             }
@@ -1282,7 +1493,7 @@ impl Jihwi {
             hints.push((keys, "이동", None));
         }
         // 지우기와 연결은 ⌘K 목록에만 두어 한 줄에 들어가게 한다.
-        let mut hidden = vec!["cmd-q", "cmd-l", "cmd-j", "cmd-backspace"];
+        let mut hidden = vec!["cmd-q", "cmd-l", "cmd-j", "cmd-u", "cmd-backspace"];
         if self.detail == Detail::Open {
             hidden.extend(["cmd-shift-e", "cmd-,"]);
         }
@@ -1295,8 +1506,13 @@ impl Jihwi {
         hints
     }
 
-    fn render_bottom(&self, theme: Theme) -> impl IntoElement + use<> {
+    fn render_bottom(&self, theme: Theme, cx: &Context<Self>) -> impl IntoElement + use<> {
         let warning = self.works.warning.clone();
+        let target_badge = self.bot_open().then(|| match self.mention_state(cx) {
+            MentionState::Target { tag, .. } => (format!("→ @{tag}로 전송"), theme.message),
+            MentionState::Picking { .. } => ("@세션 고르는 중".into(), theme.message),
+            MentionState::None => ("→ 감독 봇".into(), theme.muted),
+        });
         let hints = self
             .hints()
             .into_iter()
@@ -1339,6 +1555,13 @@ impl Jihwi {
                     .overflow_hidden()
                     .text_size(px(12.0))
                     .text_color(color(theme.muted))
+                    .children(target_badge.map(|(text, ink)| {
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(ink))
+                            .child(text)
+                    }))
                     .children(warning.map(|text| {
                         div()
                             .flex_none()
@@ -1425,6 +1648,8 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::interrupt))
             .on_action(cx.listener(Self::open_inbox))
             .on_action(cx.listener(Self::open_proofs))
+            .on_action(cx.listener(Self::open_processes))
+            .on_action(cx.listener(Self::open_bot))
             .on_action(cx.listener(Self::connect))
             .on_action(cx.listener(Self::verify))
             .on_action(cx.listener(Self::clean_up))
@@ -1439,22 +1664,25 @@ impl Render for Jihwi {
             .font_family(".SystemUIFont")
             .bg(color(theme.background))
             .text_color(color(theme.text))
-            .child(self.render_top(theme))
+            .child(self.render_top(theme, cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .child(self.render_graph(theme, window, cx))
-                    .children(self.render_detail(theme)),
+                    .children(self.render_detail(theme))
+                    .children(self.render_bot(theme)),
             )
-            .child(self.render_bottom(theme))
+            .child(self.render_bottom(theme, cx))
+            .children(self.render_mention_popup(theme, cx))
             .children(self.render_draft(theme, cx))
             .children(self.render_plan(theme, cx))
             .children(self.render_run(theme, cx))
             .children(self.render_runs(theme, cx))
             .children(self.render_inbox(theme, cx))
             .children(self.render_proofs(theme, cx))
+            .children(self.render_processes(theme, cx))
             .children(self.render_confirm(theme))
             .children(self.render_check(theme))
             .children(self.render_settings(theme, cx))
@@ -1625,7 +1853,7 @@ fn glow(elapsed: Duration) -> f32 {
     DIMMEST + (1.0 - DIMMEST) * wave
 }
 
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_owned()
 }
 

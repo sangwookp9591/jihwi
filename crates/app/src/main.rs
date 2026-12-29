@@ -4,6 +4,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod macos;
+
 use anyhow::{Context as _, Result};
 use gpui::{
     App, AsyncApp, Bounds, QuitMode, TaskExt, TitlebarOptions, WeakEntity, WindowBounds,
@@ -14,7 +16,10 @@ use jihwi_app::{
     view::{BudgetLine, Jihwi},
 };
 use jihwi_core::{
-    living, provider,
+    living,
+    metrics::{self, Meter},
+    model::Fact,
+    provider,
     session::{self, Provider},
     shell,
     store::Store,
@@ -60,8 +65,26 @@ fn main() -> Result<()> {
                         .update(cx, |view, cx| view.may_quit(cx))
                         .unwrap_or(true)
                 });
+                let window_handle = window.window_handle();
+                let async_cx = cx.to_async();
+                let dock_quit = weak.clone();
+                macos::install_quit_guard(move || {
+                    async_cx
+                        .clone()
+                        .update_window(window_handle, |_, _, cx| {
+                            let allow = dock_quit
+                                .update(cx, |view, cx| view.may_quit(cx))
+                                .unwrap_or(true);
+                            if !allow {
+                                cx.activate(true);
+                            }
+                            allow
+                        })
+                        .unwrap_or(true)
+                });
                 let quitting = weak.clone();
                 cx.on_app_quit(move |cx| {
+                    macos::clear_quit_guard();
                     // 창이 이미 닫혔으면 세션은 Drop에서 끝난다.
                     quitting.update(cx, |view, _| view.close_all()).ok();
                     // 여기서 돌려준 일은 0.2초만 기다려 주므로 끝날 때까지 직접 기다린다.
@@ -113,16 +136,24 @@ fn find_clis(home: &Path) {
 async fn watch_sessions(home: PathBuf, view: WeakEntity<Jihwi>, cx: &mut AsyncApp) {
     let path = home.join("Library/Application Support/jihwi/events.sqlite");
     let mut store = None;
+    let mut meter: Option<Meter> = None;
     let mut orca_at: Option<Instant> = None;
     loop {
         let with_orca = orca_at.is_none_or(|t| t.elapsed() >= ORCA_REFRESH);
         if with_orca {
             orca_at = Some(Instant::now());
         }
-        let Ok(skip) = view.read_with(cx, |v, _| v.settings().disconnected.clone()) else {
+        let Ok((skip, mut known_pids, wants_processes)) = view.read_with(cx, |v, _| {
+            (
+                v.settings().disconnected.clone(),
+                v.known_pids(),
+                v.processes_open(),
+            )
+        }) else {
             return;
         };
-        let (home, path, taken) = (home.clone(), path.clone(), store.take());
+        let (home, path, taken, taken_meter) =
+            (home.clone(), path.clone(), store.take(), meter.take());
         let result = cx
             .background_spawn(async move {
                 let mut store = match taken {
@@ -130,21 +161,44 @@ async fn watch_sessions(home: PathBuf, view: WeakEntity<Jihwi>, cx: &mut AsyncAp
                     None => Store::open(&path)?,
                 };
                 let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
-                let mut batches = provider::scan(&home, with_orca, &skip)?;
+                let mut meter = taken_meter.or_else(|| Meter::new().ok());
+                let mut batches = if let Some(m) = meter.as_mut() {
+                    m.refresh();
+                    let procs = m.procs();
+                    provider::scan_with_procs(&home, with_orca, &skip, &procs)
+                } else {
+                    provider::scan(&home, with_orca, &skip)?
+                };
                 let vitals = transcript::vitals(&home, &mut batches);
                 for batch in batches {
                     store.record(&batch, now)?;
                 }
                 let facts = store.current()?;
-                anyhow::Ok((store, facts, vitals))
+                for fact in &facts {
+                    if let Fact::Node {
+                        address,
+                        pid: Some(pid),
+                        ..
+                    } = fact
+                    {
+                        known_pids.entry(*pid).or_insert_with(|| address.clone());
+                    }
+                }
+                let snapshot = meter
+                    .as_ref()
+                    .map(|m| m.snapshot(&known_pids, wants_processes))
+                    .unwrap_or_else(metrics::SystemSnapshot::default);
+                anyhow::Ok((store, meter, facts, vitals, snapshot))
             })
             .await;
         let updated = match result {
-            Ok((returned, facts, vitals)) => {
+            Ok((returned, returned_meter, facts, vitals, snapshot)) => {
                 store = Some(returned);
+                meter = returned_meter;
                 view.update(cx, |view, cx| {
                     view.vitals = vitals;
                     view.set_facts(facts, cx);
+                    view.set_metrics(snapshot, cx);
                 })
             }
             Err(e) => view.update(cx, |view, cx| {
@@ -154,7 +208,21 @@ async fn watch_sessions(home: PathBuf, view: WeakEntity<Jihwi>, cx: &mut AsyncAp
         if updated.is_err() {
             return;
         }
-        cx.background_executor().timer(REFRESH).await;
+        // 프로세스 목록을 막 열었으면 다음 주기를 기다리지 않고 바로 채운다.
+        let waited = Instant::now();
+        while waited.elapsed() < REFRESH {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let Ok(need_now) = view.read_with(cx, |v, _| {
+                v.processes_open() && v.metrics.processes.is_empty()
+            }) else {
+                return;
+            };
+            if need_now {
+                break;
+            }
+        }
     }
 }
 

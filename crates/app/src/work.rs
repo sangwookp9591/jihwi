@@ -16,6 +16,7 @@ use gpui::{
 use jihwi_core::{
     control::{self, Job},
     graph::Node,
+    metrics::{format_bytes, format_cpu, format_since},
     model::{Certainty, Fact, LinkKind},
     plan::{Assigned, Piece},
     planner,
@@ -206,6 +207,15 @@ pub(crate) enum Mode {
         list: Vec<Proof>,
         row: usize,
     },
+    /// PC 전체 프로세스의 CPU·메모리 목록을 본다.
+    Processes {
+        row: usize,
+        sort: crate::processes::ProcessSort,
+    },
+    /// 전체 세션을 관찰하는 감독 봇과 대화하거나 @세션으로 직접 지시한다.
+    Bot {
+        pick: usize,
+    },
     Check {
         address: String,
         cwd: PathBuf,
@@ -233,6 +243,8 @@ pub enum Purpose {
     Runs,
     Inbox,
     Proofs,
+    Processes,
+    Bot,
 }
 
 pub(crate) struct Works {
@@ -607,6 +619,8 @@ impl Jihwi {
             Mode::Runs => Purpose::Runs,
             Mode::Inbox => Purpose::Inbox,
             Mode::Proofs { .. } => Purpose::Proofs,
+            Mode::Processes { .. } => Purpose::Processes,
+            Mode::Bot { .. } => Purpose::Bot,
             Mode::Browse if self.detail != Detail::Open => Purpose::Find,
             Mode::Browse => match self.selected_work() {
                 Some(work) if !work.record.asks.is_empty() => Purpose::Answer,
@@ -774,6 +788,8 @@ impl Jihwi {
             Purpose::EditStep => self.edit_placeholder().into(),
             Purpose::EditCheck => "완료를 확인할 명령. 비우면 명령을 없앱니다".into(),
             Purpose::Proofs | Purpose::Runs => "↑↓ 고르기".into(),
+            Purpose::Processes => "프로세스 이름이나 PID로 찾기".into(),
+            Purpose::Bot => "감독 봇에게 질문, 또는 @세션명 메시지".into(),
             Purpose::Run if self.doubtful_row().is_some() => {
                 "⌘Y 받아들이기, tab 다시 맡기기".into()
             }
@@ -804,6 +820,8 @@ impl Jihwi {
             Purpose::Compose => self.draft(text, window, cx),
             Purpose::Folder => self.start(window, cx),
             Purpose::Answer | Purpose::Inbox | Purpose::Proofs => {}
+            Purpose::Processes => self.pick_process(window, cx),
+            Purpose::Bot => self.submit_bot(window, cx),
             Purpose::Run => self.enter_run(window, cx),
             Purpose::Runs => self.open_run(cx),
             Purpose::Instruct if text.is_empty() => {}
@@ -1225,6 +1243,34 @@ impl Jihwi {
         if -scroll.offset().y + px(60.0) >= scroll.max_offset().y {
             scroll.scroll_to_bottom();
         }
+    }
+
+    pub(crate) fn send_to_work(&mut self, address: &str, text: &str) -> bool {
+        let Some(key) = self
+            .works
+            .list
+            .iter()
+            .find(|w| w.record.address == address)
+            .map(|w| w.key)
+        else {
+            return false;
+        };
+        let settings = self.works.settings.clone();
+        if let Some(work) = self.works.by_key_mut(key) {
+            work.send(text, &settings);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn take_over_and_send(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.instruct(text, window, cx);
     }
 
     fn instruct(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1885,6 +1931,8 @@ impl Jihwi {
 
     pub fn close_all(&mut self) {
         self.stop_planning();
+        self.stop_diagnosis();
+        self.stop_bot();
         self.halt_all();
         for check in self.checks.values() {
             if let CheckState::Running(stop) = &check.state {
@@ -2012,24 +2060,24 @@ impl Jihwi {
                         .font_weight(FontWeight::MEDIUM)
                         .child(div().truncate().child(draft.prompt.replace('\n', " "))),
                 )
-                .child(
-                    row(theme, false)
-                        .map(|el| match draft.unfit {
-                            true => el.child(div().text_color(color(theme.attention)).child(UNFIT)),
-                            false => el
-                                .child(div().text_color(muted).child(model.provider.name()))
-                                .child(model.name.clone())
-                                .children(effort),
-                        })
-                        .children(draft.reason.clone().map(|reason| {
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(muted)
-                                .child(reason)
-                        })),
-                )
+                .child(row(theme, false).map(|el| {
+                    match draft.unfit {
+                        true => el.child(div().text_color(color(theme.attention)).child(UNFIT)),
+                        false => el
+                            .child(div().text_color(muted).child(model.provider.name()))
+                            .child(model.name.clone())
+                            .children(effort),
+                    }
+                }))
+                .children(draft.reason.clone().map(|reason| {
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(muted)
+                        .child(reason)
+                }))
                 .children(rows)
                 .when(draft.folders.is_empty(), |el| {
                     el.child(
@@ -2196,6 +2244,29 @@ impl Jihwi {
                             .child("컨텍스트")
                             .children(usage.percent().map(|p| gauge(p, 80.0, theme)))
                             .child(usage_text(usage))
+                    }))
+                    .children(self.metrics.sessions.get(&node.address).map(|m| {
+                        let extra = if m.process_count > 1 {
+                            format!(" (프로세스 {}개)", m.process_count)
+                        } else {
+                            String::new()
+                        };
+                        let since = if m.start_time > 0 || m.run_time > 0 {
+                            format!(" · {}", format_since(m.start_time, m.run_time))
+                        } else {
+                            String::new()
+                        };
+                        small()
+                            .text_color(color(if m.high() {
+                                theme.attention
+                            } else {
+                                theme.muted
+                            }))
+                            .child(format!(
+                                "CPU {} · 메모리 {}{extra}{since}",
+                                format_cpu(m.cpu_percent),
+                                format_bytes(m.memory_bytes)
+                            ))
                     }))
                     .children(
                         node.cwd

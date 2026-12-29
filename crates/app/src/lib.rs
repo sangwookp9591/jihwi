@@ -1,7 +1,9 @@
+mod bot;
 pub mod command;
 pub mod icons;
 pub mod input;
 pub mod plan;
+mod processes;
 pub mod progress;
 mod proofs;
 pub mod run;

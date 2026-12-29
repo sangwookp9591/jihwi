@@ -26,6 +26,16 @@ use crate::{
 /// `skip`에 든 프로바이더는 부르지 않는다.
 pub fn scan(home: &Path, with_orca: bool, skip: &[Provider]) -> Result<Vec<Batch>> {
     let procs = process::processes()?;
+    Ok(scan_with_procs(home, with_orca, skip, &procs))
+}
+
+/// 이미 읽어 둔 프로세스 목록을 재사용해 세션을 수집한다.
+pub fn scan_with_procs(
+    home: &Path,
+    with_orca: bool,
+    skip: &[Provider],
+    procs: &process::Procs,
+) -> Vec<Batch> {
     let mut profiles: BTreeSet<PathBuf> = procs
         .values()
         .filter_map(|p| p.env.get("CLAUDE_CONFIG_DIR"))
@@ -47,11 +57,11 @@ pub fn scan(home: &Path, with_orca: bool, skip: &[Provider]) -> Result<Vec<Batch
         if !skip.contains(&Provider::Codex) {
             handles.push((
                 "codex".into(),
-                s.spawn(|| codex::sessions(&home.join(".codex"), &procs)),
+                s.spawn(|| codex::sessions(&home.join(".codex"), procs)),
             ));
         }
         if !skip.contains(&Provider::Agy) {
-            handles.push(("agy".into(), s.spawn(|| agy::sessions(home, &procs))));
+            handles.push(("agy".into(), s.spawn(|| agy::sessions(home, procs))));
         }
         let orca = s.spawn(move || if with_orca { orca::scan() } else { Vec::new() });
         let mut batches: Vec<_> = handles
@@ -65,14 +75,14 @@ pub fn scan(home: &Path, with_orca: bool, skip: &[Provider]) -> Result<Vec<Batch
         batches
     });
     for facts in batches.iter_mut().filter_map(|b| b.facts.as_mut().ok()) {
-        process::drop_internal(&procs, facts);
+        process::drop_internal(procs, facts);
     }
     let sessions = sessions_by_pid(&batches);
     batches.push(Batch {
         source: "processes".into(),
-        facts: Ok(process::process_links(&procs, &sessions)),
+        facts: Ok(process::process_links(procs, &sessions)),
     });
-    Ok(batches)
+    batches
 }
 
 /// 구독별 남은 한도. 세션보다 느리고 드물게 바뀌므로 따로 읽는다.

@@ -32,23 +32,14 @@ impl Proc {
 
 pub type Procs = HashMap<u32, Proc>;
 
-pub(crate) fn processes() -> Result<Procs> {
-    let mut system = System::new().context("프로세스 목록을 읽을 수 없음")?;
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_environ(UpdateKind::Always)
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
-    );
+pub(crate) fn extract_procs(system: &System) -> Procs {
     const KEEP: [&str; 4] = [
         "CLAUDE_CONFIG_DIR",
         "ORCA_TERMINAL_HANDLE",
         "ORCA_AGENT_SESSION_ID",
         INTERNAL,
     ];
-    Ok(system
+    system
         .processes()
         .iter()
         .map(|(pid, p)| {
@@ -76,7 +67,20 @@ pub(crate) fn processes() -> Result<Procs> {
                 },
             )
         })
-        .collect())
+        .collect()
+}
+
+pub(crate) fn processes() -> Result<Procs> {
+    let mut system = System::new().context("프로세스 목록을 읽을 수 없음")?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_environ(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
+    );
+    Ok(extract_procs(&system))
 }
 
 /// 프로세스 계보로 부모 세션을 찾고, Orca 주소를 세션에 연결한다.
