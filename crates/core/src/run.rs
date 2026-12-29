@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -312,21 +312,48 @@ impl Run {
         last.filter_map(|i| self.parts[i].commit.clone()).collect()
     }
 
-    /// 시작할 수 있는 단계를 자리에 앉힌다.
-    pub fn start_ready(&mut self) -> Vec<Action> {
+    /// 단계 하나가 쓰는 세션 수
+    fn size(&self, part: usize) -> usize {
+        if self.debates(part) { DEBATERS } else { 1 }
+    }
+
+    /// 지금 도는 단계가 쓰는 세션 수
+    pub fn sessions(&self) -> usize {
+        let parts = 0..self.parts.len();
+        let active = parts.filter(|&i| self.parts[i].phase.active());
+        active.map(|i| self.size(i)).sum()
+    }
+
+    /// 이 작업만 보면 지금 시작해도 되는 단계
+    fn ready(&self) -> Option<usize> {
+        let active = self.parts.iter().filter(|p| p.phase.active()).count();
+        if self.halted || active >= self.together() {
+            return None;
+        }
+        (0..self.parts.len()).find(|&i| {
+            self.parts[i].phase == Phase::Waiting
+                && self.plan.steps[i]
+                    .after
+                    .iter()
+                    .all(|&a| self.parts[a].phase.done())
+        })
+    }
+
+    /// 시작할 단계가 있는데 전체 세션 수에 막혀 기다리는지
+    pub fn waits_for_room(&self) -> bool {
+        self.ready().is_some()
+    }
+
+    /// 시작할 수 있는 단계를 자리에 앉힌다. `elsewhere`는 다른 작업이 쓰는 세션 수이고,
+    /// 모두 더해 `limit`를 넘기지 않는다.
+    pub fn start_ready(&mut self, limit: usize, elsewhere: usize) -> Vec<Action> {
         let mut actions = Vec::new();
-        while !self.halted {
-            let active = self.parts.iter().filter(|p| p.phase.active()).count();
-            let ready = (0..self.parts.len()).find(|&i| {
-                self.parts[i].phase == Phase::Waiting
-                    && self.plan.steps[i]
-                        .after
-                        .iter()
-                        .all(|&a| self.parts[a].phase.done())
-            });
-            let Some(part) = ready.filter(|_| active < self.together()) else {
+        while let Some(part) = self.ready() {
+            let used = elsewhere + self.sessions();
+            // 아무것도 돌지 않으면 상한보다 큰 토론도 시작한다. 막으면 끝없이 기다린다.
+            if used > 0 && used + self.size(part) > limit {
                 break;
-            };
+            }
             let seat = self.take_seat(part);
             self.seats[seat].busy = Some(part);
             self.parts[part].seat = Some(seat);
@@ -1155,20 +1182,17 @@ impl Journal {
         Ok(())
     }
 
-    /// 끝맺지 않은 가장 최근 작업
-    pub fn last(&self) -> Result<Option<Run>> {
-        let state: Option<String> = self
-            .db
-            .query_row(
-                "SELECT state FROM runs ORDER BY rowid DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let run: Option<Run> = state
-            .map(|s| serde_json::from_str(&s))
-            .transpose()
-            .context("저장된 작업을 해석할 수 없음")?;
-        Ok(run.map(Run::restore))
+    /// 끝맺지 않은 작업. 먼저 시작한 것부터이고, 해석하지 못한 것은 수만 센다.
+    pub fn open_runs(&self) -> Result<(Vec<Run>, usize)> {
+        let mut query = self.db.prepare("SELECT state FROM runs ORDER BY rowid")?;
+        let states = query.query_map([], |r| r.get::<_, String>(0))?;
+        let (mut runs, mut broken) = (Vec::new(), 0);
+        for state in states {
+            match serde_json::from_str::<Run>(&state?) {
+                Ok(run) => runs.push(run.restore()),
+                Err(_) => broken += 1,
+            }
+        }
+        Ok((runs, broken))
     }
 }

@@ -37,7 +37,7 @@ pub(crate) struct Planned {
     pub plan: Plan,
     /// 취소하면 돌아갈 새 작업 화면
     draft: Draft,
-    cwd: PathBuf,
+    pub cwd: PathBuf,
     /// 0은 패턴, 그 뒤는 단계
     row: usize,
     pub editing: Option<Field>,
@@ -333,8 +333,7 @@ impl Jihwi {
         };
         let plan = &planned.plan;
         if plan.pattern != Pattern::Alone {
-            let (plan, cwd) = (plan.clone(), planned.cwd.clone());
-            self.begin_run(plan, cwd, window, cx);
+            self.begin_run(window, cx);
             return;
         }
         let Some(assigned) = plan.hardest().assigned.clone() else {

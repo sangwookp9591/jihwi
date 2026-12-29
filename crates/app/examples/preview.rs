@@ -461,6 +461,17 @@ fn trust(
     shot(cx, "doubt")?;
     press(cx, Box::new(Proofs))?;
     shot(cx, "proofs")?;
+    press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(NewWork))?;
+    window.update(cx, |view, window, cx| {
+        view.type_text("환불 내역을 CSV로 내려받게 해줘", window, cx)
+    })?;
+    press(cx, Box::new(Open))?;
+    press(cx, Box::new(PlanWork))?;
+    press(cx, Box::new(Open))?;
+    shot(cx, "run-second")?;
+    press(cx, Box::new(Dismiss))?;
+    shot(cx, "runs")?;
     std::fs::remove_dir_all(&home)?;
 
     let mut facts = sample();

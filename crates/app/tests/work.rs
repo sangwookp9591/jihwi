@@ -695,7 +695,7 @@ async fn default_model_and_disconnect_apply_to_new_work(cx: &mut TestAppContext)
     app.view.read_with(&app.cx, |v, _| {
         assert!(v.node("codex:ext").is_some());
     });
-    app.keys("escape escape cmd-, down down down down down right");
+    app.keys("escape escape cmd-, down down down down down down right");
     app.view.read_with(&app.cx, |v, _| {
         assert!(v.node("codex:ext").is_none(), "해제한 구독의 세션은 숨긴다");
     });
@@ -917,7 +917,7 @@ async fn cleanup_hides_sessions_inside_another_app(cx: &mut TestAppContext) {
     assert_eq!(app.jobs(), [end]);
     // 설정에서 다시 보이게 한다.
     app.keys("cmd-,");
-    app.keys("down down down down down down down right");
+    app.keys("down down down down down down down down right");
     assert!(app.hidden().is_empty());
 }
 
@@ -1443,4 +1443,181 @@ async fn short_turn_between_two_looks_is_checked_again(cx: &mut TestAppContext) 
     look(&mut app, "u2");
     assert_eq!(app.log.lock().unwrap().checks.len(), 2);
     assert_eq!(app.progress("claude:out"), Progress::Failed);
+}
+
+impl App {
+    /// 앞의 작업을 그대로 두고 하나 더 시작한다.
+    fn run_another(&mut self, pieces: Vec<Piece>) {
+        self.keys("escape escape");
+        assert_eq!(self.purpose(), Purpose::Find);
+        self.split(pieces);
+        self.keys("enter");
+    }
+
+    /// 보고 있는 작업을 합친다. 바뀐 양을 읽은 뒤에 확인창이 뜨므로 키를 나눠 누른다.
+    fn merge(&mut self) {
+        self.keys("enter");
+        assert_eq!(self.purpose(), Purpose::Confirm);
+        self.keys("enter");
+        self.wait(200);
+    }
+
+    /// 작업마다 단계의 상태. 먼저 시작한 작업부터
+    fn all_phases(&self) -> Vec<Vec<Phase>> {
+        self.view.read_with(&self.cx, |v, _| {
+            v.all_runs()
+                .map(|r| r.parts.iter().map(|p| p.phase.clone()).collect())
+                .collect()
+        })
+    }
+
+    /// 설정 화면에서 동시 세션 상한을 바꾼다.
+    fn turn_sessions(&mut self, keys: &str) {
+        self.keys("cmd-, down down down down");
+        self.keys(keys);
+        self.keys("escape");
+    }
+}
+
+#[gpui::test]
+async fn runs_in_one_repo_do_not_touch_each_other(cx: &mut TestAppContext) {
+    let repo = Repo::new("two");
+    let mut app = App::open(cx).await;
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[1], "b")]);
+    app.run_another(vec![piece("다", &[], "c"), piece("라", &[1], "d")]);
+    assert!(app.warning().contains("같은 저장소"), "{}", app.warning());
+    assert_eq!(app.started(), 2);
+    app.calls();
+
+    // 자리 번호는 같지만 답은 자기 작업에만 간다.
+    app.work_and_answer(1, "c.txt");
+    assert_eq!(app.all_phases()[0], [Phase::Running, Phase::Waiting]);
+    assert_eq!(app.all_phases()[1], [Phase::Unchecked, Phase::Running]);
+
+    // 지금 보는 두 번째 작업만 멈춘다.
+    app.keys("cmd-.");
+    assert_eq!(app.calls(), ["1 close", "2 close"]);
+    assert_eq!(app.all_phases()[0][0], Phase::Running);
+    assert_eq!(app.all_phases()[1][1], Phase::Stopped);
+    app.keys("enter");
+    app.work_and_answer(3, "d.txt");
+    app.work_and_answer(0, "a.txt");
+    app.work_and_answer(4, "b.txt");
+    assert!(app.all_phases().iter().flatten().all(Phase::done));
+
+    // 목록에서 하나씩 골라 차례로 합친다.
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Runs, "여럿이면 목록으로 돌아간다");
+    app.keys("up enter");
+    app.merge();
+    assert!(repo.top().join("a.txt").exists() && !repo.top().join("c.txt").exists());
+    assert_eq!(app.all_phases().len(), 1);
+    app.keys("cmd-p");
+    assert_eq!(app.purpose(), Purpose::Run, "하나면 바로 연다");
+    app.merge();
+    for file in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        assert!(repo.top().join(file).exists(), "{file}");
+    }
+    assert!(app.all_phases().is_empty());
+    assert_eq!(repo.git(&["worktree", "list"]).lines().count(), 1);
+}
+
+#[gpui::test]
+async fn a_conflicting_run_waits_without_touching_the_folder(cx: &mut TestAppContext) {
+    let repo = Repo::new("clash");
+    let mut app = App::open(cx).await;
+    let write = |app: &mut App, session: usize, text: &str| {
+        let cwd = app.log.lock().unwrap().specs[session].cwd.clone();
+        std::fs::write(cwd.join("mine.txt"), text).unwrap();
+        app.answer(session);
+    };
+    let two = || vec![piece("가", &[], "mine.txt"), piece("나", &[1], "mine.txt")];
+    app.run_in(&repo, two());
+    app.run_another(two());
+    write(&mut app, 0, "첫째");
+    app.answer(2);
+    write(&mut app, 1, "둘째");
+    app.answer(3);
+    app.keys("escape up enter");
+    app.merge();
+    app.keys("cmd-p");
+    app.merge();
+    assert!(app.warning().contains("충돌"), "{}", app.warning());
+    let text = std::fs::read_to_string(repo.top().join("mine.txt")).unwrap();
+    assert_eq!(text, "첫째");
+    assert_eq!(repo.git(&["status", "--porcelain"]), "");
+    assert_eq!(app.all_phases().len(), 1, "버리거나 고칠 수 있게 남는다");
+}
+
+#[gpui::test]
+async fn sessions_are_limited_across_runs(cx: &mut TestAppContext) {
+    let repo = Repo::new("limit");
+    let mut app = App::open(cx).await;
+    app.turn_sessions("left left left");
+    let limit = app.view.read_with(&app.cx, |v, _| v.settings().sessions);
+    assert_eq!(limit, 3);
+    let two = || vec![piece("가", &[], "a"), piece("나", &[], "b")];
+    app.run_in(&repo, two());
+    app.run_another(two());
+    assert_eq!(app.started(), 3);
+    assert_eq!(app.all_phases()[1][..2], [Phase::Running, Phase::Waiting]);
+
+    app.answer(0);
+    assert_eq!(app.started(), 4, "자리가 나면 기다리던 작업이 이어 간다");
+    app.answer(1);
+    assert_eq!(
+        app.all_phases()[0][2],
+        Phase::Running,
+        "먼저 시작한 작업이 먼저"
+    );
+    assert_eq!(app.started(), 5);
+
+    app.run_another(two());
+    assert_eq!(app.started(), 5);
+    app.keys("escape escape");
+    app.turn_sessions("right");
+    assert_eq!(app.started(), 6, "상한을 늘리면 바로 시작한다");
+    app.keys("cmd-p up up up enter cmd-.");
+    assert_eq!(app.started(), 7, "멈춘 작업의 자리를 다른 작업이 쓴다");
+}
+
+#[gpui::test]
+async fn every_run_waits_for_a_person_after_a_restart(cx: &mut TestAppContext) {
+    let repo = Repo::new("restarts");
+    let mut app = App::open(cx).await;
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[1], "b")]);
+    app.run_another(vec![piece("다", &[], "c"), piece("라", &[1], "d")]);
+    app.view.update(&mut app.cx, |v, _| v.close_all());
+    app.load_runs(&repo);
+    assert!(app.warning().contains("2개"), "{}", app.warning());
+    assert!(app.all_phases().iter().all(|r| r[0] == Phase::Stopped));
+    app.keys("escape escape cmd-p");
+    assert_eq!(app.purpose(), Purpose::Runs);
+    app.keys("down enter enter");
+    assert_eq!(app.started(), 3, "고른 작업만 이어 한다");
+    assert_eq!(app.all_phases()[0][0], Phase::Stopped);
+}
+
+#[gpui::test]
+async fn a_folder_without_git_takes_one_run_at_a_time(cx: &mut TestAppContext) {
+    let folder = std::env::temp_dir().join(format!("jihwi-plain-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("안쪽")).unwrap();
+    let place = |cwd: std::path::PathBuf| {
+        let mut fact = external("codex:ext", 77);
+        if let Fact::Node { cwd: c, .. } = &mut fact {
+            *c = Some(cwd.display().to_string());
+        }
+        vec![fact]
+    };
+    let mut app = App::open(cx).await;
+    app.see(place(folder.clone()));
+    app.split(vec![piece("가", &[], "a"), piece("나", &[1], "b")]);
+    app.keys("enter");
+    assert_eq!(app.all_phases().len(), 1);
+    app.see(place(folder.join("안쪽")));
+    app.run_another(vec![piece("다", &[], "c"), piece("라", &[1], "d")]);
+    assert!(app.warning().contains("한 작업씩만"), "{}", app.warning());
+    assert_eq!(app.all_phases().len(), 1);
+    assert_eq!(app.purpose(), Purpose::Plan, "계획을 잃지 않는다");
+    std::fs::remove_dir_all(&folder).unwrap();
 }

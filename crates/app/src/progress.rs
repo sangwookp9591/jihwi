@@ -79,9 +79,9 @@ impl Jihwi {
 
     /// 그 세션이 맡은 단계의 판정. 사람을 기다리는 단계가 하나라도 있으면 그것을 따른다.
     fn verdict(&self, address: &str) -> Option<&Phase> {
-        let (seat, _) = self.works.seat_of(address)?;
-        let parts = self.run_now()?.parts.iter();
-        let mine = || parts.clone().filter(|p| p.seat == Some(seat));
+        let place = self.works.seat_of(address)?;
+        let parts = self.run_of(place)?.parts.iter();
+        let mine = || parts.clone().filter(|p| p.seat == Some(place.seat));
         let doubtful = mine().find(|p| matches!(p.phase, Phase::Doubtful(_)));
         doubtful.or_else(|| mine().next_back()).map(|p| &p.phase)
     }

@@ -175,8 +175,8 @@ impl Jihwi {
     /// 밖에서 본 세션과 직접 띄운 세션을 합쳐 다시 배치한다.
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         let mut own = self.works.facts();
-        own.extend(self.runs.links(|seat, who| {
-            let work = self.works.seated((seat, who))?;
+        own.extend(self.runs.links(|place| {
+            let work = self.works.seated(place)?;
             Some(work.record.address.clone())
         }));
         let keys: Vec<String> = own.iter().map(Fact::key).collect();
@@ -432,6 +432,15 @@ impl Jihwi {
             }
             return;
         }
+        if self.purpose() == Purpose::Runs {
+            match step {
+                Step::Up => self.step_runs(-1),
+                Step::Down => self.step_runs(1),
+                Step::Left | Step::Right => {}
+            }
+            cx.notify();
+            return;
+        }
         if self.purpose() == Purpose::Inbox {
             match step {
                 Step::Up => self.step_inbox(-1),
@@ -512,6 +521,8 @@ impl Jihwi {
             self.clear_input(window, cx);
         } else if self.leave_draft(window, cx) {
             // 적은 글을 고칠 수 있는 화면으로 돌아갔다.
+        } else if self.leave_run() {
+            // 작업 목록으로 돌아갔다.
         } else if !self.browsing() {
             self.works.mode = Mode::Browse;
         } else if self.detail == Detail::Open {
@@ -1192,6 +1203,7 @@ impl Jihwi {
             Purpose::EditStep => return vec![enter("고치기"), close],
             Purpose::Plan => return self.plan_hints(),
             Purpose::Run => return self.run_hints(),
+            Purpose::Runs => return self.runs_hints(),
             Purpose::Inbox => {
                 let allow: Option<ActionOf> = Some(|| Box::new(Approve));
                 let deny: Option<ActionOf> = Some(|| Box::new(Deny));
@@ -1402,6 +1414,7 @@ impl Render for Jihwi {
             .children(self.render_draft(theme, cx))
             .children(self.render_plan(theme, cx))
             .children(self.render_run(theme, cx))
+            .children(self.render_runs(theme, cx))
             .children(self.render_inbox(theme, cx))
             .children(self.render_proofs(theme, cx))
             .children(self.render_confirm(theme))

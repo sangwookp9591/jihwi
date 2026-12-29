@@ -8,8 +8,8 @@
 - 리뷰에서 나온 낮은 등급 문제 7건을 고쳤다. 바뀐 동작은 아래 "고친 문제"에 있다.
 - 작업판(codex)과 토론(세 구독)도 실제 CLI로 끝까지 돌렸다. 토론에서 Codex가 파일을 읽지 못하던 문제를 찾아 고쳤다.
 - `scripts/bundle.sh --install`로 `/Applications/Jihwi.app`을 만들어 Dock에서 켤 수 있다.
-- 나눈 작업을 동시에 여러 개 실행하는 기능은 [설계](MULTIRUN.md)만 있다. 그 문서의 "정할 것"을 사용자가 답하면 시작한다.
-- 테스트 176개, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
+- 나눈 작업을 동시에 여러 개 실행할 수 있다. 전체 세션 상한은 설정에서 바꾼다. 실제 CLI로 같은 저장소의 두 작업과 충돌까지 확인했다.
+- 테스트 183개, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
 - 실제 claude, codex, agy로 나눈 작업을 실행하고 합치는 것까지 확인했다. Claude가 만들고 agy가 검토하는 `mixed`도 한 번 통과했다.
 
 ## 먼저 읽을 것
@@ -79,6 +79,7 @@ CLI를 부르는 부분을 바꿨으면 실제 CLI로 돌린다. 구독 사용�
 
 ```sh
 cargo run -p jihwi-app --example run -- <claude|codex|agy|mixed|all> <빈 폴더> [split|board|debate]
+cargo run -p jihwi-app --example pair -- <빈 폴더>
 cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴더>
 ```
 
@@ -87,6 +88,8 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 주의할 점:
 
 - `preview`가 끝에 찍는 프레임 시간은 컴퓨터가 바쁘면 몇 배로 늘어난다. 한가할 때 중앙값은 4.86ms였다. 느려진 것 같으면 이전 빌드와 번갈아 잰다.
+- 앱 테스트에서 합치기는 `enter`를 두 번에 나눠 누른다. 한 번에 보내면 확인창이 뜨기 전에 눌려 가끔 실패한다.
+- 옛 소스와 견줄 때는 `target`을 따로 쓴다. 같은 폴더를 쓰면 옛 코드로 빌드된 결과가 남는다.
 - 앱 테스트에서 시계를 오래 돌릴 때는 `set_reduce_motion(true)`를 켠다. 켜지 않으면 작업 중 불빛의 타이머 때문에 수십 초가 걸린다.
 - 앱을 끄면 앱이 띄운 세션도 끝난다. 다시 켜기 전에 도는 세션이 있는지 본다.
 
@@ -119,4 +122,4 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 
 사용자가 하기로 정하지 않았다. 시작하기 전에 묻는다.
 
-- 나눈 작업을 동시에 여러 개 실행하기. 지금은 하나만 된다. 설계는 [MULTIRUN.md](MULTIRUN.md)에 있다
+- 합치다 충돌한 작업을 새 세션에 맡겨 풀기. 작업을 여럿 돌리면 충돌이 더 자주 난다

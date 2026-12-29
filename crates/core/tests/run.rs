@@ -141,12 +141,12 @@ impl<'a> World<'a> {
 
     /// 더 할 일이 없을 때까지 돌린다. 끝없이 돌면 실패한다.
     fn go(&mut self) {
-        let mut actions = self.run.start_ready();
+        let mut actions = self.run.start_ready(usize::MAX, 0);
         for _ in 0..500 {
             let active = self.run.parts.iter().filter(|p| p.phase.active()).count();
             self.most = self.most.max(active);
             if actions.is_empty() {
-                actions = self.run.start_ready();
+                actions = self.run.start_ready(usize::MAX, 0);
             }
             if actions.is_empty() {
                 return;
@@ -455,7 +455,7 @@ fn a_silent_session_does_not_hold_the_others_and_can_be_halted() {
             .is_empty()
     );
     assert!(
-        world.run.start_ready().is_empty(),
+        world.run.start_ready(usize::MAX, 0).is_empty(),
         "멈춘 뒤에는 시작하지 않는다"
     );
     quiet.store(false, Ordering::Relaxed);
@@ -547,14 +547,14 @@ fn remaining_steps_can_change_pattern() {
     let top = repo(&folder);
     let steps = plan((0..3).map(|i| piece(&format!("p{i}"), &[], "")).collect());
     let mut world = World::new(steps, &top, |_| None);
-    let first = world.run.start_ready();
+    let first = world.run.start_ready(usize::MAX, 0);
     assert_eq!(first.len(), 3);
     while world.run.plan.pattern != Pattern::Sequence {
         world.run.turn_pattern(1);
     }
     assert_eq!(world.run.together(), 1);
     assert!(
-        world.run.start_ready().is_empty(),
+        world.run.start_ready(usize::MAX, 0).is_empty(),
         "도는 단계가 끝나길 기다린다"
     );
     assert!(world.run.active(), "도는 단계는 그대로 둔다");
@@ -600,7 +600,7 @@ fn a_run_survives_a_sudden_exit() {
     Journal::open(&file).unwrap().save(&world.run).unwrap();
 
     let journal = Journal::open(&file).unwrap();
-    let run = journal.last().unwrap().unwrap();
+    let run = journal.open_runs().unwrap().0.remove(0);
     assert_eq!(run.parts[0].phase, Phase::Unchecked);
     assert_eq!(run.parts[1].phase, Phase::Stopped);
     let mut again = World::new(run.plan.clone(), &top, |turn| {
@@ -615,7 +615,7 @@ fn a_run_survives_a_sudden_exit() {
     again.go();
     assert!(again.run.done());
     journal.close("r1").unwrap();
-    assert!(journal.last().unwrap().is_none());
+    assert!(journal.open_runs().unwrap().0.is_empty());
 }
 
 #[test]
@@ -841,4 +841,53 @@ fn proofs_outlive_the_run_and_can_be_erased() {
     assert_eq!(journal.proofs(10).unwrap().len(), 1, "오래된 것은 지운다");
     journal.forget_proofs().unwrap();
     assert!(journal.proofs(10).unwrap().is_empty());
+}
+
+#[test]
+fn all_runs_together_stay_under_the_limit() {
+    let folder = folder();
+    let top = repo(&folder);
+    let steps = plan((0..3).map(|i| piece(&format!("p{i}"), &[], "")).collect());
+    let mut world = World::new(steps, &top, |_| None);
+    let run = &mut world.run;
+    assert!(run.start_ready(3, 3).is_empty(), "다른 작업이 다 쓴다");
+    assert!(run.waits_for_room());
+    assert_eq!(run.start_ready(3, 1).len(), 2);
+    assert_eq!((run.sessions(), run.waits_for_room()), (2, true));
+    assert_eq!(run.start_ready(4, 1).len(), 1);
+    assert!(!run.waits_for_room());
+
+    let mut compare = piece("고르기", &[], "");
+    compare.compare = true;
+    let mut world = World::new(plan(vec![compare]), &top, |_| None);
+    let run = &mut world.run;
+    assert!(run.start_ready(4, 2).is_empty(), "토론은 세션 셋으로 센다");
+    assert_eq!(
+        run.start_ready(2, 0).len(),
+        1,
+        "아무것도 돌지 않으면 상한보다 커도 시작한다"
+    );
+    assert_eq!(run.sessions(), DEBATERS);
+}
+
+#[test]
+fn every_open_run_is_restored_even_if_one_is_broken() {
+    let folder = folder();
+    let top = repo(&folder);
+    let file = folder.0.join("runs.sqlite");
+    let journal = Journal::open(&file).unwrap();
+    for id in ["1", "2", "3"] {
+        let steps = plan(vec![piece("a", &[], "")]);
+        let mut run = Run::new(id.into(), steps, top.clone(), Repo::find(&top));
+        run.start_ready(usize::MAX, 0);
+        journal.save(&run).unwrap();
+    }
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute("UPDATE runs SET state = '{' WHERE id = '2'", [])
+        .unwrap();
+    let (runs, broken) = journal.open_runs().unwrap();
+    let ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!((ids, broken), (vec!["1", "3"], 1));
+    assert!(runs.iter().all(|r| r.halted && !r.active()));
 }

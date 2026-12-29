@@ -1,7 +1,7 @@
 //! 여러 세션이 나눠 하는 작업을 실행하고 보여주는 화면. 무엇을 할지는 `core::run`이 정한다.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -18,7 +18,7 @@ use gpui::{
 use jihwi_core::{
     budget::BudgetState,
     model::{Certainty, Fact, LinkKind},
-    plan::{Pattern, Plan},
+    plan::Pattern,
     run::{Action, Journal, MAX_ATTEMPTS, Phase, Proof, Run},
     session::{Line, Provider, Spec},
     verify::Outcome,
@@ -45,32 +45,94 @@ pub(crate) enum End {
     Discard,
 }
 
-#[derive(Default)]
-pub(crate) struct Runs {
-    pub now: Option<Run>,
-    journal: Option<Journal>,
-    /// worktree를 만들 폴더
-    grounds: PathBuf,
+/// 세션이 맡은 자리. 자리 번호는 작업마다 0부터 센다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub run: String,
+    pub seat: usize,
+    /// 토론 순번. 보통은 0이다.
+    pub who: usize,
+}
+
+/// 끝맺지 않은 작업 하나와 그 작업이 뒤에서 하는 일
+struct Live {
+    run: Run,
     /// 확인 중인 세션의 주소와 단계
     checking: HashMap<String, usize>,
-    /// 시작하거나 끝맺는 중
-    busy: bool,
-    /// 뒤에서 도는 git 명령의 수
+    /// 뒤에서 도는 git 명령과 검토의 수
     pending: usize,
     /// 도는 검토를 멈추는 표시
     reviews: Vec<Arc<AtomicBool>>,
     row: usize,
+}
+
+impl Live {
+    fn new(run: Run) -> Self {
+        Self {
+            run,
+            checking: HashMap::new(),
+            pending: 0,
+            reviews: Vec::new(),
+            row: 0,
+        }
+    }
+
+    fn place(&self, seat: usize, who: usize) -> Place {
+        Place {
+            run: self.run.id.clone(),
+            seat,
+            who,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Runs {
+    /// 먼저 시작한 것부터
+    list: Vec<Live>,
+    /// 작업 화면에 보이거나 목록에서 고른 작업
+    shown: Option<String>,
+    journal: Option<Journal>,
+    /// worktree를 만들 폴더
+    grounds: PathBuf,
+    /// 시작하거나 끝맺는 중. 같은 저장소에 둘이 함께 합치지 않게 전체에서 하나만 한다.
+    busy: bool,
     pub scroll: ScrollHandle,
 }
 
 impl Runs {
+    fn get(&self, id: &str) -> Option<&Live> {
+        self.list.iter().find(|l| l.run.id == id)
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut Live> {
+        self.list.iter_mut().find(|l| l.run.id == id)
+    }
+
+    fn now(&self) -> Option<&Live> {
+        let shown = self.shown.as_ref().and_then(|id| self.get(id));
+        shown.or(self.list.first())
+    }
+
+    fn now_mut(&mut self) -> Option<&mut Live> {
+        let id = self.now()?.run.id.clone();
+        self.get_mut(&id)
+    }
+
+    /// 목록에 보이는 순서. 사람이 봐야 하는 작업을 앞에 놓는다.
+    fn order(&self) -> Vec<&Live> {
+        let mut order: Vec<&Live> = self.list.iter().collect();
+        order.sort_by_key(|l| !summary(&l.run).1);
+        order
+    }
+
     fn folder(&self, id: &str) -> PathBuf {
         self.grounds.join(id)
     }
 
     /// 나눈 작업의 단계를 확인하는 중인지
     pub fn checks(&self, address: &str) -> bool {
-        self.checking.contains_key(address)
+        self.list.iter().any(|l| l.checking.contains_key(address))
     }
 
     pub fn proofs(&self, limit: usize) -> Result<Vec<Proof>> {
@@ -87,22 +149,23 @@ impl Runs {
     }
 
     /// 세션 사이의 순서와 토론을 그래프의 선으로 보여준다.
-    pub fn links(&self, address: impl Fn(usize, usize) -> Option<String>) -> Vec<Fact> {
-        let Some(run) = &self.now else {
-            return Vec::new();
-        };
+    pub fn links(&self, find: impl Fn(&Place) -> Option<String>) -> Vec<Fact> {
         let mut pairs = Vec::new();
-        for (at, part) in run.parts.iter().enumerate() {
-            let Some(seat) = part.seat else {
-                continue;
-            };
-            let to = address(seat, 0);
-            for who in 1..jihwi_core::plan::DEBATERS {
-                pairs.push((address(seat, who), to.clone(), "의견을 모음"));
-            }
-            for &before in &run.plan.steps[at].after {
-                let from = run.parts[before].seat.and_then(|s| address(s, 0));
-                pairs.push((from, to.clone(), "앞 단계의 결과를 넘김"));
+        for live in &self.list {
+            let run = &live.run;
+            let address = |seat, who| find(&live.place(seat, who));
+            for (at, part) in run.parts.iter().enumerate() {
+                let Some(seat) = part.seat else {
+                    continue;
+                };
+                let to = address(seat, 0);
+                for who in 1..jihwi_core::plan::DEBATERS {
+                    pairs.push((address(seat, who), to.clone(), "의견을 모음"));
+                }
+                for &before in &run.plan.steps[at].after {
+                    let from = run.parts[before].seat.and_then(|s| address(s, 0));
+                    pairs.push((from, to.clone(), "앞 단계의 결과를 넘김"));
+                }
             }
         }
         let mut links: Vec<Fact> = Vec::new();
@@ -163,55 +226,111 @@ impl Jihwi {
     pub fn load_runs(&mut self, file: &Path, grounds: PathBuf) {
         self.runs.grounds = grounds;
         let loaded = Journal::open(file).and_then(|journal| {
-            let last = journal.last();
+            let runs = journal.open_runs();
             self.runs.journal = Some(journal);
-            last
+            runs
         });
-        match loaded {
-            Ok(Some(run)) => {
-                self.works.warning = Some(format!(
-                    "끝맺지 않은 작업이 있음: {}. ⌘P로 보기",
-                    title(&run.plan.task)
-                ));
-                self.runs.now = Some(run);
+        let (runs, broken) = match loaded {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                self.works.warning = Some(format!("{e:#}"));
+                return;
             }
-            Ok(None) => {}
-            Err(e) => self.works.warning = Some(format!("{e:#}")),
+        };
+        let mut notes = match &runs[..] {
+            [] => Vec::new(),
+            [run] => vec![format!(
+                "끝맺지 않은 작업이 있음: {}. ⌘P로 보기",
+                title(&run.plan.task)
+            )],
+            runs => vec![format!(
+                "끝맺지 않은 작업이 {}개 있음. ⌘P로 보기",
+                runs.len()
+            )],
+        };
+        if broken > 0 {
+            notes.push(format!("저장된 작업 {broken}개를 해석할 수 없음"));
         }
+        if !notes.is_empty() {
+            self.works.warning = Some(notes.join(". "));
+        }
+        self.runs.list = runs.into_iter().map(Live::new).collect();
+        self.runs.shown = None;
     }
 
+    /// 지금 보거나 고른 작업
     pub fn run_now(&self) -> Option<&Run> {
-        self.runs.now.as_ref()
+        self.runs.now().map(|l| &l.run)
+    }
+
+    /// 끝맺지 않은 모든 작업. 먼저 시작한 것부터
+    pub fn all_runs(&self) -> impl Iterator<Item = &Run> {
+        self.runs.list.iter().map(|l| &l.run)
+    }
+
+    pub(crate) fn run_of(&self, place: &Place) -> Option<&Run> {
+        self.runs.get(&place.run).map(|l| &l.run)
     }
 
     pub(crate) fn has_run(&self) -> bool {
-        self.runs.now.is_some()
+        !self.runs.list.is_empty()
     }
 
+    /// 작업이 하나면 바로 열고, 여럿이면 목록에서 고르게 한다.
     pub(crate) fn show_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_run() {
-            self.works.mode = Mode::Run;
+            self.works.mode = if self.runs.list.len() > 1 {
+                Mode::Runs
+            } else {
+                Mode::Run
+            };
             self.clear_input(window, cx);
             cx.notify();
         }
     }
 
-    pub(crate) fn begin_run(
-        &mut self,
-        mut plan: Plan,
-        root: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.has_run() || self.runs.busy {
-            self.works.warning =
-                Some("앞의 작업을 먼저 합치거나 버려야 함. esc로 나가 ⌘P로 보기".into());
+    /// 작업 화면에서 목록으로 돌아간다. 작업이 하나면 목록이 없다.
+    pub(crate) fn leave_run(&mut self) -> bool {
+        let leaves = matches!(self.works.mode, Mode::Run) && self.runs.list.len() > 1;
+        if leaves {
+            self.works.mode = Mode::Runs;
+        }
+        leaves
+    }
+
+    pub(crate) fn step_runs(&mut self, by: isize) {
+        let order = self.runs.order();
+        let now = self.runs.now().map(|l| &l.run.id);
+        let at = order.iter().position(|l| Some(&l.run.id) == now);
+        let next = at.unwrap_or(0).saturating_add_signed(by);
+        let next = order.get(next.min(order.len().saturating_sub(1)));
+        self.runs.shown = next.map(|l| l.run.id.clone());
+    }
+
+    pub(crate) fn open_run(&mut self, cx: &mut Context<Self>) {
+        if self.has_run() {
+            self.works.mode = Mode::Run;
+            cx.notify();
+        }
+    }
+
+    /// 계획 화면의 계획을 시작한다. 시작하지 못하면 계획을 그대로 둔다.
+    pub(crate) fn begin_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Mode::Plan(planned) = &self.works.mode else {
+            return;
+        };
+        if self.runs.busy {
+            self.works.warning = Some("다른 작업을 시작하거나 끝맺는 중. 잠시 뒤에 다시".into());
             return;
         }
-        if plan.steps.iter().any(|s| s.assigned.is_none()) {
+        if planned.plan.steps.iter().any(|s| s.assigned.is_none()) {
             self.works.warning = Some("모델을 고르지 않은 단계가 있음".into());
             return;
         }
+        let Mode::Plan(planned) = std::mem::take(&mut self.works.mode) else {
+            return;
+        };
+        let (mut plan, root) = (planned.plan.clone(), planned.cwd.clone());
         plan.assign_others(
             &self.works.rules,
             &self.usable_models(),
@@ -220,8 +339,6 @@ impl Jihwi {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let id = now.map_or(0, |d| d.as_millis()).to_string();
         self.runs.busy = true;
-        self.runs.row = 0;
-        self.works.mode = Mode::Browse;
         self.clear_input(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let folder = root.clone();
@@ -230,58 +347,130 @@ impl Jihwi {
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.runs.busy = false;
-                this.runs.now = Some(Run::new(id, plan, root, repo));
+                if repo.is_none() && this.works_in(&root) {
+                    this.works.warning = Some(
+                        "git 저장소가 아닌 폴더에서는 한 작업씩만 할 수 있음. 앞의 작업을 먼저 끝맺으세요"
+                            .into(),
+                    );
+                    if this.browsing() {
+                        this.works.mode = Mode::Plan(planned);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let shared = repo.as_ref().is_some_and(|new| {
+                    this.all_runs()
+                        .any(|r| r.repo.as_ref().is_some_and(|old| old.top == new.top))
+                });
+                let mut run = Run::new(id.clone(), plan, root, repo);
+                if shared {
+                    let note = "같은 저장소의 다른 작업이 바꾼 것은 합칠 때까지 보이지 않음";
+                    run.note = Some(match run.note.take() {
+                        Some(old) => format!("{old}. {note}"),
+                        None => note.into(),
+                    });
+                    this.works.warning = Some(note.into());
+                }
+                this.runs.list.push(Live::new(run));
+                this.runs.shown = Some(id.clone());
                 this.slow_run();
-                this.show_run(window, cx);
-                this.drive(Vec::new(), cx);
+                // 그사이 다른 화면을 열었으면 그대로 두고 뒤에서 시작한다.
+                if this.browsing() {
+                    this.works.mode = Mode::Run;
+                    this.clear_input(window, cx);
+                }
+                this.drive(&id, Vec::new(), cx);
             })
             .ok();
         })
         .detach();
     }
 
+    /// 격리하지 못하는 작업이 이미 그 폴더나 그 안팎에서 도는지
+    fn works_in(&self, root: &Path) -> bool {
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+        let root = real(root);
+        self.all_runs().filter(|r| r.repo.is_none()).any(|r| {
+            let other = real(&r.root);
+            root.starts_with(&other) || other.starts_with(&root)
+        })
+    }
+
     /// 엔진이 시킨 일을 하고, 더 시작할 단계가 있으면 이어서 시작한다.
-    pub(crate) fn drive(&mut self, actions: Vec<Action>, cx: &mut Context<Self>) {
-        let mut queue = VecDeque::from(actions);
+    pub(crate) fn drive(&mut self, id: &str, actions: Vec<Action>, cx: &mut Context<Self>) {
+        let mut touched = BTreeSet::from([id.to_owned()]);
+        let mut queue: VecDeque<(String, Action)> =
+            actions.into_iter().map(|a| (id.to_owned(), a)).collect();
         loop {
-            let Some(action) = queue.pop_front() else {
-                let more = self
-                    .runs
-                    .now
-                    .as_mut()
-                    .map(Run::start_ready)
-                    .unwrap_or_default();
+            let Some((id, action)) = queue.pop_front() else {
+                let more = self.next_steps();
                 if more.is_empty() {
                     break;
                 }
                 queue.extend(more);
                 continue;
             };
-            queue.extend(self.act(action, cx));
+            let more = self.act(&id, action, cx);
+            queue.extend(more.into_iter().map(|a| (id.clone(), a)));
+            touched.insert(id);
         }
-        self.save_run();
+        for id in &touched {
+            self.save_run(id);
+        }
         self.refresh(cx);
     }
 
-    fn save_run(&mut self) {
-        let proofs = self.runs.now.as_mut().map(Run::take_proofs);
+    /// 자리가 났을 때 기다리던 단계를 시작한다.
+    pub(crate) fn start_waiting(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.runs.list.first().map(|l| l.run.id.clone()) {
+            self.drive(&id, Vec::new(), cx);
+        }
+    }
+
+    /// 남은 세션 수만큼 먼저 시작한 작업부터 다음 단계를 고른다.
+    fn next_steps(&mut self) -> Vec<(String, Action)> {
+        let limit = self.works.settings.sessions.max(1);
+        let mut used: usize = self.all_runs().map(Run::sessions).sum();
+        let mut found = Vec::new();
+        for live in &mut self.runs.list {
+            let run = &mut live.run;
+            let elsewhere = used - run.sessions();
+            let actions = run.start_ready(limit, elsewhere);
+            found.extend(actions.into_iter().map(|a| (run.id.clone(), a)));
+            used = elsewhere + run.sessions();
+            // 앞 작업의 토론이 자리 셋을 기다리는데 뒤 작업이 하나씩 채가지 않게 한다.
+            if run.waits_for_room() {
+                break;
+            }
+        }
+        found
+    }
+
+    fn save_run(&mut self, id: &str) {
+        let proofs = self.runs.get_mut(id).map(|l| l.run.take_proofs());
         for proof in proofs.unwrap_or_default() {
             if let Err(e) = self.runs.prove(&proof) {
                 self.works.warning = Some(format!("확인 기록을 남기지 못함. {e:#}"));
             }
         }
-        if let (Some(journal), Some(run)) = (&self.runs.journal, &self.runs.now)
-            && let Err(e) = journal.save(run)
+        if let (Some(journal), Some(live)) = (&self.runs.journal, self.runs.get(id))
+            && let Err(e) = journal.save(&live.run)
         {
             self.works.warning = Some(format!("작업을 저장하지 못함. {e:#}"));
         }
     }
 
-    fn act(&mut self, action: Action, cx: &mut Context<Self>) -> Vec<Action> {
-        let Some(run) = &mut self.runs.now else {
+    fn act(&mut self, id: &str, action: Action, cx: &mut Context<Self>) -> Vec<Action> {
+        let Some(live) = self.runs.get_mut(id) else {
             return Vec::new();
         };
+        let run = &mut live.run;
         let (id, repo, root) = (run.id.clone(), run.repo.clone(), run.root.clone());
+        let place = |seat, who| Place {
+            run: id.clone(),
+            seat,
+            who,
+        };
         match action {
             Action::Prepare {
                 part,
@@ -334,7 +523,7 @@ impl Jihwi {
                 prompt,
             } => {
                 let stop = Arc::new(AtomicBool::new(false));
-                self.runs.reviews.push(stop.clone());
+                live.reviews.push(stop.clone());
                 let review = self.works.review.clone();
                 self.in_background(
                     id,
@@ -351,7 +540,7 @@ impl Jihwi {
                 cwd,
                 prompt,
             } => {
-                self.leave_seat(seat, who);
+                self.leave_seat(&place(seat, who));
                 let spec = Spec {
                     provider: assigned.provider,
                     model: Some(assigned.model),
@@ -359,19 +548,19 @@ impl Jihwi {
                     cwd,
                     resume: None,
                     prompt,
-                    read_only: self.may_not_act((seat, who)),
+                    read_only: self.may_not_act(&place(seat, who)),
                 };
                 if let Some((key, _)) = self.open_session(spec, false, cx) {
-                    self.works.seat(key, (seat, who));
+                    self.works.seat(key, place(seat, who));
                     return Vec::new();
                 }
                 let reason = self.works.warning.clone().unwrap_or_default();
-                let run = self.runs.now.as_mut();
-                run.map(|run| run.exited(seat, who, reason, false))
+                let live = self.runs.get_mut(&id);
+                live.map(|l| l.run.exited(seat, who, reason, false))
                     .unwrap_or_default()
             }
             Action::Send { seat, who, prompt } => {
-                let Some(work) = self.works.seated((seat, who)) else {
+                let Some(work) = self.works.seated(&place(seat, who)) else {
                     return run.exited(seat, who, "세션이 없음".into(), false);
                 };
                 if !run.debating(seat)
@@ -389,16 +578,16 @@ impl Jihwi {
                 command,
                 cwd,
             } => {
-                let work = self.works.seated((seat, 0));
+                let work = self.works.seated(&place(seat, 0));
                 let address =
-                    work.map_or_else(|| format!("run:{part}"), |w| w.record.address.clone());
-                self.runs.checking.insert(address.clone(), part);
+                    work.map_or_else(|| format!("run:{id}:{part}"), |w| w.record.address.clone());
+                live.checking.insert(address.clone(), part);
                 self.set_check(&address, &command, cwd);
                 self.run_check(&address, cx);
                 Vec::new()
             }
             Action::Close { seat, who } => {
-                self.leave_seat(seat, who);
+                self.leave_seat(&place(seat, who));
                 Vec::new()
             }
         }
@@ -412,15 +601,17 @@ impl Jihwi {
         work: impl FnOnce() -> Result<T> + Send + 'static,
         then: impl FnOnce(&mut Run, Result<T>) -> Vec<Action> + 'static,
     ) {
-        self.runs.pending += 1;
+        if let Some(live) = self.runs.get_mut(&id) {
+            live.pending += 1;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { work() }).await;
             this.update(cx, |this, cx| {
-                this.runs.pending -= 1;
                 // 그사이 버린 작업이면 할 일이 없다.
-                if let Some(run) = this.runs.now.as_mut().filter(|r| r.id == id) {
-                    let actions = then(run, result);
-                    this.drive(actions, cx);
+                if let Some(live) = this.runs.get_mut(&id) {
+                    live.pending -= 1;
+                    let actions = then(&mut live.run, result);
+                    this.drive(&id, actions, cx);
                 }
             })
             .ok();
@@ -428,8 +619,8 @@ impl Jihwi {
         .detach();
     }
 
-    fn leave_seat(&mut self, seat: usize, who: usize) {
-        let key = self.works.seated((seat, who)).map(|w| w.key);
+    fn leave_seat(&mut self, place: &Place) {
+        let key = self.works.seated(place).map(|w| w.key);
         if let Some(work) = key.and_then(|key| self.works.remove(key)) {
             self.drop_check(&work.record.address);
             work.agent.close();
@@ -439,26 +630,26 @@ impl Jihwi {
     /// 작업에 속한 세션의 한 차례가 끝났다.
     pub(crate) fn seat_answered(
         &mut self,
-        place: (usize, usize),
+        place: &Place,
         answer: Result<String, String>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(run) = &mut self.runs.now {
-            let actions = run.answered(place.0, place.1, answer);
-            self.drive(actions, cx);
+        if let Some(live) = self.runs.get_mut(&place.run) {
+            let actions = live.run.answered(place.seat, place.who, answer);
+            self.drive(&place.run, actions, cx);
         }
     }
 
     pub(crate) fn seat_left(
         &mut self,
-        place: (usize, usize),
+        place: &Place,
         reason: String,
         by_hand: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(run) = &mut self.runs.now {
-            let actions = run.exited(place.0, place.1, reason, by_hand);
-            self.drive(actions, cx);
+        if let Some(live) = self.runs.get_mut(&place.run) {
+            let actions = live.run.exited(place.seat, place.who, reason, by_hand);
+            self.drive(&place.run, actions, cx);
         }
     }
 
@@ -468,25 +659,27 @@ impl Jihwi {
         outcome: Result<Outcome, String>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(part) = self.runs.checking.remove(address)
-            && let Some(run) = &mut self.runs.now
-        {
-            let actions = run.checked(part, outcome);
-            self.drive(actions, cx);
+        for live in &mut self.runs.list {
+            if let Some(part) = live.checking.remove(address) {
+                let id = live.run.id.clone();
+                let actions = live.run.checked(part, outcome);
+                self.drive(&id, actions, cx);
+                return;
+            }
         }
     }
 
     /// 토론하는 세션은 파일을 고칠 수 없으므로 승인 요청을 앱이 거부한다.
-    pub(crate) fn may_not_act(&self, place: (usize, usize)) -> bool {
-        self.runs.now.as_ref().is_some_and(|r| r.debating(place.0))
+    pub(crate) fn may_not_act(&self, place: &Place) -> bool {
+        self.run_of(place).is_some_and(|r| r.debating(place.seat))
     }
 
     /// 단계를 맡아 아직 끝나지 않은 세션
     pub(crate) fn on_duty(&self, address: &str) -> bool {
-        let seat = self.works.seat_of(address);
-        let run = self.runs.now.as_ref();
-        seat.zip(run)
-            .is_some_and(|((seat, _), run)| run.part_at(seat).is_some())
+        self.works
+            .seat_of(address)
+            .and_then(|place| self.run_of(place)?.part_at(place.seat))
+            .is_some()
     }
 
     /// 구독 사용량이 부족해지면 동시에 도는 세션을 줄인다.
@@ -498,34 +691,55 @@ impl Jihwi {
             .filter(|(_, s)| low(s))
             .map(|(p, _)| p)
             .collect();
-        if let Some(run) = &mut self.runs.now
-            && run.slow_down(&short)
-        {
-            self.save_run();
+        let runs = self.runs.list.iter_mut().map(|l| &mut l.run);
+        let slowed: Vec<String> = runs
+            .filter_map(|r| r.slow_down(&short).then(|| r.id.clone()))
+            .collect();
+        for id in slowed {
+            self.save_run(&id);
         }
     }
 
-    fn close_seats(&mut self) -> Vec<crate::work::Work> {
-        for stop in self.runs.reviews.drain(..) {
-            stop.store(true, Ordering::Release);
+    fn close_seats(&mut self, id: &str) -> Vec<crate::work::Work> {
+        let mut checking = HashMap::new();
+        if let Some(live) = self.runs.get_mut(id) {
+            for stop in live.reviews.drain(..) {
+                stop.store(true, Ordering::Release);
+            }
+            checking = std::mem::take(&mut live.checking);
         }
-        let closing = self.works.take_seated();
+        let closing = self.works.take_seated(id);
         for work in &closing {
             self.drop_check(&work.record.address);
             work.agent.close();
         }
-        for address in std::mem::take(&mut self.runs.checking).into_keys() {
+        for address in checking.into_keys() {
             self.drop_check(&address);
         }
         closing
     }
 
-    /// 도는 세션을 모두 끝낸다. 하던 변경은 worktree에 남아 이어 할 수 있다.
-    pub(crate) fn halt_run(&mut self) {
-        if let Some(run) = self.runs.now.as_mut().filter(|r| !r.done()) {
-            run.halt();
-            self.close_seats();
-            self.save_run();
+    /// 그 작업의 세션을 모두 끝낸다. 하던 변경은 worktree에 남아 이어 할 수 있다.
+    fn halt(&mut self, id: &str) {
+        if let Some(live) = self.runs.get_mut(id).filter(|l| !l.run.done()) {
+            live.run.halt();
+            self.close_seats(id);
+            self.save_run(id);
+        }
+    }
+
+    /// 보고 있는 작업을 멈춘다. 비는 자리는 다른 작업이 쓴다.
+    pub(crate) fn halt_run(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.run_now().map(|r| r.id.clone()) {
+            self.halt(&id);
+            self.start_waiting(cx);
+        }
+    }
+
+    pub(crate) fn halt_all(&mut self) {
+        let ids: Vec<String> = self.all_runs().map(|r| r.id.clone()).collect();
+        for id in ids {
+            self.halt(&id);
         }
     }
 
@@ -536,41 +750,45 @@ impl Jihwi {
 
     /// 고른 단계가 사람의 판단을 기다리는지
     pub(crate) fn doubtful_row(&self) -> Option<usize> {
-        let part = self.runs.row.checked_sub(1)?;
-        let run = self.runs.now.as_ref()?;
+        let live = self.runs.now()?;
+        let (part, run) = (live.row.checked_sub(1)?, &live.run);
         matches!(run.parts.get(part)?.phase, Phase::Doubtful(_)).then_some(part)
     }
 
     /// 확인이 필요한 단계를 받아들이거나 다시 맡긴다.
     pub(crate) fn settle_step(&mut self, accept: bool, cx: &mut Context<Self>) {
         let part = self.doubtful_row();
-        if let (Some(part), Some(run)) = (part, &mut self.runs.now) {
+        if let (Some(part), Some(live)) = (part, self.runs.now_mut()) {
+            let run = &mut live.run;
+            let id = run.id.clone();
             if accept {
                 run.accept(part);
             } else {
                 run.retry(part);
             }
             self.works.calm();
-            self.drive(Vec::new(), cx);
+            self.drive(&id, Vec::new(), cx);
         }
     }
 
-    pub(crate) fn seat_replied(&mut self, place: (usize, usize), model: String) {
-        if let Some(run) = &mut self.runs.now {
-            run.replied(place.0, place.1, model);
-            self.save_run();
+    pub(crate) fn seat_replied(&mut self, place: &Place, model: String) {
+        if let Some(live) = self.runs.get_mut(&place.run) {
+            live.run.replied(place.seat, place.who, model);
+            self.save_run(&place.run);
         }
     }
 
     pub(crate) fn step_run(&mut self, down: isize, right: isize, cx: &mut Context<Self>) {
         let models = self.usable_models();
-        let Some(run) = &mut self.runs.now else {
+        let Some(live) = self.runs.now_mut() else {
             return;
         };
-        let at = self.runs.row.saturating_add_signed(down);
-        self.runs.row = at.min(run.parts.len());
+        let run = &mut live.run;
+        let at = live.row.saturating_add_signed(down);
+        live.row = at.min(run.parts.len());
         if right != 0 {
-            match self.runs.row.checked_sub(1) {
+            let id = run.id.clone();
+            match live.row.checked_sub(1) {
                 None => run.turn_pattern(right),
                 Some(part) if run.can_reassign(part) => {
                     let step = &mut run.plan.steps[part];
@@ -580,7 +798,7 @@ impl Jihwi {
                     self.works.warning = Some("도는 단계와 끝난 단계는 바꿀 수 없음".into());
                 }
             }
-            self.drive(Vec::new(), cx);
+            self.drive(&id, Vec::new(), cx);
         }
         cx.notify();
     }
@@ -588,10 +806,12 @@ impl Jihwi {
     /// 패턴 줄에서는 동시 세션 수를, 실패한 단계는 다시 맡기고, 기다리는 단계는 effort를 바꾼다.
     pub(crate) fn turn_run(&mut self, cx: &mut Context<Self>) {
         let models = self.usable_models();
-        let Some(run) = &mut self.runs.now else {
+        let Some(live) = self.runs.now_mut() else {
             return;
         };
-        match self.runs.row.checked_sub(1) {
+        let run = &mut live.run;
+        let id = run.id.clone();
+        match live.row.checked_sub(1) {
             None if run.repo.is_none() => {
                 self.works.warning = Some("git 저장소가 아니면 한 단계씩만 실행할 수 있음".into());
             }
@@ -604,17 +824,18 @@ impl Jihwi {
             }
             Some(_) => {}
         }
-        self.drive(Vec::new(), cx);
+        self.drive(&id, Vec::new(), cx);
     }
 
     pub(crate) fn enter_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(run) = &mut self.runs.now else {
+        let Some(live) = self.runs.now_mut() else {
             return;
         };
-        if let Some(part) = self.runs.row.checked_sub(1) {
-            let work = run.parts[part]
+        let id = live.run.id.clone();
+        if let Some(part) = live.row.checked_sub(1) {
+            let work = live.run.parts[part]
                 .seat
-                .and_then(|seat| self.works.seated((seat, 0)));
+                .and_then(|seat| self.works.seated(&live.place(seat, 0)));
             let Some(address) = work.map(|w| w.record.address.clone()) else {
                 self.works.warning = Some("이 단계의 세션이 지금은 없음".into());
                 return;
@@ -625,20 +846,25 @@ impl Jihwi {
             if let Some(index) = self.selected_index() {
                 self.reveal(index, window);
             }
-        } else if run.done() {
+        } else if live.run.done() {
             self.ask_end(End::Merge, cx);
-        } else if run.halted && self.runs.pending > 0 {
+        } else if live.run.halted && live.pending > 0 {
             self.works.warning = Some("하던 일을 정리하는 중. 잠시 뒤에 다시".into());
-        } else if run.halted {
-            run.resume();
-            self.drive(Vec::new(), cx);
+        } else if live.run.halted {
+            live.run.resume();
+            self.drive(&id, Vec::new(), cx);
         }
         cx.notify();
     }
 
     /// 합치거나 버리기 전에 무엇이 바뀌는지 보여준다.
     pub(crate) fn ask_end(&mut self, end: End, cx: &mut Context<Self>) {
-        let Some(run) = self.runs.now.as_ref().filter(|_| !self.runs.busy) else {
+        if self.runs.busy {
+            self.works.warning = Some("다른 작업을 시작하거나 끝맺는 중. 잠시 뒤에 다시".into());
+            cx.notify();
+            return;
+        }
+        let Some(run) = self.run_now() else {
             return;
         };
         let (id, repo, results) = (run.id.clone(), run.repo.clone(), run.results());
@@ -649,7 +875,7 @@ impl Jihwi {
                 .await;
             this.update(cx, |this, cx| {
                 let here = matches!(this.works.mode, Mode::Run);
-                let same = this.runs.now.as_ref().is_some_and(|r| r.id == id);
+                let same = this.run_now().is_some_and(|r| r.id == id);
                 if here && same {
                     let confirm = this.confirm_run(end, repo, changes.map(Option::flatten));
                     this.works.mode = Mode::Confirm(confirm);
@@ -668,7 +894,7 @@ impl Jihwi {
         changes: Result<Option<String>>,
     ) -> Confirm {
         let mut detail = Vec::new();
-        let run = self.runs.now.as_ref();
+        let run = self.run_now();
         match (&repo, end) {
             (None, _) => detail.push("파일은 이미 폴더에 있고 그대로 둡니다.".to_owned()),
             (Some(repo), End::Merge) => {
@@ -728,29 +954,33 @@ impl Jihwi {
             title: format!("{action}: {name}"),
             detail,
             word,
-            end: Some(end),
+            end: run.map(|r| (r.id.clone(), end)),
             ..Confirm::default()
         }
     }
 
-    pub(crate) fn end_run(&mut self, end: End, cx: &mut Context<Self>) {
-        let Some(run) = self.runs.now.as_mut().filter(|_| !self.runs.busy) else {
+    pub(crate) fn end_run(&mut self, id: &str, end: End, cx: &mut Context<Self>) {
+        if self.runs.busy {
+            self.works.warning = Some("다른 작업을 시작하거나 끝맺는 중. 잠시 뒤에 다시".into());
+            return;
+        }
+        let Some(live) = self.runs.get_mut(id) else {
             return;
         };
-        self.runs.busy = true;
         if end == End::Discard {
-            run.halt();
-            self.save_run();
+            live.run.halt();
+            self.save_run(id);
         }
-        let Some(run) = &self.runs.now else {
+        let Some(run) = self.runs.get(id).map(|l| &l.run) else {
             return;
         };
         let (repo, results) = (run.repo.clone(), run.results());
         let (id, name) = (run.id.clone(), title(&run.plan.task));
         let folder = self.runs.folder(&id);
+        self.runs.busy = true;
         let mut closing = Vec::new();
         if end == End::Discard {
-            closing = self.close_seats();
+            closing = self.close_seats(&id);
         }
         self.works.warning = Some("작업을 끝맺는 중".into());
         cx.spawn(async move |this, cx| {
@@ -774,7 +1004,7 @@ impl Jihwi {
                 }
             }
             if end == End::Merge {
-                let Ok(works) = this.update(cx, |this, _| this.close_seats()) else {
+                let Ok(works) = this.update(cx, |this, _| this.close_seats(&id)) else {
                     return;
                 };
                 closing = works;
@@ -783,7 +1013,8 @@ impl Jihwi {
             let step = Duration::from_millis(100);
             let mut waited = Duration::ZERO;
             while waited < EXIT_LIMIT {
-                let pending = this.read_with(cx, |this, _| this.runs.pending);
+                let pending =
+                    this.read_with(cx, |this, _| this.runs.get(&id).map_or(0, |l| l.pending));
                 if pending.unwrap_or(0) == 0 && closing.iter().all(|w| w.agent.closed()) {
                     break;
                 }
@@ -799,7 +1030,7 @@ impl Jihwi {
                 .await;
             this.update(cx, |this, cx| {
                 this.runs.busy = false;
-                this.runs.now = None;
+                this.forget_run(&id);
                 let closed = this.runs.journal.as_ref().map(|j| j.close(&id));
                 let result = removed
                     .with_context(|| format!("작업용 폴더가 남음: {}", left.display()))
@@ -810,6 +1041,7 @@ impl Jihwi {
                     (Ok(()), End::Discard) => "작업을 버림".into(),
                 });
                 this.refresh(cx);
+                this.start_waiting(cx);
             })
             .ok();
         })
@@ -817,16 +1049,45 @@ impl Jihwi {
         cx.notify();
     }
 
+    fn forget_run(&mut self, id: &str) {
+        let shown = self.run_now().is_some_and(|r| r.id == id);
+        self.runs.list.retain(|l| l.run.id != id);
+        // 보던 작업이 사라진 자리에 다른 작업이 슬쩍 나타나지 않게 한다.
+        if shown {
+            self.runs.shown = None;
+            if matches!(self.works.mode, Mode::Run) {
+                self.works.mode = Mode::Browse;
+            }
+        }
+        if self.runs.list.is_empty() && matches!(self.works.mode, Mode::Runs) {
+            self.works.mode = Mode::Browse;
+        }
+    }
+
+    pub(crate) fn runs_hints(&self) -> Vec<(String, &'static str, Option<ActionOf>)> {
+        let hint = |key: &str, label, action| (key.to_owned(), label, action);
+        let mut hints = vec![
+            hint("↑↓", "고르기", None),
+            hint("↩", "열기", Some((|| Box::new(Open)) as ActionOf)),
+        ];
+        if self.has_asks() {
+            hints.push(hint("⌘I", "승인 요청", Some(|| Box::new(Inbox))));
+        }
+        hints.push(hint("esc", "닫기", Some(|| Box::new(Dismiss))));
+        hints
+    }
+
     pub(crate) fn run_hints(&self) -> Vec<(String, &'static str, Option<ActionOf>)> {
-        let Some(run) = &self.runs.now else {
+        let Some(live) = self.runs.now() else {
             return Vec::new();
         };
+        let run = &live.run;
         let hint = |key: &str, label, action| (key.to_owned(), label, action);
         let mut hints = vec![hint("↑↓", "고르기", None)];
         let open: Option<ActionOf> = Some(|| Box::new(Open));
         let side: Option<ActionOf> = Some(|| Box::new(MoveRight));
         let tab: Option<ActionOf> = Some(|| Box::new(NextAttention));
-        match self.runs.row.checked_sub(1) {
+        match live.row.checked_sub(1) {
             None => {
                 if run.done() {
                     hints.push(hint("↩", "합치기", open));
@@ -846,7 +1107,7 @@ impl Jihwi {
             }
             Some(part) => {
                 let seat = run.parts[part].seat;
-                if seat.is_some_and(|s| self.works.seated((s, 0)).is_some()) {
+                if seat.is_some_and(|s| self.works.seated(&live.place(s, 0)).is_some()) {
                     hints.push(hint("↩", "세션 보기", open));
                 }
                 if self.doubtful_row().is_some() {
@@ -866,7 +1127,7 @@ impl Jihwi {
             }
         }
         if self.can_halt() {
-            hints.push(hint("⌘.", "모두 멈추기", Some(|| Box::new(Interrupt))));
+            hints.push(hint("⌘.", "이 작업 멈추기", Some(|| Box::new(Interrupt))));
         }
         if self.has_asks() {
             hints.push(hint("⌘I", "승인 요청", Some(|| Box::new(Inbox))));
@@ -878,7 +1139,18 @@ impl Jihwi {
 
     /// 창 위쪽에 늘 보이는 작업 상태. 누르면 작업 화면이 열린다.
     pub(crate) fn render_run_line(&self, theme: Theme) -> Option<impl IntoElement + use<>> {
-        let (text, attention) = summary(self.runs.now.as_ref()?);
+        let (text, attention) = match &self.runs.list[..] {
+            [] => return None,
+            [live] => summary(&live.run),
+            list => {
+                let needy = list.iter().filter(|l| summary(&l.run).1).count();
+                let text = match needy {
+                    0 => format!("작업 {}개 진행 중", list.len()),
+                    _ => format!("작업 {}개, 확인할 것 {needy}개", list.len()),
+                };
+                (text, needy > 0)
+            }
+        };
         let ink = if attention {
             theme.attention
         } else {
@@ -904,11 +1176,12 @@ impl Jihwi {
         if !matches!(self.works.mode, Mode::Run) {
             return None;
         }
-        let run = self.runs.now.as_ref()?;
+        let live = self.runs.now()?;
+        let run = &live.run;
         let muted = color(theme.muted);
         let (state, attention) = summary(run);
         let together = run.together();
-        let head = row(theme, self.runs.row == 0)
+        let head = row(theme, live.row == 0)
             .id(("run", 0_usize))
             .role(Role::ListBoxOption)
             .flex_none()
@@ -918,25 +1191,25 @@ impl Jihwi {
                     .font_weight(FontWeight::MEDIUM)
                     .child(run.plan.pattern.name()),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(muted)
-                    .child(run.note.clone().unwrap_or_else(|| run.plan.reason.clone())),
-            )
+            .child(div().flex_1().min_w_0().truncate().text_color(muted).child(
+                if run.waits_for_room() {
+                    let limit = self.works.settings.sessions.max(1);
+                    format!("동시 세션 상한 {limit}개를 다 써서 자리를 기다림")
+                } else {
+                    run.note.clone().unwrap_or_else(|| run.plan.reason.clone())
+                },
+            ))
             .child(div().flex_none().child(format!("동시에 {together}개")));
         let mut steps = Vec::new();
         for (at, (step, part)) in run.plan.steps.iter().zip(&run.parts).enumerate() {
-            let selected = self.runs.row == at + 1;
-            let asks = part
-                .seat
-                .is_some_and(|seat| part.phase == Phase::Running && self.works.asks_at(seat));
+            let selected = live.row == at + 1;
+            let asks = part.seat.is_some_and(|seat| {
+                part.phase == Phase::Running && self.works.asks_at(&run.id, seat)
+            });
             let trouble = part
                 .seat
                 .filter(|_| part.phase == Phase::Running)
-                .and_then(|seat| self.works.seated((seat, 0)))
+                .and_then(|seat| self.works.seated(&live.place(seat, 0)))
                 .and_then(|w| self.troubles.get(&w.record.address));
             let (label, ink) = match &part.phase {
                 _ if asks => ("승인 대기", theme.attention),
@@ -1071,8 +1344,104 @@ impl Jihwi {
     }
 
     fn select_run(&mut self, row: usize, cx: &mut Context<Self>) {
-        self.runs.row = row;
+        if let Some(live) = self.runs.now_mut() {
+            live.row = row;
+        }
         cx.notify();
+    }
+
+    /// 끝맺지 않은 작업이 여럿일 때의 목록
+    pub(crate) fn render_runs(
+        &self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if !matches!(self.works.mode, Mode::Runs) {
+            return None;
+        }
+        let now = self.run_now().map(|r| r.id.clone());
+        let used: usize = self.all_runs().map(Run::sessions).sum();
+        let mut rows = Vec::new();
+        for (at, live) in self.runs.order().into_iter().enumerate() {
+            let run = &live.run;
+            let id = run.id.clone();
+            let (state, attention) = summary(run);
+            let state = if run.waits_for_room() && run.sessions() == 0 {
+                "자리를 기다림".to_owned()
+            } else {
+                state
+            };
+            let folder = run.root.file_name().unwrap_or_default().to_string_lossy();
+            rows.push(
+                row(theme, Some(&id) == now.as_ref())
+                    .id(("run-row", at))
+                    .role(Role::ListBoxOption)
+                    .flex_none()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.runs.shown = Some(id.clone());
+                        this.open_run(cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(run.plan.task.replace('\n', " ")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(color(theme.muted))
+                            .child(folder.into_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(color(if attention {
+                                theme.attention
+                            } else {
+                                theme.active
+                            }))
+                            .child(state),
+                    ),
+            );
+        }
+        Some(
+            popup("runs", "나눈 작업", 760.0, theme)
+                .role(Role::ListBox)
+                .child(
+                    row(theme, false)
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("나눈 작업 {}개", rows.len())),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(color(theme.muted))
+                                .child(format!(
+                                    "세션 {used}/{}개 도는 중",
+                                    self.works.settings.sessions.max(1)
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("run-list")
+                        .max_h(px(480.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+                .with_animation(
+                    "runs-enter",
+                    Animation::new(LEAVE).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t),
+                ),
+        )
     }
 
     pub(crate) fn has_asks(&self) -> bool {
@@ -1080,7 +1449,7 @@ impl Jihwi {
     }
 
     pub(crate) fn can_open_inbox(&self) -> bool {
-        self.has_asks() && matches!(self.works.mode, Mode::Browse | Mode::Run)
+        self.has_asks() && matches!(self.works.mode, Mode::Browse | Mode::Run | Mode::Runs)
     }
 
     pub(crate) fn open_inbox(&mut self, _: &Inbox, window: &mut Window, cx: &mut Context<Self>) {

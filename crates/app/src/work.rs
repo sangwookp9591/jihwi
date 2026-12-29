@@ -32,7 +32,7 @@ use crate::{
     command::{Approve, CleanUp, Connect, Delete, Deny, Finish, Interrupt, NewWork, Quit, Verify},
     plan::Planned,
     progress::{CheckState, Progress, RunCheck, usage_text},
-    run::{End, last_answer},
+    run::{End, Place, last_answer},
     theme::{Theme, Tone, color, tone},
     view::{Detail, Jihwi, LEAVE, gauge, mark, popup, row},
 };
@@ -69,10 +69,10 @@ pub(crate) struct Work {
     auto: bool,
     /// 처음 맡은 일. 넘겨받은 세션도 그대로 물려받는다.
     task: String,
-    /// 여러 세션의 작업에서 맡은 자리와 토론 순번. 세션이 스스로 끝나면 비운다.
-    seat: Option<(usize, usize)>,
-    /// 여러 세션의 작업에 속하는지
-    member: bool,
+    /// 여러 세션의 작업에서 맡은 자리. 세션이 스스로 끝나면 비운다.
+    seat: Option<Place>,
+    /// 속한 작업의 번호. 자리를 비운 뒤에도 남아 작업을 끝맺을 때 함께 치운다.
+    member: Option<String>,
     /// CLI가 마지막으로 무언가 알린 시각
     pub(crate) touched: Option<Instant>,
 }
@@ -160,7 +160,7 @@ pub(crate) struct Confirm {
     /// 한꺼번에 정리할 때의 범위
     pub scope: Option<Scope>,
     /// 여러 세션의 작업을 끝맺을 때의 방법
-    pub end: Option<End>,
+    pub end: Option<(String, End)>,
     /// 확인 기록을 지우는지
     pub forget: bool,
 }
@@ -192,6 +192,8 @@ pub(crate) enum Mode {
     Plan(Planned),
     /// 여러 세션의 작업이 어디까지 왔는지 본다.
     Run,
+    /// 작업이 여럿이면 무엇을 볼지 고른다.
+    Runs,
     /// 모든 세션의 승인 요청을 모아 본다.
     Inbox,
     /// 앱이 확인한 기록을 본다.
@@ -222,6 +224,7 @@ pub enum Purpose {
     Plan,
     EditStep,
     Run,
+    Runs,
     Inbox,
     Proofs,
 }
@@ -360,19 +363,20 @@ impl Works {
     }
 
     /// 여러 세션의 작업에서 이 자리를 맡은 세션
-    pub fn seated(&self, seat: (usize, usize)) -> Option<&Work> {
-        self.list.iter().find(|w| w.seat == Some(seat))
+    pub fn seated(&self, place: &Place) -> Option<&Work> {
+        self.list.iter().find(|w| w.seat.as_ref() == Some(place))
     }
 
-    pub fn seat_of(&self, address: &str) -> Option<(usize, usize)> {
+    pub fn seat_of(&self, address: &str) -> Option<&Place> {
         let mut list = self.list.iter();
-        list.find(|w| w.record.address == address)?.seat
+        let work = list.find(|w| w.record.address == address)?;
+        work.seat.as_ref()
     }
 
-    pub fn seat(&mut self, key: usize, seat: (usize, usize)) {
+    pub fn seat(&mut self, key: usize, place: Place) {
         if let Some(work) = self.by_key_mut(key) {
-            work.seat = Some(seat);
-            work.member = true;
+            work.member = Some(place.run.clone());
+            work.seat = Some(place);
         }
     }
 
@@ -382,9 +386,10 @@ impl Works {
         }
     }
 
-    /// 여러 세션의 작업에 쓴 세션을 모두 뺀다.
-    pub fn take_seated(&mut self) -> Vec<Work> {
-        let members = self.list.iter().filter(|w| w.member);
+    /// 그 작업에 쓴 세션을 모두 뺀다.
+    pub fn take_seated(&mut self, run: &str) -> Vec<Work> {
+        let list = self.list.iter();
+        let members = list.filter(|w| w.member.as_deref() == Some(run));
         let keys: Vec<usize> = members.map(|w| w.key).collect();
         keys.into_iter().filter_map(|k| self.remove(k)).collect()
     }
@@ -395,9 +400,10 @@ impl Works {
         records.filter(|r| !r.asks.is_empty())
     }
 
-    pub fn asks_at(&self, seat: usize) -> bool {
+    pub fn asks_at(&self, run: &str, seat: usize) -> bool {
+        let here = |p: &Place| p.run == run && p.seat == seat;
         let mut list = self.list.iter();
-        list.any(|w| w.seat.is_some_and(|(s, _)| s == seat) && !w.record.asks.is_empty())
+        list.any(|w| w.seat.as_ref().is_some_and(here) && !w.record.asks.is_empty())
     }
 
     pub fn remove(&mut self, key: usize) -> Option<Work> {
@@ -581,6 +587,7 @@ impl Jihwi {
             Mode::Plan(ref planned) if planned.editing.is_some() => Purpose::EditStep,
             Mode::Plan(_) => Purpose::Plan,
             Mode::Run => Purpose::Run,
+            Mode::Runs => Purpose::Runs,
             Mode::Inbox => Purpose::Inbox,
             Mode::Proofs { .. } => Purpose::Proofs,
             Mode::Browse if self.detail != Detail::Open => Purpose::Find,
@@ -741,7 +748,7 @@ impl Jihwi {
             Purpose::Planning => "단계를 나누는 중".into(),
             Purpose::Plan => "시작하기 전에 모두 바꿀 수 있습니다".into(),
             Purpose::EditStep => self.edit_placeholder().into(),
-            Purpose::Proofs => "↑↓ 고르기".into(),
+            Purpose::Proofs | Purpose::Runs => "↑↓ 고르기".into(),
             Purpose::Run if self.doubtful_row().is_some() => {
                 "⌘Y 받아들이기, tab 다시 맡기기".into()
             }
@@ -772,6 +779,7 @@ impl Jihwi {
             Purpose::Folder => self.start(window, cx),
             Purpose::Answer | Purpose::Inbox | Purpose::Proofs => {}
             Purpose::Run => self.enter_run(window, cx),
+            Purpose::Runs => self.open_run(cx),
             Purpose::Instruct if text.is_empty() => {}
             Purpose::Instruct => self.instruct(text, window, cx),
             Purpose::Connect => self.toggle_link(window, cx),
@@ -976,7 +984,7 @@ impl Jihwi {
             auto,
             task,
             seat: None,
-            member: false,
+            member: None,
             touched: None,
         });
         cx.spawn(async move |this, cx| {
@@ -1000,7 +1008,7 @@ impl Jihwi {
         };
         let (old, auto) = (work.record.address.clone(), work.auto);
         let task = work.task.clone();
-        let (seat, member) = (work.seat, work.member);
+        let (seat, member) = (work.seat.clone(), work.member.clone());
         let Some(Line::Agent(memo)) = work.record.lines.last() else {
             self.works.warning = Some("인계 메모를 받지 못해 기존 세션에 그대로 보냄".into());
             if let Some(work) = self.works.by_key_mut(key) {
@@ -1081,7 +1089,7 @@ impl Jihwi {
             _ => None,
         };
         let forbidden = asked.filter(|_| {
-            let seat = self.works.by_key(key).and_then(|w| w.seat);
+            let seat = self.works.by_key(key).and_then(|w| w.seat.as_ref());
             seat.is_some_and(|seat| self.may_not_act(seat))
         });
         let answered_by = match &update {
@@ -1094,7 +1102,7 @@ impl Jihwi {
             return;
         };
         work.touched = Some(now);
-        let place = work.seat;
+        let place = work.seat.clone();
         let (before, old) = (work.record.fact(), work.record.address.clone());
         work.record.apply(update);
         if let Some((id, title)) = forbidden {
@@ -1121,6 +1129,7 @@ impl Jihwi {
         let changed = work.record.fact() != before;
         let answered = work
             .seat
+            .clone()
             .filter(|_| relays)
             .map(|seat| (seat, last_answer(&work.record.lines)));
         // 자리를 비워 두어야 같은 세션의 끝을 두 번 알리지 않는다.
@@ -1155,14 +1164,14 @@ impl Jihwi {
             self.hand_over(key, message, cx);
         }
         if let (Some(place), Some(model)) = (place, answered_by) {
-            self.seat_replied(place, model);
+            self.seat_replied(&place, model);
         }
         if let Some((seat, answer)) = answered {
-            self.seat_answered(seat, answer, cx);
+            self.seat_answered(&seat, answer, cx);
         }
         if let Some((seat, reason)) = left {
             let reason = reason.err().unwrap_or_else(|| "세션이 끝남".into());
-            self.seat_left(seat, reason, false, cx);
+            self.seat_left(&seat, reason, false, cx);
         }
         // 글이 흐르는 동안에는 그래프를 다시 계산하지 않는다.
         if changed || relays {
@@ -1535,8 +1544,8 @@ impl Jihwi {
             });
             return;
         }
-        if let Some(end) = confirm.end {
-            self.end_run(end, cx);
+        if let Some((id, end)) = confirm.end {
+            self.end_run(&id, end, cx);
             return;
         }
         if let Some(scope) = confirm.scope {
@@ -1554,7 +1563,7 @@ impl Jihwi {
         for work in &closing {
             work.agent.close();
         }
-        for seat in closing.iter().filter_map(|w| w.seat) {
+        for seat in closing.iter().filter_map(|w| w.seat.as_ref()) {
             self.seat_left(seat, "사람이 세션을 끝냄".into(), true, cx);
         }
         if confirm.resume.is_none() {
@@ -1735,7 +1744,7 @@ impl Jihwi {
 
     pub(crate) fn interrupt(&mut self, _: &Interrupt, _: &mut Window, cx: &mut Context<Self>) {
         if self.can_halt() {
-            self.halt_run();
+            self.halt_run(cx);
             self.refresh(cx);
             return;
         }
@@ -1776,7 +1785,7 @@ impl Jihwi {
 
     pub fn close_all(&mut self) {
         self.stop_planning();
-        self.halt_run();
+        self.halt_all();
         for check in self.checks.values() {
             if let CheckState::Running(stop) = &check.state {
                 stop.store(true, std::sync::atomic::Ordering::Release);

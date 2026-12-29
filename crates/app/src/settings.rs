@@ -21,6 +21,7 @@ use crate::{
 };
 
 const LIMITS: [u64; 5] = [50, 60, 70, 80, 90];
+const MAX_SESSIONS: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Item {
@@ -28,15 +29,17 @@ enum Item {
     Effort,
     WhenFull,
     Limit,
+    Sessions,
     Provider(Provider),
     Hidden,
 }
 
-const ITEMS: [Item; 8] = [
+const ITEMS: [Item; 9] = [
     Item::Model,
     Item::Effort,
     Item::WhenFull,
     Item::Limit,
+    Item::Sessions,
     Item::Provider(Provider::Claude),
     Item::Provider(Provider::Codex),
     Item::Provider(Provider::Agy),
@@ -208,11 +211,17 @@ impl Jihwi {
                 let at = LIMITS.iter().position(|l| *l == settings.full_percent);
                 settings.full_percent = LIMITS[turn(at.unwrap_or(3), by, LIMITS.len())];
             }
+            Item::Sessions => {
+                let now = settings.sessions.clamp(1, MAX_SESSIONS);
+                settings.sessions = turn(now - 1, by, MAX_SESSIONS) + 1;
+            }
             Item::Provider(provider) => settings.toggle(provider),
             Item::Hidden => settings.hidden.clear(),
         }
         self.works.warning = None;
         self.keep(settings, cx);
+        // 상한을 늘렸으면 기다리던 단계를 바로 시작한다.
+        self.start_waiting(cx);
     }
 
     /// 저장하고 바로 화면에 반영한다.
@@ -288,6 +297,10 @@ impl Jihwi {
                     "찼다고 보는 기준".into(),
                     format!("{}%", settings.full_percent),
                 ),
+                Item::Sessions => (
+                    "동시 세션 상한".into(),
+                    format!("{}개", settings.sessions.max(1)),
+                ),
                 Item::Provider(provider) => (
                     format!("{} 구독", provider.name()),
                     if settings.connected(*provider) {
@@ -319,6 +332,7 @@ impl Jihwi {
             Item::Model | Item::Effort => "새 작업을 시작할 때 바꿀 수 있습니다.",
             Item::WhenFull => "다음 메시지를 보낼 때 넘깁니다. 옛 대화 기록은 남습니다.",
             Item::Limit => "컨텍스트가 이만큼 차면 위의 방법을 씁니다.",
+            Item::Sessions => "나눈 작업을 모두 합친 수입니다. 하나씩 띄운 세션은 세지 않습니다.",
             Item::Provider(_) => {
                 "해제하면 Jihwi가 이 구독을 읽거나 쓰지 않습니다. CLI 로그인은 그대로입니다."
             }

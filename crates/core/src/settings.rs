@@ -28,6 +28,8 @@ pub struct Settings {
     pub effort: Option<String>,
     pub when_full: WhenFull,
     pub full_percent: u64,
+    /// 나눈 작업을 모두 합쳐 동시에 도는 세션 수의 상한
+    pub sessions: usize,
     pub disconnected: Vec<Provider>,
     /// 화면에서 뺀 세션의 주소. 다시 일을 시작하면 지운다.
     pub hidden: Vec<String>,
@@ -40,6 +42,7 @@ impl Default for Settings {
             effort: None,
             when_full: WhenFull::NewSession,
             full_percent: 80,
+            sessions: 6,
             disconnected: Vec::new(),
             hidden: Vec::new(),
         }
