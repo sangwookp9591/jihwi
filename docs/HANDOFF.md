@@ -17,6 +17,7 @@
 2. [DECISIONS.md](DECISIONS.md): 그렇게 정한 이유. 바꾸기 전에 확인한다
 3. [PLAN.md](PLAN.md): 단계별 완료 조건과 남은 한계
 4. [DESIGN.md](DESIGN.md): 키, 상태 표시, 움직임. [SPEC.md](SPEC.md)는 처음 정한 요구사항
+5. [RULES.md](RULES.md): SQLite `rules` 테이블과 동기화되는 현재 적용 규칙 및 작업 기록 기준
 
 ## 사용자가 정한 것
 
@@ -117,6 +118,11 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 | 새 작업 폴더 화면의 모델 추천 이유가 잘림 | 추천 이유를 별도 줄로 내려 줄바꿈되게 했다 |
 | PC·세션 CPU·메모리·활성 시간 확인과 수동 원인 요약 | 단일 `sysinfo::System`(`OnlyIfNotSet`)을 재사용해 상단에 PC 전체 CPU·메모리·프로세스 수를, 각 노드·상세 패널·채팅 헤더에 세션별 CPU·메모리와 시작 시각·활성 시간을 표시한다. 상단 PC 영역 클릭(또는 `⌘U`)으로 프로세스 목록(활성 시간 열 포함)을 지연 수집해 열고(닫을 때 `clear` + `shrink_to_fit`), 85% 이상일 때는 자동 호출 없이 주황 경고만 띄우며 팝업에서 `원인 요약`을 직접 누를 때만 기본 구독 AI(`planner::ask`)를 호출한다 |
 | 감독 봇과 `@세션` 직접 전달 | `⌘B`(또는 상단 `감독 봇`)로 오른쪽 감독 봇 패널을 연다. 평소 감시는 Rust 코드가 0비용으로 하고, 사용자가 직접 질문할 때만 기본 구독 AI를 호출한다. `@` 자동완성이나 그래프 노드 클릭으로 `@세션명 메시지`를 입력하고 `Enter`를 누르면 봇을 거치지 않고 해당 세션에 바로 전달(외부 CLI 세션은 이어받기 확인)하며 끝의 선택적 `@end`는 떼어낸다 |
+| `⌘K`·`⌘,` 접근성 텍스트 누락 및 읽기 전용 커서 겹침 | 명령·설정 항목에 `aria_label`을 넣고, 글을 받지 않는 화면에서는 `TextInput::set_show_cursor(false)`로 커서를 숨긴다 |
+| worktree에 `.env`·의존성 누락 및 합치기 diff 미리보기 부재 | `Repo::prepare`가 `.gitignore`에 든 `.env*`(예시 파일 제외), `node_modules`, `.venv`, `venv`만 심볼릭 링크로 잇는다. 합치기 확인창에는 `Repo::diff_stat` 파일 증감 요약을 함께 보여준다 |
+| 폴더별 완료 명령과 `⌘P` 계획 초안 유실 | `Settings::folder_checks`에 폴더별 완료 명령을 저장해 다음 `⌘T`에 미리 채우고, `Mode::Plan`을 `esc`로 닫으면 `saved_plan`에 남겨 `⌘P`로 다시 연다 |
+| `⌘N` 새 작업 화면의 모델 검색·Finder·새 폴더·원격 브랜치 부재 및 상단 잘림 | `render_draft`를 고정 헤더(프롬프트 + 폴더/Finder/실행 위치/브랜치/모델 칩 바 + 추천 이유)와 스크롤 본문(`max_h(260)`)으로 분리했다. 최근 폴더 기억(`Settings::recent_folders`), Finder 선택기(`⌘O`), 없는 경로의 `+ 새 폴더 만들기`, 검색 가능한 모델 피커(`⌘M`), `현재 폴더`/`새 워크트리` 토글 및 로컬·원격(`origin/*`) 브랜치 피커(`⌘G`, `tab`으로 `git fetch`)를 추가했다 |
+| 긴 세션 채팅 전달로 인한 압축 누락·연쇄 할루시네이션, 인계 시 목표 변질, 공유 원장·규칙 기록 부재 | `crates/core/src/ledger.rs`를 추가해 ① 1,000자 초과 릴레이·단계 지시·`@세션` 지시를 `~/.jihwi/packets/*.md`와 SQLite `packets`에 저장하고 채팅엔 짧은 포인터만 전달, ② 인계와 수동 교체(`⌘⇧H`, 0 AI 비용)를 3계층 체크포인트(불변 목표 원문 + Rust 자동 수집 git/검증/작업 상태 + 맥락 메모)로 `~/.jihwi/handoffs/*.md`와 SQLite `handoffs`에 저장, ③ `runs.sqlite`에 `rules`·`packets`·`handoffs`·`work_events` 테이블과 `~/.jihwi/ledger.md` 스냅샷을 추가해 감독 봇(`⌘B`)에 연동하고 [RULES.md](RULES.md)로 문서화했다 |
 
 ## 남은 일
 
@@ -124,9 +130,7 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 
 재현해 보지 않았다.
 
-1. **명령 목록(`⌘K`)과 설정(`⌘,`)의 접근성 텍스트가 비어 있음.** 실제 화면에서 확인했다. 화면 표시에는 문제없으나 접근성 트리에서 각 줄의 `text`가 비어 있다.
-2. **읽기 전용 입력줄(`⌘,`)에 커서가 `↑` 위에 보임.**
-3. **Dock `종료`를 실제 도는 세션이 있을 때 확인하지 않음.** 세션이 없을 때 `NSRunningApplication.terminate()`로 정상 종료되는 것은 확인했다. `may_quit` 경고는 앱 테스트(`quitting_warns_about_running_work`)로 통과했다.
+1. **Dock `종료`를 실제 도는 세션이 있을 때 확인하지 않음.** 세션이 없을 때 `NSRunningApplication.terminate()`로 정상 종료되는 것은 확인했다. `may_quit` 경고는 앱 테스트(`quitting_warns_about_running_work`)로 통과했다.
 
 ### 2. 아직 확인하지 못한 것
 

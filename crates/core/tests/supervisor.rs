@@ -1,8 +1,9 @@
 use jihwi_core::{
+    ledger::LedgerSummary,
     metrics::HostMetrics,
     supervisor::{
         BotRole, BotTurn, MentionState, SessionBrief, build_tags, parse_mention,
-        replace_mention_prefix, supervisor_prompt,
+        replace_mention_prefix, supervisor_prompt, supervisor_prompt_with_ledger,
     },
 };
 
@@ -118,4 +119,29 @@ fn supervisor_prompt_includes_host_sessions_and_recent_history() {
     assert!(prompt.contains("14:00부터 (1시간째)"));
     assert!(prompt.contains("상태 알려줘"));
     assert!(prompt.contains("누가 CPU 많이 써?"));
+}
+
+#[test]
+fn supervisor_prompt_with_ledger_includes_evidence_and_rules() {
+    let ledger = LedgerSummary {
+        ledger_file: Some("/tmp/jihwi/ledger.md".into()),
+        runs: vec!["결제 리팩토링: 작업 2/3 진행 중".into()],
+        proofs: vec!["[통과] cargo test — 12 passed".into()],
+        packets: vec!["relay-1: 긴 결과".into()],
+        handoffs: vec!["handoff-1: claude -> codex".into()],
+        rules: vec!["[통신] 긴 메시지는 파일 패킷으로 전달".into()],
+    };
+    let prompt = supervisor_prompt_with_ledger(
+        HostMetrics::default(),
+        &[],
+        &[],
+        "검증 통과했어?",
+        Some(&ledger),
+    );
+    assert!(prompt.contains("공유 작업 원장"));
+    assert!(prompt.contains("/tmp/jihwi/ledger.md"));
+    assert!(prompt.contains("[통과] cargo test — 12 passed"));
+    assert!(prompt.contains("relay-1: 긴 결과"));
+    assert!(prompt.contains("handoff-1: claude -> codex"));
+    assert!(prompt.contains("긴 메시지는 파일 패킷으로 전달"));
 }

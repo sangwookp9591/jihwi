@@ -27,7 +27,7 @@ use crate::{
     bot::BotState,
     command::{
         self, Approve, COMMANDS, Delete, Deny, Dismiss, MoveDown, MoveLeft, MoveRight, MoveUp,
-        NextAttention, Open, PlanWork, Processes, ShowCommands,
+        NextAttention, Open, Processes, ShowCommands,
     },
     input::TextInput,
     processes::Diagnosis,
@@ -409,6 +409,7 @@ impl Jihwi {
             self.palette = Some(0);
         } else if self.purpose() == Purpose::Folder {
             self.find_folders(text);
+            self.load_draft_branches(cx);
         } else if self.purpose() == Purpose::Processes {
             self.reset_process_row();
         } else if self.purpose() == Purpose::Bot {
@@ -465,10 +466,10 @@ impl Jihwi {
         }
         if self.purpose() == Purpose::Folder {
             match step {
-                Step::Up => self.step_draft(-1, 0),
-                Step::Down => self.step_draft(1, 0),
-                Step::Left => self.step_draft(0, -1),
-                Step::Right => self.step_draft(0, 1),
+                Step::Up => self.step_draft(-1, 0, cx),
+                Step::Down => self.step_draft(1, 0, cx),
+                Step::Left => self.step_draft(0, -1, cx),
+                Step::Right => self.step_draft(0, 1, cx),
             }
             cx.notify();
             return;
@@ -657,7 +658,7 @@ impl Jihwi {
 
     fn next_attention(&mut self, _: &NextAttention, window: &mut Window, cx: &mut Context<Self>) {
         if self.purpose() == Purpose::Folder {
-            self.next_effort();
+            self.draft_tab(cx);
             cx.notify();
             return;
         }
@@ -1357,6 +1358,11 @@ impl Jihwi {
                 row(theme, i == current)
                     .id(c.key)
                     .role(Role::ListBoxOption)
+                    .aria_label(SharedString::from(format!(
+                        "{} {}",
+                        c.label,
+                        command::key_label(c.key)
+                    )))
                     .justify_between()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.palette = Some(i);
@@ -1399,17 +1405,7 @@ impl Jihwi {
         match self.purpose() {
             Purpose::Command => return vec![arrows("↑↓", "이동"), enter("실행"), close],
             Purpose::Compose => return vec![enter("폴더와 모델 고르기"), close],
-            Purpose::Folder => {
-                let effort: Option<ActionOf> = Some(|| Box::new(NextAttention));
-                return vec![
-                    arrows("↑↓", "폴더"),
-                    ("←→".into(), "모델", Some(|| Box::new(MoveRight))),
-                    ("tab".into(), "effort", effort),
-                    ("⌘P".into(), "단계로 나누기", Some(|| Box::new(PlanWork))),
-                    enter("시작"),
-                    close,
-                ];
-            }
+            Purpose::Folder => return self.draft_hints(),
             Purpose::Connect => {
                 let label = if self.connected_to_selected() {
                     "연결 해제"
@@ -1493,7 +1489,14 @@ impl Jihwi {
             hints.push((keys, "이동", None));
         }
         // 지우기와 연결은 ⌘K 목록에만 두어 한 줄에 들어가게 한다.
-        let mut hidden = vec!["cmd-q", "cmd-l", "cmd-j", "cmd-u", "cmd-backspace"];
+        let mut hidden = vec![
+            "cmd-q",
+            "cmd-l",
+            "cmd-j",
+            "cmd-u",
+            "cmd-shift-h",
+            "cmd-backspace",
+        ];
         if self.detail == Detail::Open {
             hidden.extend(["cmd-shift-e", "cmd-,"]);
         }
@@ -1623,8 +1626,11 @@ impl Render for Jihwi {
             .unwrap_or_else(|| Theme::for_appearance(window.appearance()));
         self.note_shown(cx);
         let placeholder = self.placeholder();
-        self.input
-            .update(cx, |input, _| input.dress(placeholder, theme));
+        let show_cursor = self.accepts_text();
+        self.input.update(cx, |input, _| {
+            input.dress(placeholder, theme);
+            input.set_show_cursor(show_cursor);
+        });
         div()
             .key_context("Jihwi")
             .on_action(cx.listener(|this, _: &MoveUp, window, cx| this.step(Step::Up, window, cx)))
@@ -1642,6 +1648,9 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::next_attention))
             .on_action(cx.listener(Self::show_commands))
             .on_action(cx.listener(Self::new_work))
+            .on_action(cx.listener(Self::pick_folder))
+            .on_action(cx.listener(Self::pick_model_panel))
+            .on_action(cx.listener(Self::pick_branch_panel))
             .on_action(cx.listener(Self::plan_work))
             .on_action(cx.listener(Self::approve))
             .on_action(cx.listener(Self::deny))
@@ -1651,6 +1660,7 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::open_processes))
             .on_action(cx.listener(Self::open_bot))
             .on_action(cx.listener(Self::connect))
+            .on_action(cx.listener(Self::switch_session))
             .on_action(cx.listener(Self::verify))
             .on_action(cx.listener(Self::clean_up))
             .on_action(cx.listener(Self::open_settings))

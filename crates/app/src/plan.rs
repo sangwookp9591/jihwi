@@ -99,7 +99,8 @@ impl Jihwi {
     }
 
     pub(crate) fn can_plan(&self) -> bool {
-        self.purpose() == Purpose::Folder || self.browsing() && self.has_run()
+        self.purpose() == Purpose::Folder
+            || self.browsing() && (self.has_run() || self.works.saved_plan.is_some())
     }
 
     pub(crate) fn plan_work(&mut self, _: &PlanWork, window: &mut Window, cx: &mut Context<Self>) {
@@ -108,7 +109,28 @@ impl Jihwi {
             self.show_run(window, cx);
             return;
         }
+        if self.browsing()
+            && let Some(saved) = self.works.saved_plan.take()
+        {
+            self.works.calm();
+            self.works.mode = Mode::Plan(saved);
+            self.clear_input(window, cx);
+            cx.notify();
+            return;
+        }
         if self.purpose() != Purpose::Folder {
+            return;
+        }
+        if let Mode::Draft(draft) = &self.works.mode
+            && self.works.saved_plan.as_ref().is_some_and(|saved| {
+                saved.draft.prompt == draft.prompt && saved.draft.cwd() == draft.cwd()
+            })
+            && let Some(saved) = self.works.saved_plan.take()
+        {
+            self.works.calm();
+            self.works.mode = Mode::Plan(saved);
+            self.clear_input(window, cx);
+            cx.notify();
             return;
         }
         self.works.calm();
@@ -211,7 +233,14 @@ impl Jihwi {
                 planned.editing = None;
                 Mode::Plan(planned)
             }
-            Mode::Plan(Planned { draft, .. }) | Mode::Planning { draft, .. } => Mode::Draft(draft),
+            Mode::Plan(planned) => {
+                let draft = planned.draft.clone();
+                self.works.saved_plan = Some(planned);
+                self.works.warning =
+                    Some("계획을 임시 저장했습니다. ⌘P로 다시 열 수 있습니다".into());
+                Mode::Draft(draft)
+            }
+            Mode::Planning { draft, .. } => Mode::Draft(draft),
             other => other,
         };
         self.clear_input(window, cx);

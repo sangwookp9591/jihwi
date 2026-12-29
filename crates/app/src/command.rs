@@ -32,6 +32,9 @@ macro_rules! commands {
 commands! {
     Open "enter" "자세히" Jihwi::can_open;
     NewWork "cmd-n" "새 작업" Jihwi::browsing;
+    PickFolder "cmd-o" "Finder에서 폴더 열기" Jihwi::in_draft;
+    PickModel "cmd-m" "모델 검색" Jihwi::in_draft;
+    PickBranch "cmd-g" "브랜치·워크트리" Jihwi::in_draft;
     PlanWork "cmd-p" "작업 단계" Jihwi::can_plan;
     Approve "cmd-y" "허용" Jihwi::can_answer;
     Deny "cmd-shift-y" "거부" Jihwi::can_answer;
@@ -42,6 +45,7 @@ commands! {
     Interrupt "cmd-." "하던 일 멈추기" Jihwi::can_interrupt;
     Verify "cmd-t" "완료 확인" Jihwi::can_verify;
     Connect "cmd-l" "결과를 넘길 세션 연결/해제" Jihwi::can_connect;
+    SwitchSession "cmd-shift-h" "새 세션으로 인계" Jihwi::can_switch_session;
     Finish "cmd-e" "세션 끝내기" Jihwi::can_finish;
     CleanUp "cmd-shift-e" "끝난 세션 모두 정리" Jihwi::can_clean_up;
     Delete "cmd-backspace" "대화 기록까지 지우기" Jihwi::can_delete;

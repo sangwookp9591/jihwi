@@ -8,7 +8,10 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use serde_json::json;
 
-use crate::metrics::{HostMetrics, format_bytes, format_cpu, format_memory_pair};
+use crate::{
+    ledger::LedgerSummary,
+    metrics::{HostMetrics, format_bytes, format_cpu, format_memory_pair},
+};
 
 const MAX_TAG_CHARS: usize = 20;
 const HISTORY_LIMIT: usize = 8;
@@ -150,9 +153,20 @@ pub fn supervisor_prompt(
     history: &[BotTurn],
     user_message: &str,
 ) -> String {
+    supervisor_prompt_with_ledger(host, sessions, history, user_message, None)
+}
+
+pub fn supervisor_prompt_with_ledger(
+    host: HostMetrics,
+    sessions: &[SessionBrief],
+    history: &[BotTurn],
+    user_message: &str,
+    ledger: Option<&LedgerSummary>,
+) -> String {
     let mut text = String::from(
         "당신은 코딩 에이전트 세션 전체를 지켜보는 Jihwi 감독 봇입니다. \
-         도구와 명령을 실행하지 말고 아래 실시간 상태만 근거로 한국어로 간결하게 답하세요. \
+         도구와 명령을 실행하지 말고 아래 실시간 상태와 공유 작업 원장만 근거로 한국어로 간결하게 답하세요. \
+         워커 세션의 완료 주장보다 검증 증거(proofs)와 원장 상태를 우선 근거로 삼으세요. \
          직접 지시가 필요하면 사용자에게 `@태그 메시지`로 보낼 수 있다고 안내하세요.\n\n",
     );
     if host.total_memory > 0 {
@@ -191,6 +205,25 @@ pub fn supervisor_prompt(
             "- @{} ({}) [{} · {}]{res}{since}{ctx}{trouble}\n",
             s.tag, s.label, s.state, model
         ));
+    }
+    if let Some(ledger) = ledger {
+        text.push_str("\n공유 작업 원장 (SQLite + 파일):\n");
+        if let Some(path) = &ledger.ledger_file {
+            text.push_str(&format!("- 원장 파일: {}\n", path.display()));
+        }
+        let add_group = |out: &mut String, label: &str, items: &[String]| {
+            if !items.is_empty() {
+                out.push_str(&format!("- {label}:\n"));
+                for item in items {
+                    out.push_str(&format!("  - {item}\n"));
+                }
+            }
+        };
+        add_group(&mut text, "진행 중 작업", &ledger.runs);
+        add_group(&mut text, "최근 검증 증거(proofs)", &ledger.proofs);
+        add_group(&mut text, "최근 파일 패킷", &ledger.packets);
+        add_group(&mut text, "최근 3계층 인계", &ledger.handoffs);
+        add_group(&mut text, "활성 규칙", &ledger.rules);
     }
     let recent_start = history.len().saturating_sub(HISTORY_LIMIT);
     let recent = &history[recent_start..];

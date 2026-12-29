@@ -10,12 +10,13 @@ use std::{
 
 use gpui::{Context, FontWeight, MouseButton, Role, ScrollHandle, Window, div, prelude::*, px};
 use jihwi_core::{
+    ledger,
     metrics::{format_bytes, format_cpu, format_since},
     model::ago_at,
     planner::Request,
     supervisor::{
         self, BotRole, BotTurn, MentionState, SessionBrief, build_tags, parse_mention,
-        replace_mention_prefix, supervisor_prompt,
+        replace_mention_prefix, supervisor_prompt_with_ledger,
     },
 };
 
@@ -243,29 +244,14 @@ impl Jihwi {
             cx.notify();
             return;
         };
-        if self.send_to_work(&address, &message) {
-            self.bot.push(
-                BotRole::System,
-                format!("→ @{resolved_tag}: {message}"),
-                now_secs(),
-            );
-            self.clear_input(window, cx);
-            self.refresh(cx);
-            cx.notify();
-            return;
-        }
-        // 외부 세션은 기존 상세 선택 + 이어받기 흐름을 재사용한다.
-        self.select(idx, window, cx);
-        if self.resumable().is_some() {
-            self.bot.push(
-                BotRole::System,
-                format!("→ @{resolved_tag} (이어받기 요청): {message}"),
-                now_secs(),
-            );
-            self.clear_input(window, cx);
-            self.take_over_and_send(message, window, cx);
-            cx.notify();
+        let is_own = self.record(&address).is_some();
+        let can_resume = if !is_own {
+            self.select(idx, window, cx);
+            self.resumable().is_some()
         } else {
+            false
+        };
+        if !is_own && !can_resume {
             self.bot.push(
                 BotRole::System,
                 format!("@{resolved_tag}는 다른 앱 세션이라 직접 보낼 수 없습니다"),
@@ -273,7 +259,54 @@ impl Jihwi {
             );
             self.clear_input(window, cx);
             cx.notify();
+            return;
         }
+        let ledger_root = self.runs.ledger_root();
+        let (delivered, packet) = ledger::prompt_or_packet(
+            ledger_root.as_deref(),
+            "mention",
+            "bot",
+            &address,
+            &format!("@{resolved_tag} 지시"),
+            None,
+            &message,
+        );
+        if let Some(packet) = &packet {
+            self.runs.record_packet(packet);
+            self.runs.record_event(
+                "mention_packet",
+                "bot",
+                &address,
+                &format!("긴 @{} 지시 패킷화 ({})", resolved_tag, packet.id),
+                &packet.file_path.display().to_string(),
+            );
+            self.runs.refresh_ledger_file();
+        }
+        if is_own && self.send_to_work(&address, &delivered) {
+            if packet.is_none() {
+                self.runs
+                    .record_event("mention", "bot", &address, &message, "");
+                self.runs.refresh_ledger_file();
+            }
+            let shown = match &packet {
+                Some(p) => format!("→ @{resolved_tag} (패킷 {}): {}", p.id, p.summary),
+                None => format!("→ @{resolved_tag}: {message}"),
+            };
+            self.bot.push(BotRole::System, shown, now_secs());
+            self.clear_input(window, cx);
+            self.refresh(cx);
+            cx.notify();
+            return;
+        }
+        // 외부 세션은 기존 상세 선택 + 이어받기 흐름을 재사용한다.
+        self.bot.push(
+            BotRole::System,
+            format!("→ @{resolved_tag} (이어받기 요청): {message}"),
+            now_secs(),
+        );
+        self.clear_input(window, cx);
+        self.take_over_and_send(delivered, window, cx);
+        cx.notify();
     }
 
     fn ask_supervisor(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -324,7 +357,14 @@ impl Jihwi {
                 }
             })
             .collect();
-        let prompt = supervisor_prompt(self.metrics.host, &sessions, &history, &text);
+        let ledger_summary = self.runs.ledger_summary();
+        let prompt = supervisor_prompt_with_ledger(
+            self.metrics.host,
+            &sessions,
+            &history,
+            &text,
+            Some(&ledger_summary),
+        );
         let effort = self
             .works
             .settings

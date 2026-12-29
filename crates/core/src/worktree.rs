@@ -6,6 +6,7 @@
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -97,6 +98,215 @@ fn contains(dir: &Path, commit: &str) -> Result<bool> {
     Ok(output.status.success())
 }
 
+fn is_ignored(repo_top: &Path, name: &str, is_dir: bool) -> bool {
+    let query = if is_dir {
+        format!("{name}/")
+    } else {
+        name.to_owned()
+    };
+    git(repo_top, &["check-ignore", "-q", "--", &query]).is_ok_and(|o| o.status.success())
+}
+
+fn should_link_env_entry(name: &str, is_dir: bool) -> bool {
+    if is_dir {
+        matches!(name, "node_modules" | ".venv" | "venv")
+    } else {
+        (name == ".env" || name.starts_with(".env."))
+            && !matches!(name, ".env.example" | ".env.sample" | ".env.template")
+    }
+}
+
+/// `.gitignore`에 든 환경 파일·의존성 폴더를 worktree에 심볼릭 링크로 잇는다.
+/// 추적되는 파일이나 이미 있는 항목은 건드리지 않는다.
+#[cfg(unix)]
+pub fn link_env(source: &Path, worktree: &Path) {
+    let Ok(entries) = std::fs::read_dir(source) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let is_dir = file_type.is_dir();
+        if !should_link_env_entry(name_str, is_dir) {
+            continue;
+        }
+        if !is_ignored(source, name_str, is_dir) {
+            continue;
+        }
+        let dst = worktree.join(&name);
+        if dst.exists() || dst.symlink_metadata().is_ok() {
+            continue;
+        }
+        let _ = std::os::unix::fs::symlink(entry.path(), dst);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn link_env(_source: &Path, _worktree: &Path) {}
+
+/// worktree에 걸어 둔 무시 대상 심볼릭 링크를 찾는다.
+/// `node_modules/`처럼 끝 슬래시가 붙은 `.gitignore` 규칙은 심볼릭 링크에 안 걸리므로
+/// 커밋하기 전에 스테이지에서 빼야 한다.
+fn linked_env_names(repo_top: &Path, worktree: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(worktree) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.file_type().ok()?;
+            if !meta.is_symlink() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            let is_dir = entry.path().is_dir();
+            if should_link_env_entry(&name, is_dir) && is_ignored(repo_top, &name, is_dir) {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// git 저장소의 로컬·원격 브랜치 항목
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    pub remote: bool,
+    pub current: bool,
+}
+
+/// 저장소의 로컬 및 원격 브랜치 목록을 반환한다. git 저장소가 아니면 빈 목록.
+pub fn list_branches(cwd: &Path) -> Vec<Branch> {
+    if ask(cwd, &["rev-parse", "--show-toplevel"]).is_err() {
+        return Vec::new();
+    }
+    let Ok(output) = git(
+        cwd,
+        &[
+            "for-each-ref",
+            "--format=%(HEAD)%09%(refname:short)%09%(refname)%09%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut branches: Vec<Branch> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let head = parts.next()?;
+            let name = parts.next()?;
+            let full_ref = parts.next()?;
+            let symref = parts.next().unwrap_or("");
+            if !symref.is_empty() || name.is_empty() {
+                return None;
+            }
+            Some(Branch {
+                name: name.to_owned(),
+                remote: full_ref.starts_with("refs/remotes/"),
+                current: head == "*",
+            })
+        })
+        .collect();
+    branches.sort_by(|a, b| {
+        b.current
+            .cmp(&a.current)
+            .then(a.remote.cmp(&b.remote))
+            .then(a.name.cmp(&b.name))
+    });
+    branches
+}
+
+/// 원격 저장소의 최신 브랜치 정보를 가져온다.
+pub fn fetch(cwd: &Path) -> Result<()> {
+    ask(cwd, &["fetch", "--all", "--prune"])?;
+    Ok(())
+}
+
+fn slugify(hint: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in hint.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "work".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 지정한 브랜치/커밋(`base_ref`)을 기준으로 단일 세션용 git worktree를 만든다.
+pub fn create_session_worktree(
+    cwd: &Path,
+    base_ref: &str,
+    grounds: &Path,
+    hint: &str,
+) -> Result<PathBuf> {
+    let repo = Repo::find(cwd).context("git 저장소가 아님")?;
+    let commit = ask(
+        &repo.top,
+        &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
+    )?;
+    let slug = slugify(hint);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let repo_name = repo
+        .top
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(slugify)
+        .unwrap_or_else(|| "repo".to_owned());
+    let branch_name = format!("jihwi/{slug}-{stamp}");
+    let dir_name = format!("{repo_name}-{slug}-{stamp}");
+    let wt_dir = grounds.join("sessions").join(dir_name);
+    if let Some(parent) = wt_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    quietly(
+        &repo.top,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &branch_name,
+            &wt_dir.to_string_lossy(),
+            &commit,
+        ],
+    )?;
+    link_env(&repo.top, &wt_dir);
+    let session_cwd = wt_dir.join(&repo.prefix);
+    if session_cwd.is_dir() {
+        Ok(session_cwd)
+    } else {
+        Ok(wt_dir)
+    }
+}
+
 impl Repo {
     /// git 저장소가 아니거나 커밋이 없으면 None
     pub fn find(cwd: &Path) -> Option<Self> {
@@ -143,6 +353,7 @@ impl Repo {
             "커밋된 폴더가 아님: {}",
             self.prefix.display()
         );
+        link_env(&self.top, folder);
         let start = Some(ask(folder, &["rev-parse", "HEAD"])?);
         Ok(Ground {
             cwd,
@@ -164,6 +375,12 @@ impl Repo {
         let open = ask(folder, &["diff", "--name-only", "--diff-filter=U"])?;
         ensure!(open.is_empty(), "충돌을 해결하지 않은 파일이 있음: {open}");
         ask(folder, &["add", "-A"])?;
+        for name in linked_env_names(&self.top, folder) {
+            let _ = git(
+                folder,
+                &["rm", "--cached", "-q", "--ignore-unmatch", "--", &name],
+            );
+        }
         let merging = ask(folder, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok();
         let changed = !git(folder, &["diff", "--cached", "--quiet"])?
             .status
@@ -214,6 +431,41 @@ impl Repo {
             lines.extend(Some(stat).filter(|s| !s.is_empty()));
         }
         Ok((!lines.is_empty()).then(|| lines.join(", ")))
+    }
+
+    /// 합치면 바뀌는 파일 목록과 증감 요약. 최대 40줄만 남긴다.
+    pub fn diff_stat(&self, commits: &[String]) -> Result<Option<String>> {
+        const MAX_LINES: usize = 40;
+        let mut parts = Vec::new();
+        for commit in commits {
+            let range = format!("HEAD...{commit}");
+            let stat = ask(
+                &self.top,
+                &[
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--stat=72",
+                    "--no-color",
+                    &range,
+                ],
+            )?;
+            if !stat.is_empty() {
+                parts.push(stat);
+            }
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let joined = parts.join("\n---\n");
+        let lines: Vec<&str> = joined.lines().collect();
+        if lines.len() > MAX_LINES {
+            let mut clipped = lines[..MAX_LINES].join("\n");
+            clipped.push_str("\n... (이하 생략)");
+            Ok(Some(clipped))
+        } else {
+            Ok(Some(joined))
+        }
     }
 
     /// 사용자의 폴더에 합친다. `folder`에서 먼저 합쳐 보고, 충돌하면 사용자의 폴더는 건드리지 않는다.

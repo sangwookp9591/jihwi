@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     audit,
     budget::BudgetState,
+    ledger::{HandoffRecord, LEDGER_RETENTION_DAYS, Packet, RuleEntry, WorkEvent},
     plan::{Assigned, DEBATERS, Pattern, Plan, Step},
     review::{self, Verdict},
     routing::{Duty, Need, Rules, Topic},
@@ -1257,6 +1258,41 @@ impl Journal {
                  kind TEXT NOT NULL,
                  ok INTEGER NOT NULL,
                  detail TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS packets (
+                 id TEXT PRIMARY KEY,
+                 at INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 sender TEXT NOT NULL,
+                 receiver TEXT NOT NULL,
+                 goal TEXT NOT NULL,
+                 file_path TEXT NOT NULL,
+                 summary TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS handoffs (
+                 id TEXT PRIMARY KEY,
+                 at INTEGER NOT NULL,
+                 from_session TEXT NOT NULL,
+                 to_session TEXT NOT NULL,
+                 goal TEXT NOT NULL,
+                 file_path TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS rules (
+                 id TEXT PRIMARY KEY,
+                 updated_at INTEGER NOT NULL,
+                 category TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 detail TEXT NOT NULL,
+                 active INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS work_events (
+                 id INTEGER PRIMARY KEY,
+                 at INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 target TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 detail TEXT NOT NULL
              );",
         )?;
         Ok(Self { db })
@@ -1318,6 +1354,174 @@ impl Journal {
     pub fn forget_proofs(&self) -> Result<()> {
         self.db.execute("DELETE FROM proofs", [])?;
         Ok(())
+    }
+
+    pub fn sync_rules(&self, rules: &[RuleEntry]) -> Result<()> {
+        for rule in rules {
+            self.db.execute(
+                "INSERT INTO rules (id, updated_at, category, title, detail, active)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (id) DO UPDATE SET
+                     updated_at = excluded.updated_at,
+                     category = excluded.category,
+                     title = excluded.title,
+                     detail = excluded.detail,
+                     active = excluded.active",
+                params![
+                    rule.id,
+                    rule.updated_at,
+                    rule.category,
+                    rule.title,
+                    rule.detail,
+                    rule.active
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn active_rules(&self) -> Result<Vec<RuleEntry>> {
+        let mut query = self.db.prepare(
+            "SELECT id, updated_at, category, title, detail, active
+             FROM rules WHERE active = 1 ORDER BY rowid",
+        )?;
+        let rows = query.query_map([], |r| {
+            Ok(RuleEntry {
+                id: r.get(0)?,
+                updated_at: r.get(1)?,
+                category: r.get(2)?,
+                title: r.get(3)?,
+                detail: r.get(4)?,
+                active: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn record_packet(&self, packet: &Packet) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO packets (id, at, kind, sender, receiver, goal, file_path, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (id) DO UPDATE SET
+                 summary = excluded.summary,
+                 file_path = excluded.file_path",
+            params![
+                packet.id,
+                packet.at,
+                packet.kind,
+                packet.sender,
+                packet.receiver,
+                packet.goal,
+                packet.file_path.display().to_string(),
+                packet.summary
+            ],
+        )?;
+        self.db.execute(
+            "DELETE FROM packets WHERE at < ?1",
+            [packet.at - LEDGER_RETENTION_DAYS * 24 * 60 * 60],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_packets(&self, limit: usize) -> Result<Vec<Packet>> {
+        let mut query = self.db.prepare(
+            "SELECT id, at, kind, sender, receiver, goal, file_path, summary
+             FROM packets ORDER BY at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = query.query_map([limit as i64], |r| {
+            let path: String = r.get(6)?;
+            Ok(Packet {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                kind: r.get(2)?,
+                sender: r.get(3)?,
+                receiver: r.get(4)?,
+                goal: r.get(5)?,
+                file_path: PathBuf::from(path),
+                summary: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn record_handoff(&self, handoff: &HandoffRecord) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO handoffs (id, at, from_session, to_session, goal, file_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (id) DO UPDATE SET
+                 to_session = excluded.to_session,
+                 file_path = excluded.file_path",
+            params![
+                handoff.id,
+                handoff.at,
+                handoff.from_session,
+                handoff.to_session,
+                handoff.goal,
+                handoff.file_path.display().to_string(),
+            ],
+        )?;
+        self.db.execute(
+            "DELETE FROM handoffs WHERE at < ?1",
+            [handoff.at - LEDGER_RETENTION_DAYS * 24 * 60 * 60],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_handoffs(&self, limit: usize) -> Result<Vec<HandoffRecord>> {
+        let mut query = self.db.prepare(
+            "SELECT id, at, from_session, to_session, goal, file_path
+             FROM handoffs ORDER BY at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = query.query_map([limit as i64], |r| {
+            let path: String = r.get(5)?;
+            Ok(HandoffRecord {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                from_session: r.get(2)?,
+                to_session: r.get(3)?,
+                goal: r.get(4)?,
+                file_path: PathBuf::from(path),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn record_event(&self, event: &WorkEvent) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO work_events (at, kind, actor, target, summary, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event.at,
+                event.kind,
+                event.actor,
+                event.target,
+                event.summary,
+                event.detail
+            ],
+        )?;
+        self.db.execute(
+            "DELETE FROM work_events WHERE at < ?1",
+            [event.at - LEDGER_RETENTION_DAYS * 24 * 60 * 60],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_events(&self, limit: usize) -> Result<Vec<WorkEvent>> {
+        let mut query = self.db.prepare(
+            "SELECT at, kind, actor, target, summary, detail
+             FROM work_events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = query.query_map([limit as i64], |r| {
+            Ok(WorkEvent {
+                at: r.get(0)?,
+                kind: r.get(1)?,
+                actor: r.get(2)?,
+                target: r.get(3)?,
+                summary: r.get(4)?,
+                detail: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// 끝맺지 않은 작업. 먼저 시작한 것부터이고, 해석하지 못한 것은 수만 센다.

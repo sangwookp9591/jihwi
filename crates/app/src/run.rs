@@ -17,6 +17,7 @@ use gpui::{
 };
 use jihwi_core::{
     budget::BudgetState,
+    ledger::{self, HandoffRecord, LedgerSummary, Packet, WorkEvent},
     model::{Certainty, Fact, LinkKind},
     plan::Pattern,
     run::{Action, Journal, MAX_ATTEMPTS, Phase, Proof, Run},
@@ -140,6 +141,128 @@ impl Runs {
         self.grounds.join(id)
     }
 
+    pub(crate) fn grounds(&self) -> PathBuf {
+        if !self.grounds.as_os_str().is_empty() {
+            self.grounds.clone()
+        } else {
+            std::env::home_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".jihwi/worktrees")
+        }
+    }
+
+    /// 패킷·인계 체크포인트·공유 원장(`ledger.md`)을 둘 상위 폴더.
+    /// `load_runs`를 부르지 않은 테스트에서는 `None`이다.
+    pub(crate) fn ledger_root(&self) -> Option<PathBuf> {
+        self.journal.as_ref()?;
+        (!self.grounds.as_os_str().is_empty())
+            .then(|| self.grounds.parent().map(Path::to_path_buf))
+            .flatten()
+    }
+
+    pub(crate) fn record_packet(&self, packet: &Packet) {
+        if let Some(journal) = &self.journal {
+            let _ = journal.record_packet(packet);
+        }
+    }
+
+    pub(crate) fn record_handoff(&self, handoff: &HandoffRecord) {
+        if let Some(journal) = &self.journal {
+            let _ = journal.record_handoff(handoff);
+        }
+    }
+
+    pub(crate) fn record_event(
+        &self,
+        kind: &str,
+        actor: &str,
+        target: &str,
+        summary: &str,
+        detail: &str,
+    ) {
+        if let Some(journal) = &self.journal {
+            let _ = journal.record_event(&WorkEvent {
+                at: ledger::now_secs(),
+                kind: kind.to_owned(),
+                actor: actor.to_owned(),
+                target: target.to_owned(),
+                summary: summary.to_owned(),
+                detail: detail.to_owned(),
+            });
+        }
+    }
+
+    pub(crate) fn ledger_summary(&self) -> LedgerSummary {
+        let ledger_file = self.ledger_root().map(|root| root.join("ledger.md"));
+        let runs: Vec<String> = self
+            .list
+            .iter()
+            .map(|live| {
+                let (state, _) = summary(&live.run);
+                format!("{}: {state}", title(&live.run.plan.task))
+            })
+            .collect();
+        let (proofs, packets, handoffs, rules) = match &self.journal {
+            Some(journal) => {
+                let proofs = journal
+                    .proofs(8)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| {
+                        let status = if p.ok { "통과" } else { "실패" };
+                        format!("[{status}] {} · {} ({})", p.kind, p.step, title(&p.task))
+                    })
+                    .collect();
+                let packets = journal
+                    .recent_packets(6)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| format!("{}: {} → {} ({})", p.id, p.sender, p.receiver, p.goal))
+                    .collect();
+                let handoffs = journal
+                    .recent_handoffs(6)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| {
+                        format!(
+                            "{}: {} → {} ({})",
+                            h.id, h.from_session, h.to_session, h.goal
+                        )
+                    })
+                    .collect();
+                let rules = journal
+                    .active_rules()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| format!("[{}] {}", r.category, r.title))
+                    .collect();
+                (proofs, packets, handoffs, rules)
+            }
+            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        };
+        LedgerSummary {
+            ledger_file,
+            runs,
+            proofs,
+            packets,
+            handoffs,
+            rules,
+        }
+    }
+
+    pub(crate) fn refresh_ledger_file(&self) {
+        let Some(root) = self.ledger_root() else {
+            return;
+        };
+        let summary = self.ledger_summary();
+        let events = self
+            .journal
+            .as_ref()
+            .and_then(|j| j.recent_events(12).ok())
+            .unwrap_or_default();
+        let _ = ledger::write_ledger_markdown(&root, &summary, &events);
+    }
+
     /// 나눈 작업의 단계를 확인하는 중인지
     pub fn checks(&self, address: &str) -> bool {
         self.list.iter().any(|l| l.checking.contains_key(address))
@@ -248,6 +371,7 @@ impl Jihwi {
     pub fn load_runs(&mut self, file: &Path, grounds: PathBuf) {
         self.runs.grounds = grounds;
         let loaded = Journal::open(file).and_then(|journal| {
+            let _ = journal.sync_rules(&ledger::default_rules(ledger::now_secs()));
             let runs = journal.open_runs();
             self.runs.journal = Some(journal);
             runs
@@ -259,6 +383,13 @@ impl Jihwi {
                 return;
             }
         };
+        self.runs.record_event(
+            "boot",
+            "jihwi",
+            "ledger",
+            "규칙 동기화 및 작업 기록 로드",
+            &format!("진행 중 작업 {}개", runs.len()),
+        );
         let mut notes = match &runs[..] {
             [] => Vec::new(),
             [run] => vec![format!(
@@ -278,6 +409,7 @@ impl Jihwi {
         }
         self.runs.list = runs.into_iter().map(Live::new).collect();
         self.runs.shown = None;
+        self.runs.refresh_ledger_file();
     }
 
     /// 지금 보거나 고른 작업
@@ -489,14 +621,21 @@ impl Jihwi {
         {
             self.works.warning = Some(format!("작업을 저장하지 못함. {e:#}"));
         }
+        self.runs.refresh_ledger_file();
     }
 
     fn act(&mut self, id: &str, action: Action, cx: &mut Context<Self>) -> Vec<Action> {
+        let ledger_root = self.runs.ledger_root();
         let Some(live) = self.runs.get_mut(id) else {
             return Vec::new();
         };
         let run = &mut live.run;
-        let (id, repo, root) = (run.id.clone(), run.repo.clone(), run.root.clone());
+        let (id, repo, root, run_goal) = (
+            run.id.clone(),
+            run.repo.clone(),
+            run.root.clone(),
+            run.plan.task.clone(),
+        );
         let place = |seat, who| Place {
             run: id.clone(),
             seat,
@@ -571,6 +710,26 @@ impl Jihwi {
                 cwd,
                 prompt,
             } => {
+                let (prompt, packet) = ledger::prompt_or_packet(
+                    ledger_root.as_deref(),
+                    "step",
+                    "coordinator",
+                    &format!("run:{id}:seat-{seat}"),
+                    &run_goal,
+                    None,
+                    &prompt,
+                );
+                if let Some(packet) = packet {
+                    self.runs.record_packet(&packet);
+                    self.runs.record_event(
+                        "packet",
+                        "coordinator",
+                        &packet.receiver,
+                        &format!("긴 단계 지시 패킷화 ({})", packet.id),
+                        &packet.file_path.display().to_string(),
+                    );
+                    self.runs.refresh_ledger_file();
+                }
                 self.leave_seat(&place(seat, who));
                 let spec = Spec {
                     provider: assigned.provider,
@@ -600,6 +759,27 @@ impl Jihwi {
                     return run.renew(seat);
                 }
                 let key = work.key;
+                let receiver = work.record.address.clone();
+                let (prompt, packet) = ledger::prompt_or_packet(
+                    ledger_root.as_deref(),
+                    "step",
+                    "coordinator",
+                    &receiver,
+                    &run_goal,
+                    None,
+                    &prompt,
+                );
+                if let Some(packet) = packet {
+                    self.runs.record_packet(&packet);
+                    self.runs.record_event(
+                        "packet",
+                        "coordinator",
+                        &receiver,
+                        &format!("긴 추가 지시 패킷화 ({})", packet.id),
+                        &packet.file_path.display().to_string(),
+                    );
+                    self.runs.refresh_ledger_file();
+                }
                 self.works.tell(key, &prompt);
                 Vec::new()
             }
@@ -957,12 +1137,19 @@ impl Jihwi {
         let clash = run.clash.clone().filter(|_| end == End::Merge);
         cx.spawn(async move |this, cx| {
             let found = repo.clone();
-            let (changes, same) = cx
+            let (changes, diff_stat, same) = cx
                 .background_spawn(async move {
                     // 그사이 사용자가 커밋했으면 충돌이 없어졌을 수 있어 먼저 다시 합쳐 본다.
                     let now = found.as_ref().and_then(|r| r.head().ok());
                     let same = clash.is_some_and(|c| Some(c.head) == now);
-                    (found.map(|r| r.summary(&results)).transpose(), same)
+                    let stat = if end == End::Merge {
+                        found
+                            .as_ref()
+                            .and_then(|r| r.diff_stat(&results).ok().flatten())
+                    } else {
+                        None
+                    };
+                    (found.map(|r| r.summary(&results)).transpose(), stat, same)
                 })
                 .await;
             let end = if same { End::Resolve } else { end };
@@ -970,7 +1157,8 @@ impl Jihwi {
                 let here = matches!(this.works.mode, Mode::Run);
                 let same = this.run_now().is_some_and(|r| r.id == id);
                 if here && same {
-                    let confirm = this.confirm_run(end, repo, changes.map(Option::flatten));
+                    let confirm =
+                        this.confirm_run(end, repo, changes.map(Option::flatten), diff_stat);
                     this.works.mode = Mode::Confirm(confirm);
                     cx.notify();
                 }
@@ -985,6 +1173,7 @@ impl Jihwi {
         end: End,
         repo: Option<Repo>,
         changes: Result<Option<String>>,
+        diff_stat: Option<String>,
     ) -> Confirm {
         let mut detail = Vec::new();
         let run = self.run_now();
@@ -1051,21 +1240,25 @@ impl Jihwi {
                 "교차 검토를 받지 못한 단계가 {unreviewed}개 있습니다."
             ));
         }
-        let mut note = None;
+        let mut notes = Vec::new();
         if end == End::Merge
             && let Some(run) = run
         {
-            let notes = run.resolved_notes();
-            if !notes.is_empty() {
-                let written: Vec<&str> = notes.into_iter().filter(|n| !n.is_empty()).collect();
+            let resolved = run.resolved_notes();
+            if !resolved.is_empty() {
+                let written: Vec<&str> = resolved.into_iter().filter(|n| !n.is_empty()).collect();
                 if written.is_empty() {
                     detail.push("충돌 풀기 세션이 답을 남기지 않았습니다.".into());
                 } else {
                     detail.push("충돌을 푼 세션의 답:".into());
-                    note = Some(written.join("\n---\n"));
+                    notes.push(written.join("\n---\n"));
                 }
             }
         }
+        if let Some(stat) = diff_stat {
+            notes.push(format!("변경 파일:\n{stat}"));
+        }
+        let note = (!notes.is_empty()).then(|| notes.join("\n\n"));
         detail.push("이 작업의 세션을 모두 끝냅니다. 대화 기록은 남습니다.".into());
         let name = run.map(|r| title(&r.plan.task)).unwrap_or_default();
         let (action, word) = match (end, &repo) {

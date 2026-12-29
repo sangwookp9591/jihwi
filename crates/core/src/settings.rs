@@ -1,7 +1,7 @@
 //! 사용자가 고른 설정. 사람이 읽을 수 있는 JSON 파일 하나에 저장한다.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -9,6 +9,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{model::Fact, session::Provider};
+
+const MAX_RECENT_FOLDERS: usize = 20;
 
 /// 컨텍스트가 찬 세션에 새 메시지를 보낼 때 할 일
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +35,10 @@ pub struct Settings {
     pub disconnected: Vec<Provider>,
     /// 화면에서 뺀 세션의 주소. 다시 일을 시작하면 지운다.
     pub hidden: Vec<String>,
+    /// 폴더별 기본 완료 확인 명령
+    pub folder_checks: BTreeMap<String, String>,
+    /// 최근 작업에 사용한 폴더. 앞일수록 최근이다.
+    pub recent_folders: Vec<String>,
 }
 
 impl Default for Settings {
@@ -45,6 +51,8 @@ impl Default for Settings {
             sessions: 6,
             disconnected: Vec::new(),
             hidden: Vec::new(),
+            folder_checks: BTreeMap::new(),
+            recent_folders: Vec::new(),
         }
     }
 }
@@ -85,6 +93,16 @@ impl Settings {
 
     pub fn connected(&self, provider: Provider) -> bool {
         !self.disconnected.contains(&provider)
+    }
+
+    pub fn remember_folder(&mut self, path: &Path) {
+        let text = path.to_string_lossy().into_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.recent_folders.retain(|p| p != &text);
+        self.recent_folders.insert(0, text);
+        self.recent_folders.truncate(MAX_RECENT_FOLDERS);
     }
 
     pub fn toggle(&mut self, provider: Provider) {

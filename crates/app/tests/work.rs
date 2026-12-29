@@ -1951,10 +1951,15 @@ async fn conflict_resolution_answer_is_shown_before_merging(cx: &mut TestAppCont
     assert_eq!(app.purpose(), Purpose::Confirm);
     let note = app
         .view
-        .read_with(&app.cx, |v, _| v.confirm_note().map(str::to_owned));
-    assert_eq!(
-        note.as_deref(),
-        Some("양쪽을 살리고 중복 줄만 정리했습니다.")
+        .read_with(&app.cx, |v, _| v.confirm_note().map(str::to_owned))
+        .unwrap_or_default();
+    assert!(
+        note.contains("양쪽을 살리고 중복 줄만 정리했습니다."),
+        "{note}"
+    );
+    assert!(
+        note.contains("변경 파일:") && note.contains("mine.txt"),
+        "{note}"
     );
     app.keys("enter");
     app.wait(200);
@@ -2188,4 +2193,273 @@ async fn supervisor_bot_mentions_and_routes_to_session(cx: &mut TestAppContext) 
 
     app.keys("escape");
     assert_eq!(app.purpose(), Purpose::Find);
+}
+
+#[gpui::test]
+async fn folder_check_command_is_remembered(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let first = app.begin("첫 세션", "claude:check1");
+    app.event(first, Update::Idle);
+    app.keys("cmd-t");
+    app.text("pnpm test");
+    app.keys("enter");
+
+    let saved = app.view.read_with(&app.cx, |v, _| {
+        v.settings()
+            .folder_checks
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(saved, vec!["pnpm test".to_owned()]);
+
+    // 같은 폴더의 새 세션에서 ⌘T를 열면 기억해 둔 명령이 미리 채워진다.
+    let second = app.begin("둘째 세션", "claude:check2");
+    app.event(second, Update::Idle);
+    app.keys("cmd-t");
+    let prefilled = app.view.read_with(&app.cx, |v, cx| v.input_text(cx));
+    assert_eq!(prefilled, "pnpm test");
+}
+
+#[gpui::test]
+async fn dismissed_plan_is_restored_with_cmd_p(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.split(vec![piece("가", &[], "a")]);
+    assert_eq!(app.purpose(), Purpose::Plan);
+
+    // esc로 닫아도 계획 초안이 남고 ⌘P로 다시 열린다 (새로 나누기 호출 없음).
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Folder);
+    app.keys("cmd-p");
+    assert_eq!(app.purpose(), Purpose::Plan);
+    assert!(app.view.read_with(&app.cx, |v, _| v.plan().is_some()));
+}
+
+#[gpui::test]
+async fn draft_model_search_filters_and_selects_model(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.keys("cmd-n");
+    app.text("로그인 화면 개선");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Folder);
+
+    app.keys("cmd-m");
+    assert_eq!(app.purpose(), Purpose::Folder);
+    app.text("haiku");
+    app.keys("enter enter");
+
+    let spec = &app.log.lock().unwrap().specs[0];
+    assert_eq!(spec.prompt, "로그인 화면 개선");
+    assert_eq!(spec.model.as_deref(), Some("haiku"));
+}
+
+#[gpui::test]
+async fn draft_creates_new_folder_from_typed_path(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let base = std::env::temp_dir().join(format!("jihwi-new-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let target = base.join("fresh-project");
+
+    app.keys("cmd-n");
+    app.text("새 프로젝트 초기화");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Folder);
+
+    app.text(&target.display().to_string());
+    // 첫 번째 Enter는 없는 경로를 새로 생성하고 Draft 목록에 등록한다.
+    app.keys("enter");
+    assert!(target.is_dir(), "입력한 경로에 새 폴더가 생성되어야 한다");
+    assert_eq!(app.purpose(), Purpose::Folder);
+    let recent = app
+        .view
+        .read_with(&app.cx, |v, _| v.settings().recent_folders.clone());
+    assert_eq!(recent.first(), Some(&target.display().to_string()));
+
+    // 두 번째 Enter로 방금 만든 폴더에서 작업을 시작한다.
+    app.keys("enter");
+    assert_eq!(app.log.lock().unwrap().specs[0].cwd, target);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+async fn draft_remote_branch_creates_session_worktree(cx: &mut TestAppContext) {
+    let base = std::env::temp_dir().join(format!("jihwi-draft-wt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let bare = base.join("origin.git");
+    let repo_dir = base.join("repo");
+    let other_dir = base.join("other");
+    let grounds = base.join("grounds");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    git(&repo_dir, &["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+    git(&repo_dir, &["add", "."]);
+    git(&repo_dir, &["commit", "-m", "init"]);
+    git(
+        &repo_dir,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git(&repo_dir, &["push", "-u", "origin", "main"]);
+
+    git(
+        &base,
+        &["clone", bare.to_str().unwrap(), other_dir.to_str().unwrap()],
+    );
+    git(&other_dir, &["checkout", "-b", "feature/login"]);
+    std::fs::write(other_dir.join("login.txt"), "remote branch\n").unwrap();
+    git(&other_dir, &["add", "login.txt"]);
+    git(&other_dir, &["commit", "-m", "login"]);
+    git(&other_dir, &["push", "-u", "origin", "feature/login"]);
+    git(&repo_dir, &["fetch", "--all"]);
+
+    let mut app = App::open(cx).await;
+    app.view.update(&mut app.cx, |view, cx| {
+        view.load_runs(&base.join("runs.sqlite"), grounds.clone());
+        view.set_facts(
+            vec![Fact::Node {
+                address: "codex:repo".into(),
+                agent: "codex".into(),
+                label: "저장소 세션".into(),
+                state: "idle".into(),
+                cwd: Some(repo_dir.display().to_string()),
+                pid: Some(99),
+                model: None,
+            }],
+            cx,
+        );
+    });
+    app.cx.run_until_parked();
+
+    app.keys("cmd-n");
+    app.text("원격 브랜치 기반 로그인 작업");
+    app.keys("enter");
+    app.cx.run_until_parked();
+
+    app.keys("cmd-g");
+    app.text("origin/feature/login");
+    app.keys("enter enter");
+    app.cx.run_until_parked();
+
+    let launched = app.log.lock().unwrap().specs[0].cwd.clone();
+    assert!(
+        launched.starts_with(grounds.join("sessions")),
+        "세션 워크트리에서 시작해야 한다: {launched:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(launched.join("login.txt")).unwrap(),
+        "remote branch\n"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+async fn long_relay_uses_file_packet_and_records_in_ledger(cx: &mut TestAppContext) {
+    let base = std::env::temp_dir().join(format!("jihwi-relay-pkt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut app = App::open(cx).await;
+    app.view.update(&mut app.cx, |view, _| {
+        view.load_runs(&base.join("runs.sqlite"), base.join("worktrees"));
+    });
+
+    app.begin("받는일", "claude:b");
+    app.begin("주는일", "claude:a");
+    app.keys("cmd-l");
+    app.text("받는일");
+    app.keys("enter");
+
+    let long_result = "세부 분석 결과 ".repeat(200);
+    app.event(1, Update::Text(long_result.clone()));
+    app.event(1, Update::Idle);
+
+    let calls = app.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains("[작업 패킷 relay-"), "{}", calls[0]);
+    assert!(calls[0].contains("packets/relay-"), "{}", calls[0]);
+    assert!(calls[0].len() < long_result.len());
+
+    let ledger_md = std::fs::read_to_string(base.join("ledger.md")).unwrap();
+    assert!(ledger_md.contains("적용 중인 규칙"));
+    assert!(ledger_md.contains("relay-"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+async fn manual_switch_session_hands_over_with_three_tier_checkpoint(cx: &mut TestAppContext) {
+    let base = std::env::temp_dir().join(format!("jihwi-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut app = App::open(cx).await;
+    app.view.update(&mut app.cx, |view, _| {
+        view.load_runs(&base.join("runs.sqlite"), base.join("worktrees"));
+    });
+
+    let old = app.begin("결제 API 멱등성 적용", "claude:old");
+    app.event(old, Update::Text("컨트롤러 수정 완료".into()));
+    app.event(old, Update::Idle);
+    app.calls();
+
+    app.keys("cmd-shift-h");
+    let calls = app.calls();
+    assert!(
+        calls.iter().any(|c| c == "0 close"),
+        "이전 세션을 닫고 새 세션으로 교체해야 한다: {calls:?}"
+    );
+    let spec = &app.log.lock().unwrap().specs[1];
+    assert!(spec.prompt.contains("3계층 체크포인트 인계"));
+    assert!(spec.prompt.contains("결제 API 멱등성 적용"));
+    assert!(spec.prompt.contains("handoffs/handoff-"));
+    assert!(spec.prompt.contains("컨트롤러 수정 완료"));
+
+    let ledger_md = std::fs::read_to_string(base.join("ledger.md")).unwrap();
+    assert!(ledger_md.contains("handoff-"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+async fn bot_mention_long_message_is_packetized_and_logged(cx: &mut TestAppContext) {
+    let base = std::env::temp_dir().join(format!("jihwi-bot-pkt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut app = App::open(cx).await;
+    app.view.update(&mut app.cx, |view, _| {
+        view.load_runs(&base.join("runs.sqlite"), base.join("worktrees"));
+    });
+
+    let work = app.begin("작업세션", "claude:worker");
+    app.event(work, Update::Idle);
+    app.calls();
+
+    app.keys("cmd-b");
+    app.text("@");
+    app.keys("tab");
+    let tag = app
+        .view
+        .read_with(&app.cx, |v, cx| v.input_text(cx))
+        .trim()
+        .to_owned();
+    let long_instruction = "상세 작업 명세 ".repeat(200);
+    app.text(&format!("{tag} {long_instruction}"));
+    app.keys("enter");
+
+    let calls = app.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains("[작업 패킷 mention-"), "{}", calls[0]);
+    assert!(calls[0].contains("packets/mention-"), "{}", calls[0]);
+
+    let ledger_md = std::fs::read_to_string(base.join("ledger.md")).unwrap();
+    assert!(ledger_md.contains("mention-"));
+    let _ = std::fs::remove_dir_all(&base);
 }

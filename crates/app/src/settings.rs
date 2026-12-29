@@ -85,7 +85,7 @@ impl Jihwi {
     }
 
     /// 연결된 구독의 모델과 전체 목록에서의 자리
-    fn usable(&self) -> Vec<(usize, &Choice)> {
+    pub(crate) fn usable(&self) -> Vec<(usize, &Choice)> {
         let models = self.works.models.iter().enumerate();
         models
             .filter(|(_, m)| self.works.settings.connected(m.provider))
@@ -321,6 +321,7 @@ impl Jihwi {
             row(theme, i == at)
                 .id(("setting", i))
                 .role(Role::ListBoxOption)
+                .aria_label(gpui::SharedString::from(format!("{name}, {value}")))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.works.mode = Mode::Settings(i);
                     this.step_settings(0, 1, cx);

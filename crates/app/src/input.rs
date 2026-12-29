@@ -57,6 +57,7 @@ pub struct TextInput {
     content: SharedString,
     placeholder: SharedString,
     theme: Theme,
+    show_cursor: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -293,6 +294,7 @@ impl TextInput {
             content: "".into(),
             placeholder: "".into(),
             theme: crate::theme::DARK,
+            show_cursor: true,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -310,6 +312,11 @@ impl TextInput {
     pub fn dress(&mut self, placeholder: String, theme: Theme) {
         self.placeholder = placeholder.into();
         self.theme = theme;
+    }
+
+    /// 읽기 전용 입력줄에서는 커서를 숨긴다.
+    pub fn set_show_cursor(&mut self, show: bool) {
+        self.show_cursor = show;
     }
 
     pub fn set_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
@@ -602,18 +609,7 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
-        let (selection, cursor) = if selected_range.is_empty() {
-            (
-                None,
-                Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(1.5), bounds.bottom() - bounds.top()),
-                    ),
-                    color(input.theme.text),
-                )),
-            )
-        } else {
+        let (selection, cursor) = if !selected_range.is_empty() {
             (
                 Some(fill(
                     Bounds::from_corners(
@@ -630,6 +626,19 @@ impl Element for TextElement {
                 )),
                 None,
             )
+        } else if input.show_cursor {
+            (
+                None,
+                Some(fill(
+                    Bounds::new(
+                        point(bounds.left() + cursor_pos, bounds.top()),
+                        size(px(1.5), bounds.bottom() - bounds.top()),
+                    ),
+                    color(input.theme.text),
+                )),
+            )
+        } else {
+            (None, None)
         };
         PrepaintState {
             line: Some(line),
