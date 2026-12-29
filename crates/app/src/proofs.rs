@@ -19,6 +19,7 @@ const SHOWN: usize = 200;
 impl Jihwi {
     pub(crate) fn can_open_proofs(&self) -> bool {
         matches!(self.works.mode, Mode::Browse | Mode::Run | Mode::Runs)
+            && !self.runs.editing_check()
     }
 
     pub(crate) fn open_proofs(&mut self, _: &Proofs, window: &mut Window, cx: &mut Context<Self>) {

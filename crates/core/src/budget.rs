@@ -48,10 +48,22 @@ impl Budget {
 
     /// 상태를 정한 창
     pub fn tightest(&self, now: i64) -> Option<&Window> {
-        let rank = |w: &Window| (w.state(now), w.pace(now).unwrap_or_default());
         self.windows.iter().max_by(|a, b| {
-            let (a, b) = (rank(a), rank(b));
-            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+            let (sa, sb) = (a.state(now), b.state(now));
+            sa.cmp(&sb).then_with(|| {
+                if sa == BudgetState::Exhausted {
+                    // 둘 다 소진됐으면 리셋이 더 먼 창(주간 리셋)을 기준으로 보여준다.
+                    a.resets_at
+                        .unwrap_or(0)
+                        .cmp(&b.resets_at.unwrap_or(0))
+                        .then_with(|| a.minutes.cmp(&b.minutes))
+                } else {
+                    a.pace(now)
+                        .unwrap_or_default()
+                        .total_cmp(&b.pace(now).unwrap_or_default())
+                        .then_with(|| a.minutes.cmp(&b.minutes))
+                }
+            })
         })
     }
 }

@@ -567,6 +567,15 @@ async fn cleanup_ends_only_sessions_nobody_needs(cx: &mut TestAppContext) {
     app.keys("cmd-shift-e");
     assert_eq!(app.purpose(), Purpose::Confirm);
     assert!(app.jobs().is_empty(), "확인 전에는 끝내지 않는다");
+    app.keys("enter");
+    assert_eq!(
+        app.purpose(),
+        Purpose::Confirm,
+        "완료 확인된 세션이 없으면 Enter로 쉬는 세션을 끝내지 않는다"
+    );
+    assert!(app.jobs().is_empty());
+    assert!(app.warning().contains("tab"), "{}", app.warning());
+    app.keys("tab");
     // 목록을 읽는 사이 다시 일을 시작했다.
     let mut facts = facts;
     facts[6] = external("agy:later", 5);
@@ -909,6 +918,9 @@ async fn cleanup_hides_sessions_inside_another_app(cx: &mut TestAppContext) {
         idle("claude:rest", 1),
     ]);
     app.keys("cmd-shift-e enter");
+    assert!(app.hidden().is_empty());
+    assert!(app.jobs().is_empty());
+    app.keys("tab enter");
     assert_eq!(app.hidden(), ["codex:desk"]);
     let end = Job::End {
         address: "claude:rest".into(),
@@ -1680,4 +1692,336 @@ async fn a_folder_without_git_takes_one_run_at_a_time(cx: &mut TestAppContext) {
     assert_eq!(app.all_phases().len(), 1);
     assert_eq!(app.purpose(), Purpose::Plan, "계획을 잃지 않는다");
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[gpui::test]
+async fn cleanup_protects_sessions_in_an_open_run(cx: &mut TestAppContext) {
+    let repo = Repo::new("clean-run");
+    let mut app = App::open(cx).await;
+    let mut first = piece("가", &[], "a");
+    first.check = "true".into();
+    app.run_in(&repo, vec![first, piece("나", &[1], "b")]);
+    app.work_and_answer(0, "a.txt");
+    assert_eq!(app.phases()[0], Phase::Passed);
+    assert_eq!(app.phases()[1], Phase::Running);
+    // 외부 쉬는 세션이 있어도 끝맺지 않은 작업의 Passed 세션은 정리하지 않는다.
+    app.see(vec![idle("claude:rest", 1)]);
+    app.keys("escape cmd-shift-e");
+    app.keys("enter");
+    assert!(app.jobs().is_empty());
+    assert!(
+        !app.calls().iter().any(|c| c.starts_with("0 close")),
+        "열린 작업의 Passed 세션을 끝내면 안 된다"
+    );
+    app.keys("tab enter");
+    assert_eq!(app.jobs().len(), 1);
+    assert_eq!(
+        app.jobs()[0],
+        Job::End {
+            address: "claude:rest".into(),
+            pid: Some(1)
+        }
+    );
+    assert!(
+        !app.calls().iter().any(|c| c.starts_with("0 close")),
+        "쉬는 세션 범위로 넓혀도 열린 작업 소속 세션은 지킨다"
+    );
+}
+
+#[gpui::test]
+async fn cleanup_protects_relays_asks_active_states_and_failed_parents(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let link = |from: &str, to: &str, kind: LinkKind| Fact::Link {
+        id: format!("{from}->{to}"),
+        from: from.into(),
+        to: to.into(),
+        kind,
+        certainty: Certainty::Confirmed,
+        evidence: String::new(),
+        at: None,
+    };
+    let with_state = |address: &str, pid: u32, state: &str| {
+        let mut fact = external(address, pid);
+        if let Fact::Node { state: s, .. } = &mut fact {
+            *s = state.into();
+        }
+        fact
+    };
+    let facts = vec![
+        idle("claude:done", 1),
+        external("codex:up", 2),
+        idle("claude:down", 3),
+        link("codex:up", "claude:down", LinkKind::Relays),
+        idle("claude:asker", 4),
+        idle("codex:helper", 5),
+        link("claude:asker", "codex:helper", LinkKind::Asks),
+        idle("claude:active_parent", 6),
+        with_state("codex:active_child", 7, "running"),
+        link(
+            "claude:active_parent",
+            "codex:active_child",
+            LinkKind::Spawned,
+        ),
+        idle("claude:cancel_parent", 8),
+        with_state("agy:canceling_child", 9, "canceling"),
+        link(
+            "claude:cancel_parent",
+            "agy:canceling_child",
+            LinkKind::Spawned,
+        ),
+        idle("claude:failed_parent", 10),
+    ];
+    app.see(facts.clone());
+    // 완료 확인에 실패한 자식 세션을 부모에 연결한다.
+    let child = app.begin("실패 자식", "claude:failed_child");
+    app.event(child, Update::Idle);
+    app.log.lock().unwrap().code = 1;
+    app.keys("cmd-t");
+    app.text("false");
+    app.keys("enter");
+    assert_eq!(app.progress("claude:failed_child"), Progress::Failed);
+    let mut facts = facts;
+    facts.push(link(
+        "claude:failed_parent",
+        "claude:failed_child",
+        LinkKind::Spawned,
+    ));
+    app.see(facts);
+    app.keys("escape cmd-shift-e tab enter");
+    assert_eq!(
+        app.jobs(),
+        [Job::End {
+            address: "claude:done".into(),
+            pid: Some(1)
+        }]
+    );
+}
+
+#[gpui::test]
+async fn cleanup_does_not_hide_in_app_session_that_became_idle_during_confirm(
+    cx: &mut TestAppContext,
+) {
+    let mut app = App::open(cx).await;
+    app.see(vec![
+        in_app("codex:desk", "idle"),
+        in_app("codex:late", "busy"),
+    ]);
+    app.keys("cmd-shift-e tab");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+    // 확인창이 열린 사이 새로 idle이 된 다른 앱 세션은 숨기지 않는다.
+    app.see(vec![
+        in_app("codex:desk", "idle"),
+        in_app("codex:late", "idle"),
+    ]);
+    app.keys("enter");
+    assert_eq!(app.hidden(), ["codex:desk"]);
+}
+
+#[gpui::test]
+async fn cmd_k_keeps_text_being_typed(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    // 새 작업 입력 중
+    app.keys("cmd-n");
+    app.text("중요한 작업");
+    app.keys("cmd-k");
+    assert_eq!(app.purpose(), Purpose::Compose);
+    assert!(!app.view.read_with(&app.cx, |v, _| v.palette_open()));
+    app.keys("enter enter");
+    assert_eq!(app.log.lock().unwrap().specs[0].prompt, "중요한 작업");
+
+    // 찾기 입력줄에 새 작업 글을 적는 중
+    app.keys("escape");
+    app.text("매칭없는새작업");
+    app.keys("cmd-k");
+    assert_eq!(app.purpose(), Purpose::Find);
+    assert!(!app.view.read_with(&app.cx, |v, _| v.palette_open()));
+    app.keys("escape");
+
+    // 세션 상세에서 메시지 입력 중
+    let session = app.begin("대화", "claude:chat");
+    app.event(session, Update::Idle);
+    app.text("이어 할 지시");
+    app.keys("cmd-k");
+    assert_eq!(app.purpose(), Purpose::Instruct);
+    app.keys("enter");
+    assert!(app.calls().iter().any(|c| c.contains("send 이어 할 지시")));
+
+    // 완료 명령 입력 중
+    app.keys("cmd-t");
+    app.text("cargo test");
+    app.keys("cmd-k");
+    assert_eq!(app.purpose(), Purpose::Check);
+    app.keys("escape escape");
+    assert_eq!(app.purpose(), Purpose::Instruct);
+
+    // 입력줄이 비어 있으면 상세 화면에서도 ⌘K가 열린다.
+    app.keys("cmd-k");
+    assert!(app.view.read_with(&app.cx, |v, _| v.palette_open()));
+}
+
+#[gpui::test]
+async fn messages_queued_before_ready_stay_in_order(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.keys("cmd-n");
+    app.text("가");
+    app.keys("enter enter");
+    app.text("첫째");
+    app.keys("enter");
+    app.text("둘째");
+    app.keys("enter");
+    assert!(app.calls().is_empty(), "준비 전에는 보내지 않는다");
+    app.event(0, Update::Working);
+    assert_eq!(app.calls(), ["0 send 첫째", "0 send 둘째"]);
+}
+
+#[gpui::test]
+async fn queued_messages_warn_when_session_fails_to_start(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.keys("cmd-n");
+    app.text("가");
+    app.keys("enter enter");
+    app.text("첫째");
+    app.keys("enter");
+    app.event(0, Update::Broken("시작 실패".into()));
+    assert!(app.calls().is_empty(), "끝난 프로세스에 보내지 않는다");
+    assert!(app.warning().contains("전달하지 못함"), "{}", app.warning());
+    let chat = app.chat();
+    assert!(chat.contains(&Line::You("첫째".into())));
+    assert!(
+        chat.iter()
+            .any(|l| matches!(l, Line::Error(e) if e.contains("전달하지 못함")))
+    );
+}
+
+#[gpui::test]
+async fn conflict_resolution_answer_is_shown_before_merging(cx: &mut TestAppContext) {
+    let repo = Repo::new("clash-note");
+    let mut app = App::open(cx).await;
+    let write = |app: &mut App, session: usize, text: &str| {
+        let cwd = app.log.lock().unwrap().specs[session].cwd.clone();
+        std::fs::write(cwd.join("mine.txt"), text).unwrap();
+        app.answer(session);
+    };
+    let two = || vec![piece("가", &[], "mine.txt"), piece("나", &[1], "mine.txt")];
+    app.run_in(&repo, two());
+    app.run_another(two());
+    write(&mut app, 0, "첫째");
+    app.answer(2);
+    write(&mut app, 1, "둘째");
+    app.answer(3);
+    app.keys("escape up enter");
+    app.merge();
+    app.keys("cmd-p");
+    app.merge();
+    let before = app.started();
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+    app.keys("enter");
+    let spec = app.log.lock().unwrap().specs[before].clone();
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(&spec.cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let commit = spec.prompt.split("커밋하세요: ").nth(1).unwrap();
+    let commit = commit.lines().next().unwrap();
+    assert!(!git(&["merge", commit]).status.success());
+    std::fs::write(spec.cwd.join("mine.txt"), "첫째와 둘째").unwrap();
+    git(&["add", "-A"]);
+    app.event(
+        before,
+        Update::Started {
+            address: format!("claude:{before}"),
+            model: None,
+        },
+    );
+    app.event(before, Update::Working);
+    app.event(
+        before,
+        Update::Text("양쪽을 살리고 중복 줄만 정리했습니다.".into()),
+    );
+    app.event(before, Update::Idle);
+    assert!(app.all_phases()[0].iter().all(Phase::done));
+    app.keys("up up up up");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+    let note = app
+        .view
+        .read_with(&app.cx, |v, _| v.confirm_note().map(str::to_owned));
+    assert_eq!(
+        note.as_deref(),
+        Some("양쪽을 살리고 중복 줄만 정리했습니다.")
+    );
+    app.keys("enter");
+    app.wait(200);
+    assert_eq!(app.warning(), "작업을 끝맺음");
+}
+
+#[gpui::test]
+async fn check_command_can_be_edited_by_a_person_during_a_run(cx: &mut TestAppContext) {
+    let repo = Repo::new("edit-check");
+    let mut app = App::open(cx).await;
+    app.log.lock().unwrap().code = 1;
+    let mut first = piece("가", &[], "a");
+    first.check = "old-check".into();
+    app.run_in(&repo, vec![first, piece("나", &[1], "b")]);
+
+    // 진행 중(Running) 단계의 완료 명령은 바꿀 수 없다.
+    app.keys("down cmd-t");
+    assert_eq!(app.purpose(), Purpose::Run);
+    assert!(app.warning().contains("바꿀 수 없음"), "{}", app.warning());
+
+    // 세 번 실패한 뒤 사람이 완료 명령을 고친다.
+    for _ in 0..3 {
+        let last = app.started() - 1;
+        app.answer(last);
+    }
+    assert!(matches!(app.phases()[0], Phase::Failed(_)));
+
+    // 편집 중 ⌘K가 글을 지우지 않고, Esc 한 번으로 취소된다.
+    app.keys("cmd-t");
+    assert_eq!(app.purpose(), Purpose::EditCheck);
+    app.text(" 임시");
+    app.keys("cmd-k");
+    assert_eq!(app.purpose(), Purpose::EditCheck);
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Run);
+    let check = app.view.read_with(&app.cx, |v, _| {
+        v.run_now().unwrap().plan.steps[0].check.clone()
+    });
+    assert_eq!(check.as_deref(), Some("old-check"));
+
+    // 새 명령으로 고치고 다시 맡겨 통과시킨다.
+    app.keys("cmd-t cmd-a backspace");
+    app.text("new-check");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Run);
+    let check = app.view.read_with(&app.cx, |v, _| {
+        v.run_now().unwrap().plan.steps[0].check.clone()
+    });
+    assert_eq!(check.as_deref(), Some("new-check"));
+    app.log.lock().unwrap().code = 0;
+    app.keys("tab");
+    let last = app.started() - 1;
+    app.answer(last);
+    assert_eq!(app.phases()[0], Phase::Passed);
+    assert_eq!(
+        app.log.lock().unwrap().checks.last().map(String::as_str),
+        Some("new-check")
+    );
+
+    // 완료(Passed) 단계의 완료 명령은 바꿀 수 없다.
+    app.keys("cmd-t");
+    assert_eq!(app.purpose(), Purpose::Run);
+    assert!(app.warning().contains("바꿀 수 없음"), "{}", app.warning());
+
+    // 확인 기록에 변경 사실이 남는다.
+    app.keys("cmd-j");
+    assert_eq!(app.purpose(), Purpose::Proofs);
+    let proofs = app.view.read_with(&app.cx, |v, _| v.proofs().to_vec());
+    assert!(proofs.iter().any(|p| p.kind == "완료 명령 변경"));
 }

@@ -50,7 +50,7 @@ commands! {
     MoveLeft "left" "띄운 쪽으로" Jihwi::can_move_sideways;
     MoveRight "right" "띄운 세션으로" Jihwi::can_move_sideways;
     OpenSettings "cmd-," "설정" Jihwi::browsing;
-    ShowCommands "cmd-k" "모든 명령" |_| true;
+    ShowCommands "cmd-k" "모든 명령" Jihwi::can_show_commands;
     Quit "cmd-q" "Jihwi 끝내기" |_| true;
 }
 

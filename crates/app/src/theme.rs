@@ -64,7 +64,7 @@ pub enum Tone {
 pub fn tone(state: &str) -> Tone {
     match state {
         "waiting" | "blocked" => Tone::Attention,
-        "busy" | "active?" | "working" => Tone::Active,
+        "busy" | "active" | "active?" | "working" | "running" | "canceling" => Tone::Active,
         "idle" => Tone::Idle,
         _ => Tone::Unknown,
     }
@@ -73,7 +73,7 @@ pub fn tone(state: &str) -> Tone {
 pub fn state_label(state: &str) -> &str {
     match state {
         "waiting" | "blocked" => "답을 기다림",
-        "busy" | "working" => "실행 중",
+        "busy" | "active" | "working" | "running" => "실행 중",
         "active?" => "실행 중으로 추정",
         "idle" => "쉬는 중",
         "canceling" => "중단하는 중",

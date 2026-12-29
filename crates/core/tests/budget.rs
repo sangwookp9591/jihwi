@@ -93,15 +93,93 @@ fn agy_limits_are_parsed_per_group() {
             {"window": "5h", "remaining_fraction": 1}]}]}}}))
     .unwrap();
     assert_eq!(
-        budgets[0].windows[0],
-        Window {
+        budgets[0].windows,
+        [Window {
             used_percent: 75.0,
             minutes: WEEK,
             resets_at: Some(NOW)
-        }
+        }]
     );
-    assert_eq!(budgets[0].windows[1].resets_at, None);
+    assert_eq!(budgets[0].tightest(NOW), Some(&budgets[0].windows[0]));
     assert!(agy::parse_budgets(&json!({"status": "ERROR"})).is_err());
+}
+
+#[test]
+fn agy_tracks_weekly_reset_unless_five_hour_is_exhausted() {
+    let at = |t: &str| t.parse::<jiff::Timestamp>().unwrap().as_second();
+    let now = at("2027-01-10T08:00:00Z");
+
+    // 5시간 창이 더 빠르고 사용량이 많아도 소진 전에는 주간 창을 기준으로 본다.
+    let budgets = agy::parse_budgets(&json!({"command": {"data": {"groups": [
+        {"name": "Other Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}
+        ]},
+        {"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.8, "reset_time": "2027-01-15T08:00:00Z"},
+            {"window": "5h", "remaining_fraction": 0.1, "reset_time": "2027-01-10T12:00:00Z"},
+            {"window": "weekly", "remaining_fraction": 0.0, "disabled": true, "reset_time": "2027-01-12T08:00:00Z"}
+        ]}
+    ]}}}))
+    .unwrap();
+    assert_eq!(budgets[0].group, "Gemini Models");
+    assert_eq!(budgets[1].windows[0].resets_at, None);
+    assert_eq!(budgets[0].windows.len(), 1);
+    assert_eq!(budgets[0].tightest(now).unwrap().minutes, WEEK);
+    assert_eq!(
+        budgets[0].tightest(now).unwrap().resets_at,
+        Some(at("2027-01-15T08:00:00Z"))
+    );
+
+    // 5시간 창만 100% 소진됐을 때는 Exhausted를 알린다.
+    let exhausted_5h = agy::parse_budgets(&json!({"command": {"data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.8, "reset_time": "2027-01-15T08:00:00Z"},
+            {"window": "5h", "remaining_fraction": 0.0, "reset_time": "2027-01-10T12:00:00Z"}
+        ]}
+    ]}}}))
+    .unwrap();
+    assert_eq!(exhausted_5h[0].state(now), Exhausted);
+    assert_eq!(exhausted_5h[0].tightest(now).unwrap().minutes, 300);
+
+    // 둘 다 100% 소진됐을 때는 리셋이 더 먼 주간 창을 보여준다.
+    let both_exhausted = agy::parse_budgets(&json!({"command": {"data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.0, "reset_time": "2027-01-15T08:00:00Z"},
+            {"window": "5h", "remaining_fraction": 0.0, "reset_time": "2027-01-10T12:00:00Z"}
+        ]}
+    ]}}}))
+    .unwrap();
+    assert_eq!(both_exhausted[0].state(now), Exhausted);
+    assert_eq!(both_exhausted[0].tightest(now).unwrap().minutes, WEEK);
+
+    // 주간 창이 아예 없으면 5시간 창을 그대로 쓴다.
+    let only_5h = agy::parse_budgets(&json!({"command": {"data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"window": "5h", "remaining_fraction": 0.5, "reset_time": "2027-01-10T12:00:00Z"}
+        ]}
+    ]}}}))
+    .unwrap();
+    assert_eq!(only_5h[0].tightest(now).unwrap().minutes, 300);
+}
+
+#[test]
+fn tightest_prefers_longer_window_on_tie() {
+    let budget = Budget {
+        windows: vec![
+            Window {
+                used_percent: 0.0,
+                minutes: WEEK,
+                resets_at: Some(NOW + 86_400),
+            },
+            Window {
+                used_percent: 0.0,
+                minutes: 300,
+                resets_at: Some(NOW + 3_600),
+            },
+        ],
+        ..Budget::unknown("p", "g")
+    };
+    assert_eq!(budget.tightest(NOW).unwrap().minutes, WEEK);
 }
 
 #[test]

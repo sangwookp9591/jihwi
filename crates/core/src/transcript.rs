@@ -216,9 +216,12 @@ fn read(provider: Provider, path: &Path) -> Vital {
         }
     }
     // 긴 차례에서는 시작 표시가 읽은 범위보다 앞에 있다. 끝 표시가 없으니 아직 도는 중이다.
+    // 파일이 작고 시작/끝 표시가 없으면 상태를 단정하지 않고 None(열려 있음)으로 둔다.
     if provider == Provider::Codex && vital.working.is_none() {
         let size = std::fs::metadata(path).map_or(0, |m| m.len());
-        vital.working = Some(size > read);
+        if size > read {
+            vital.working = Some(true);
+        }
     }
     vital
 }
@@ -294,7 +297,7 @@ fn codex(records: &[Value]) -> Vital {
             vital.effort = text(payload, "effort");
         }
         match payload["type"].as_str() {
-            Some("task_started") => vital.working = Some(true),
+            Some("task_started" | "turn_started") => vital.working = Some(true),
             Some("task_complete" | "turn_aborted") => {
                 vital.working = Some(false);
                 vital.answer = text(payload, "turn_id").or(vital.answer);

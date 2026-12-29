@@ -334,6 +334,15 @@ impl Run {
         (0..self.parts.len()).filter(move |&i| !followed(i))
     }
 
+    /// 충돌을 푼 단계들의 답. 앞선 충돌 풀기까지 순서대로 돌려준다.
+    pub fn resolved_notes(&self) -> Vec<&str> {
+        self.parts
+            .iter()
+            .filter(|p| p.onto.is_some())
+            .map(|p| p.result.trim())
+            .collect()
+    }
+
     /// 합치다 만난 충돌을 푸는 단계를 끝에 붙인다. 붙였으면 true
     ///
     /// 사용자의 커밋 위에서 시작해 이 작업의 결과를 합친다. 다른 단계처럼 완료 명령과 검토를
@@ -1089,6 +1098,29 @@ impl Run {
             self.parts[part].phase,
             Phase::Waiting | Phase::Failed(_) | Phase::Doubtful(_) | Phase::Stopped
         )
+    }
+
+    /// 아직 실행 중이거나 끝나지 않은 단계의 완료 명령을 사람이 바꾼다. 바꿀 수 있으면 true.
+    pub fn set_check(&mut self, part: usize, check: Option<String>) -> bool {
+        if part >= self.parts.len() || !self.can_reassign(part) {
+            return false;
+        }
+        let next = check.map(|c| c.trim().to_owned()).filter(|c| !c.is_empty());
+        if self.plan.steps[part].check == next {
+            return true;
+        }
+        let before = self.plan.steps[part].check.as_deref().unwrap_or("없음");
+        let after = next.as_deref().unwrap_or("없음");
+        self.prove(
+            part,
+            "완료 명령 변경",
+            true,
+            format!("전: {before}\n후: {after}"),
+        );
+        self.plan.steps[part].check = next;
+        // 옛 명령의 실패 출력이 새 시도를 방해하지 않게 비운다.
+        self.parts[part].evidence = None;
+        true
     }
 
     /// 남은 단계의 패턴을 바꾼다. 끝난 단계와 도는 단계는 그대로 둔다.

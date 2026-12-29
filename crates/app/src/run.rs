@@ -28,12 +28,13 @@ use jihwi_core::{
 use crate::{
     command::{
         Approve, Delete, Dismiss, Inbox, Interrupt, MoveRight, NextAttention, Open, PlanWork,
+        Verify,
     },
     plan::{turn_effort, turn_model},
     progress::short_model,
     theme::{Theme, color},
     view::{ActionOf, Detail, Jihwi, LEAVE, popup, row},
-    work::{Confirm, EXIT_LIMIT, Mode, full_percent, shorten},
+    work::{Confirm, EXIT_LIMIT, Mode, Purpose, full_percent, shorten},
 };
 
 /// 작업을 끝맺는 방법. 둘 다 사람이 확인한 뒤에 한다.
@@ -66,6 +67,8 @@ struct Live {
     /// 도는 검토를 멈추는 표시
     reviews: Vec<Arc<AtomicBool>>,
     row: usize,
+    /// 선택한 단계의 완료 명령을 고치는 중인지
+    editing: bool,
 }
 
 impl Live {
@@ -76,6 +79,7 @@ impl Live {
             pending: 0,
             reviews: Vec::new(),
             row: 0,
+            editing: false,
         }
     }
 
@@ -119,6 +123,10 @@ impl Runs {
     fn now_mut(&mut self) -> Option<&mut Live> {
         let id = self.now()?.run.id.clone();
         self.get_mut(&id)
+    }
+
+    pub(crate) fn editing_check(&self) -> bool {
+        self.now().is_some_and(|l| l.editing)
     }
 
     /// 목록에 보이는 순서. 사람이 봐야 하는 작업을 앞에 놓는다.
@@ -293,6 +301,9 @@ impl Jihwi {
     /// 작업이 하나면 바로 열고, 여럿이면 목록에서 고르게 한다.
     pub(crate) fn show_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_run() {
+            if let Some(live) = self.runs.now_mut() {
+                live.editing = false;
+            }
             self.works.mode = if self.runs.list.len() > 1 {
                 Mode::Runs
             } else {
@@ -307,6 +318,9 @@ impl Jihwi {
     pub(crate) fn leave_run(&mut self) -> bool {
         let leaves = matches!(self.works.mode, Mode::Run) && self.runs.list.len() > 1;
         if leaves {
+            if let Some(live) = self.runs.now_mut() {
+                live.editing = false;
+            }
             self.works.mode = Mode::Runs;
         }
         leaves
@@ -323,6 +337,9 @@ impl Jihwi {
 
     pub(crate) fn open_run(&mut self, cx: &mut Context<Self>) {
         if self.has_run() {
+            if let Some(live) = self.runs.now_mut() {
+                live.editing = false;
+            }
             self.works.mode = Mode::Run;
             cx.notify();
         }
@@ -688,12 +705,16 @@ impl Jihwi {
         self.run_of(place).is_some_and(|r| r.debating(place.seat))
     }
 
-    /// 단계를 맡아 아직 끝나지 않은 세션
+    /// 끝맺지 않은 작업에 속한 세션. 작업을 합치거나 버리기 전에는 정리하지 않는다.
     pub(crate) fn on_duty(&self, address: &str) -> bool {
         self.works
-            .seat_of(address)
-            .and_then(|place| self.run_of(place)?.part_at(place.seat))
-            .is_some()
+            .member_of(address)
+            .is_some_and(|id| self.runs.get(id).is_some())
+            || self
+                .works
+                .seat_of(address)
+                .and_then(|place| self.run_of(place)?.part_at(place.seat))
+                .is_some()
     }
 
     /// 구독 사용량이 부족해지면 동시에 도는 세션을 줄인다.
@@ -758,8 +779,59 @@ impl Jihwi {
     }
 
     pub(crate) fn can_halt(&self) -> bool {
-        matches!(self.works.mode, Mode::Run)
-            && self.run_now().is_some_and(|r| !r.halted && !r.done())
+        self.purpose() == Purpose::Run && self.run_now().is_some_and(|r| !r.halted && !r.done())
+    }
+
+    pub(crate) fn edit_run_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.runs.now_mut() else {
+            return;
+        };
+        let Some(part) = live.row.checked_sub(1) else {
+            return;
+        };
+        if live.run.can_reassign(part) {
+            live.editing = true;
+            let cmd = live.run.plan.steps[part].check.clone().unwrap_or_default();
+            self.type_text(&cmd, window, cx);
+        } else {
+            self.works.warning = Some("도는 단계와 끝난 단계의 완료 명령은 바꿀 수 없음".into());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn finish_run_check(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.runs.now_mut() else {
+            return;
+        };
+        live.editing = false;
+        let id = live.run.id.clone();
+        if let Some(part) = live.row.checked_sub(1) {
+            if live.run.set_check(part, Some(text.to_owned())) {
+                self.save_run(&id);
+            } else {
+                self.works.warning =
+                    Some("도는 단계와 끝난 단계의 완료 명령은 바꿀 수 없음".into());
+            }
+        }
+        self.clear_input(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn leave_run_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.works.mode, Mode::Run) || !self.runs.editing_check() {
+            return false;
+        }
+        if let Some(live) = self.runs.now_mut() {
+            live.editing = false;
+        }
+        self.clear_input(window, cx);
+        cx.notify();
+        true
     }
 
     /// 고른 단계가 사람의 판단을 기다리는지
@@ -979,6 +1051,21 @@ impl Jihwi {
                 "교차 검토를 받지 못한 단계가 {unreviewed}개 있습니다."
             ));
         }
+        let mut note = None;
+        if end == End::Merge
+            && let Some(run) = run
+        {
+            let notes = run.resolved_notes();
+            if !notes.is_empty() {
+                let written: Vec<&str> = notes.into_iter().filter(|n| !n.is_empty()).collect();
+                if written.is_empty() {
+                    detail.push("충돌 풀기 세션이 답을 남기지 않았습니다.".into());
+                } else {
+                    detail.push("충돌을 푼 세션의 답:".into());
+                    note = Some(written.join("\n---\n"));
+                }
+            }
+        }
         detail.push("이 작업의 세션을 모두 끝냅니다. 대화 기록은 남습니다.".into());
         let name = run.map(|r| title(&r.plan.task)).unwrap_or_default();
         let (action, word) = match (end, &repo) {
@@ -991,6 +1078,7 @@ impl Jihwi {
             detail,
             word,
             end: run.map(|r| (r.id.clone(), end)),
+            note,
             ..Confirm::default()
         }
     }
@@ -1201,6 +1289,7 @@ impl Jihwi {
                         if failed { "다시 맡기기" } else { "effort" },
                         tab,
                     ));
+                    hints.push(hint("⌘T", "완료 명령", Some(|| Box::new(Verify))));
                 }
             }
         }
@@ -1333,6 +1422,10 @@ impl Jihwi {
             }
             more.extend(trouble.map(|t| t.advice()));
             more.extend(review);
+            more.push(match &step.check {
+                Some(cmd) => format!("완료 명령: $ {cmd}"),
+                None => "완료 명령 없음".into(),
+            });
             let more = more.join("\n\n");
             let element = div()
                 .id(("run", at + 1))
@@ -1424,7 +1517,9 @@ impl Jihwi {
     }
 
     fn select_run(&mut self, row: usize, cx: &mut Context<Self>) {
-        if let Some(live) = self.runs.now_mut() {
+        if let Some(live) = self.runs.now_mut()
+            && !live.editing
+        {
             live.row = row;
         }
         cx.notify();
@@ -1529,7 +1624,9 @@ impl Jihwi {
     }
 
     pub(crate) fn can_open_inbox(&self) -> bool {
-        self.has_asks() && matches!(self.works.mode, Mode::Browse | Mode::Run | Mode::Runs)
+        self.has_asks()
+            && matches!(self.works.mode, Mode::Browse | Mode::Run | Mode::Runs)
+            && !self.runs.editing_check()
     }
 
     pub(crate) fn open_inbox(&mut self, _: &Inbox, window: &mut Window, cx: &mut Context<Self>) {

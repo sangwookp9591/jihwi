@@ -107,7 +107,9 @@ impl Jihwi {
             return phase.label().to_owned();
         }
         let label = match progress {
-            Progress::Working if node.state == "active?" => state_label(&node.state),
+            Progress::Working if matches!(node.state.as_str(), "active?" | "canceling") => {
+                state_label(&node.state)
+            }
             Progress::Working => "작업 중",
             Progress::Answered => "응답 끝남, 확인 전",
             Progress::Checking => "완료 확인 중",

@@ -318,6 +318,27 @@ impl Jihwi {
         self.detail == Detail::Open || !self.browsing() || !self.query.is_empty()
     }
 
+    pub(crate) fn can_show_commands(&self) -> bool {
+        match self.purpose() {
+            Purpose::Folder
+            | Purpose::Planning
+            | Purpose::Plan
+            | Purpose::EditStep
+            | Purpose::EditCheck
+            | Purpose::Check
+            | Purpose::Confirm => false,
+            Purpose::Compose | Purpose::Instruct | Purpose::Answer => self.query.is_empty(),
+            Purpose::Find => !self.is_new_work(),
+            Purpose::Command
+            | Purpose::Connect
+            | Purpose::Settings
+            | Purpose::Run
+            | Purpose::Runs
+            | Purpose::Inbox
+            | Purpose::Proofs => true,
+        }
+    }
+
     pub(crate) fn has_attention(&self) -> bool {
         self.browsing() && self.layout.nodes.iter().any(|n| self.needs_person(&n.node))
     }
@@ -470,7 +491,11 @@ impl Jihwi {
         }
         if matches!(
             self.purpose(),
-            Purpose::Confirm | Purpose::Check | Purpose::Planning | Purpose::EditStep
+            Purpose::Confirm
+                | Purpose::Check
+                | Purpose::Planning
+                | Purpose::EditStep
+                | Purpose::EditCheck
         ) {
             return;
         }
@@ -517,6 +542,9 @@ impl Jihwi {
         if self.leave_plan(window, cx) {
             return;
         }
+        if self.leave_run_edit(window, cx) {
+            return;
+        }
         if self.palette.take().is_some() || !self.query.is_empty() {
             self.clear_input(window, cx);
         } else if self.leave_draft(window, cx) {
@@ -549,7 +577,11 @@ impl Jihwi {
 
     fn show_commands(&mut self, _: &ShowCommands, window: &mut Window, cx: &mut Context<Self>) {
         // 적은 글과 나눈 계획을 잃지 않게 한다. 쓸 수 있는 키는 아래에 모두 나온다.
-        if self.planning() || matches!(self.works.mode, Mode::Draft(_)) {
+        let typing = matches!(
+            self.purpose(),
+            Purpose::Compose | Purpose::Instruct | Purpose::Answer
+        ) && !self.input.read(cx).text().trim().is_empty();
+        if !self.can_show_commands() || typing {
             return;
         }
         self.palette = Some(0);
@@ -575,6 +607,9 @@ impl Jihwi {
         }
         if self.switch_scope() {
             cx.notify();
+            return;
+        }
+        if !self.browsing() {
             return;
         }
         let nodes = &self.layout.nodes;
@@ -857,7 +892,7 @@ impl Jihwi {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
-                    if index < this.layout.nodes.len() {
+                    if index < this.layout.nodes.len() && this.can_show_commands() {
                         this.select(index, window, cx);
                         this.show_commands(&ShowCommands, window, cx);
                     }
@@ -1190,7 +1225,10 @@ impl Jihwi {
                 return vec![arrows("↑↓←→", "세션 고르기"), enter(label), close];
             }
             Purpose::Confirm => {
-                let mut hints = vec![enter("진행")];
+                let mut hints = Vec::new();
+                if !self.empty_clean() {
+                    hints.push(enter("진행"));
+                }
                 if let Some(label) = self.other_scope() {
                     let switch: Option<ActionOf> = Some(|| Box::new(NextAttention));
                     hints.push(("tab".into(), label, switch));
@@ -1200,7 +1238,7 @@ impl Jihwi {
             }
             Purpose::Check => return vec![enter("실행"), close],
             Purpose::Planning => return vec![close],
-            Purpose::EditStep => return vec![enter("고치기"), close],
+            Purpose::EditStep | Purpose::EditCheck => return vec![enter("고치기"), close],
             Purpose::Plan => return self.plan_hints(),
             Purpose::Run => return self.run_hints(),
             Purpose::Runs => return self.runs_hints(),

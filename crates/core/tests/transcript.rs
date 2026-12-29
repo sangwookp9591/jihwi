@@ -66,6 +66,56 @@ fn codex_knows_whether_it_is_working() {
     let vital = parse(Provider::Codex, &records);
     assert_eq!(vital.working, Some(false));
     assert_eq!(vital.answer.as_deref(), Some("t1"));
+    records.push(json!({"payload": {"type": "turn_started"}}));
+    assert_eq!(parse(Provider::Codex, &records).working, Some(true));
+}
+
+#[test]
+fn small_codex_rollout_without_turn_events_is_not_idle() {
+    let home = std::env::temp_dir().join(format!("jihwi-codex-open-{}", std::process::id()));
+    let sessions = home.join(".codex/sessions/2026/12/29");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout = sessions.join("rollout-2026-12-29T00-00-00-s1.jsonl");
+    std::fs::write(
+        &rollout,
+        json!({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}).to_string(),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(home.join(".codex/state_5.sqlite")).unwrap();
+    db.execute(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, model TEXT, reasoning_effort TEXT)",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+        ("s1", rollout.display().to_string()),
+    )
+    .unwrap();
+    drop(db);
+    let mut batches = [Batch {
+        source: format!("codex:{}", home.join(".codex").display()),
+        facts: Ok(vec![Fact::Node {
+            address: "codex:s1".into(),
+            agent: "codex".into(),
+            label: String::new(),
+            state: "open".into(),
+            cwd: None,
+            pid: None,
+            model: None,
+        }]),
+    }];
+    let found = vitals(&home, &mut batches);
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(found["codex:s1"].working, None);
+    if let Fact::Node { state, .. } = &batches[0].facts.as_ref().unwrap()[0] {
+        assert_eq!(
+            state, "open",
+            "작은 파일에 끝 표시가 없으면 idle로 바꾸지 않는다"
+        );
+    } else {
+        panic!("노드가 없음");
+    }
 }
 
 #[test]

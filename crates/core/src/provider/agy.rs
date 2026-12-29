@@ -183,11 +183,14 @@ pub fn parse_budgets(value: &Value) -> Result<Vec<Budget>> {
     let groups = value["command"]["data"]["groups"]
         .as_array()
         .context("agy usage에 한도 정보가 없음")?;
-    groups
+    let mut budgets: Vec<Budget> = groups
         .iter()
         .map(|group| {
             let mut windows = Vec::new();
             for bucket in group["buckets"].as_array().into_iter().flatten() {
+                if bucket["disabled"].as_bool() == Some(true) {
+                    continue;
+                }
                 let minutes = match bucket["window"].as_str() {
                     Some("weekly") => 7 * 24 * 60,
                     Some("5h") => 5 * 60,
@@ -199,12 +202,18 @@ pub fn parse_budgets(value: &Value) -> Result<Vec<Budget>> {
                 let resets_at = text(bucket, "reset_time")
                     .map(|t| t.parse::<jiff::Timestamp>())
                     .transpose()?
-                    .map(|t| t.as_second());
+                    .map(|t| t.as_second())
+                    .filter(|&s| s > 0);
                 windows.push(Window {
-                    used_percent: (1.0 - remaining) * 100.0,
+                    used_percent: (1.0 - remaining).clamp(0.0, 1.0) * 100.0,
                     minutes,
                     resets_at,
                 });
+            }
+            // 평소 소진 속도와 초기화 시각은 주간(7일) 창을 기준으로 보고,
+            // 5시간 단기 창은 실제로 100% 막혔을 때만 소진 경고로 쓴다.
+            if windows.iter().any(|w| w.minutes >= 7 * 24 * 60) {
+                windows.retain(|w| w.minutes >= 7 * 24 * 60 || w.used_percent >= 100.0);
             }
             Ok(Budget {
                 provider: "agy".into(),
@@ -213,5 +222,8 @@ pub fn parse_budgets(value: &Value) -> Result<Vec<Budget>> {
                 reached: false,
             })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    // 대표 한도로 표시하는 첫 번째 묶음에 Gemini가 오게 둔다.
+    budgets.sort_by_key(|b| !b.group.to_ascii_lowercase().contains("gemini"));
+    Ok(budgets)
 }

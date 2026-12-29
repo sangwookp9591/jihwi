@@ -113,10 +113,11 @@ impl Work {
         self.interrupted = false;
         if self.record.state == State::Starting {
             self.waiting.push(text.to_owned());
+            self.record.push(Line::You(shown.to_owned()));
         } else {
             self.agent.send(text);
+            self.record.said(shown);
         }
-        self.record.said(shown);
     }
 }
 
@@ -163,6 +164,10 @@ pub(crate) struct Confirm {
     pub end: Option<(String, End)>,
     /// 확인 기록을 지우는지
     pub forget: bool,
+    /// 정리 확인 당시 화면에서 뺄 다른 앱 세션
+    pub hide: Vec<String>,
+    /// 줄바꿈을 유지해 보여줄 긴 설명(충돌 풀기 세션의 답 등)
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +228,7 @@ pub enum Purpose {
     Planning,
     Plan,
     EditStep,
+    EditCheck,
     Run,
     Runs,
     Inbox,
@@ -373,6 +379,12 @@ impl Works {
         work.seat.as_ref()
     }
 
+    pub fn member_of(&self, address: &str) -> Option<&str> {
+        let mut list = self.list.iter();
+        let work = list.find(|w| w.record.address == address)?;
+        work.member.as_deref()
+    }
+
     pub fn seat(&mut self, key: usize, place: Place) {
         if let Some(work) = self.by_key_mut(key) {
             work.member = Some(place.run.clone());
@@ -506,6 +518,10 @@ impl Jihwi {
             self.edit_goal(window, cx);
             return;
         }
+        if self.purpose() == Purpose::Run {
+            self.edit_run_check(window, cx);
+            return;
+        }
         let Some(node) = self.selected_node().filter(|_| self.can_verify()) else {
             return;
         };
@@ -586,6 +602,7 @@ impl Jihwi {
             Mode::Planning { .. } => Purpose::Planning,
             Mode::Plan(ref planned) if planned.editing.is_some() => Purpose::EditStep,
             Mode::Plan(_) => Purpose::Plan,
+            Mode::Run if self.runs.editing_check() => Purpose::EditCheck,
             Mode::Run => Purpose::Run,
             Mode::Runs => Purpose::Runs,
             Mode::Inbox => Purpose::Inbox,
@@ -599,6 +616,13 @@ impl Jihwi {
                 None => Purpose::Find,
             },
         }
+    }
+
+    pub fn confirm_note(&self) -> Option<&str> {
+        let Mode::Confirm(confirm) = &self.works.mode else {
+            return None;
+        };
+        confirm.note.as_deref()
     }
 
     pub fn warning(&self) -> Option<&str> {
@@ -748,6 +772,7 @@ impl Jihwi {
             Purpose::Planning => "단계를 나누는 중".into(),
             Purpose::Plan => "시작하기 전에 모두 바꿀 수 있습니다".into(),
             Purpose::EditStep => self.edit_placeholder().into(),
+            Purpose::EditCheck => "완료를 확인할 명령. 비우면 명령을 없앱니다".into(),
             Purpose::Proofs | Purpose::Runs => "↑↓ 고르기".into(),
             Purpose::Run if self.doubtful_row().is_some() => {
                 "⌘Y 받아들이기, tab 다시 맡기기".into()
@@ -757,6 +782,7 @@ impl Jihwi {
                 Mode::Confirm(Confirm {
                     word: Some(word), ..
                 }) => format!("진행하려면 {word} 입력"),
+                _ if self.empty_clean() => "tab 쉬는 세션도 포함, esc 취소".into(),
                 _ => "↩ 진행, esc 취소".into(),
             },
         }
@@ -789,6 +815,7 @@ impl Jihwi {
             Purpose::Planning => {}
             Purpose::Plan => self.enter_plan(window, cx),
             Purpose::EditStep => self.finish_edit(&text, window, cx),
+            Purpose::EditCheck => self.finish_run_check(&text, window, cx),
         }
         true
     }
@@ -1111,7 +1138,7 @@ impl Jihwi {
             let note = format!("토론에서는 읽기만 하므로 앱이 거부함: {title}");
             work.record.push(Line::Tool(note));
         }
-        if work.record.state != State::Starting {
+        if !matches!(work.record.state, State::Starting | State::Failed) {
             for text in std::mem::take(&mut work.waiting) {
                 work.agent.send(&text);
             }
@@ -1145,6 +1172,12 @@ impl Jihwi {
             let note = "인계 메모를 쓰다가 세션이 끝나 마지막 메시지를 넘기지 못함";
             work.record.push(Line::Error(note.into()));
         }
+        let undelivered =
+            work.record.state == State::Failed && !std::mem::take(&mut work.waiting).is_empty();
+        if undelivered {
+            let note = "세션이 시작하지 못해 미리 보낸 지시를 전달하지 못함";
+            work.record.push(Line::Error(note.into()));
+        }
         if self.selected.as_ref() == Some(&old) {
             self.selected = Some(work.record.address.clone());
             self.follow();
@@ -1155,6 +1188,12 @@ impl Jihwi {
         if lost {
             self.works.warning =
                 Some("세션이 끝나 마지막 메시지를 넘기지 못함. 글은 그 세션의 대화에 있음".into());
+        }
+        if undelivered {
+            self.works.warning = Some(
+                "세션이 시작하지 못해 미리 보낸 지시를 전달하지 못함. 글은 그 세션의 대화에 있음"
+                    .into(),
+            );
         }
         if relays {
             self.works.relay(key);
@@ -1247,6 +1286,8 @@ impl Jihwi {
             ],
             resume: Some(spec),
             handoff,
+            hide: Vec::new(),
+            note: None,
         });
         self.clear_input(window, cx);
     }
@@ -1324,16 +1365,29 @@ impl Jihwi {
             .iter()
             .map(|n| {
                 let progress = self.progress(&n.node);
-                use Progress::{Checking, Waiting, Working};
-                matches!(progress, Working | Waiting | Checking)
+                use Progress::{Checking, Failed, Waiting, Working};
+                matches!(progress, Working | Waiting | Checking | Failed)
+                    || self.troubles.contains_key(&n.node.address)
+                    || self.on_duty(&n.node.address)
             })
             .collect();
+        for link in &self.layout.links {
+            if link.kind == LinkKind::Asks {
+                needed[link.from] = true;
+                needed[link.to] = true;
+            }
+        }
         loop {
             let mut changed = false;
             for link in &self.layout.links {
                 let holds = !matches!(link.kind, LinkKind::Messaged);
                 if holds && needed[link.to] && !needed[link.from] {
                     needed[link.from] = true;
+                    changed = true;
+                }
+                let waits = matches!(link.kind, LinkKind::Relays | LinkKind::Asks);
+                if waits && needed[link.from] && !needed[link.to] {
+                    needed[link.to] = true;
                     changed = true;
                 }
             }
@@ -1388,6 +1442,17 @@ impl Jihwi {
         (own, jobs)
     }
 
+    pub(crate) fn empty_clean(&self) -> bool {
+        matches!(
+            &self.works.mode,
+            Mode::Confirm(confirm)
+                if confirm.scope == Some(Scope::Passed)
+                    && confirm.own.is_empty()
+                    && confirm.jobs.is_empty()
+                    && confirm.hide.is_empty()
+        )
+    }
+
     pub(crate) fn can_clean_up(&self) -> bool {
         self.browsing() && !self.finished(Scope::Resting).is_empty()
     }
@@ -1396,12 +1461,8 @@ impl Jihwi {
         if !self.can_clean_up() {
             return;
         }
-        let scope = if self.finished(Scope::Passed).is_empty() {
-            Scope::Resting
-        } else {
-            Scope::Passed
-        };
-        self.works.mode = Mode::Confirm(self.confirm_clean(scope));
+        // 완료를 확인하지 않은 쉬는 세션으로 저절로 넘어가지 않는다.
+        self.works.mode = Mode::Confirm(self.confirm_clean(Scope::Passed));
         self.clear_input(window, cx);
         cx.notify();
     }
@@ -1409,7 +1470,28 @@ impl Jihwi {
     fn confirm_clean(&self, scope: Scope) -> Confirm {
         const SHOWN: usize = 10;
         let nodes = self.finished(scope);
+        if scope == Scope::Passed && nodes.is_empty() {
+            let resting = self.finished(Scope::Resting).len();
+            let mut detail = vec!["명령으로 완료를 확인한 세션이 없습니다.".into()];
+            if resting > 0 {
+                detail.push(format!(
+                    "완료를 확인하지 않은 쉬는 세션 {resting}개가 있습니다. 쉬는 세션까지 정리하려면 tab을 누르세요."
+                ));
+            }
+            detail.push("일하는 중인 세션과 그 세션을 지휘하는 세션은 뺐습니다.".into());
+            return Confirm {
+                title: "완료 확인된 세션이 없음".into(),
+                detail,
+                scope: Some(Scope::Passed),
+                ..Confirm::default()
+            };
+        }
         let (own, jobs) = self.clean_jobs(&nodes);
+        let hide: Vec<String> = nodes
+            .iter()
+            .filter(|n| self.in_app(n))
+            .map(|n| n.address.clone())
+            .collect();
         let mut detail: Vec<String> = nodes
             .iter()
             .take(SHOWN)
@@ -1422,10 +1504,10 @@ impl Jihwi {
             detail.push("완료를 확인하지 않은 세션도 들어 있습니다.".into());
         }
         detail.push("일하는 중인 세션과 그 세션을 지휘하는 세션은 뺐습니다.".into());
-        let in_app = nodes.iter().filter(|n| self.in_app(n)).count();
-        if in_app > 0 {
+        if !hide.is_empty() {
             detail.push(format!(
-                "다른 앱이 연 세션 {in_app}개는 끝내지 않고 화면에서만 뺍니다."
+                "다른 앱이 연 세션 {}개는 끝내지 않고 화면에서만 뺍니다.",
+                hide.len()
             ));
         }
         detail.push("대화 기록은 남아 있어 각 CLI에서 다시 열 수 있습니다.".into());
@@ -1444,6 +1526,8 @@ impl Jihwi {
             scope: Some(scope),
             end: None,
             forget: false,
+            hide,
+            note: None,
         }
     }
 
@@ -1455,7 +1539,10 @@ impl Jihwi {
             return None;
         };
         let next = match scope {
-            Scope::Passed => Scope::Resting,
+            Scope::Passed => {
+                return (self.finished(Scope::Resting).len() > self.finished(Scope::Passed).len())
+                    .then_some(Scope::Resting);
+            }
             Scope::Resting => Scope::Passed,
         };
         (!self.finished(next).is_empty()).then_some(next)
@@ -1519,6 +1606,8 @@ impl Jihwi {
             scope: None,
             end: None,
             forget: false,
+            hide: Vec::new(),
+            note: None,
         });
         self.clear_input(window, cx);
         cx.notify();
@@ -1531,6 +1620,11 @@ impl Jihwi {
             && text != *word
         {
             self.works.warning = Some(format!("{word}라고 입력해야 진행됩니다"));
+            return;
+        }
+        if self.empty_clean() {
+            self.works.warning =
+                Some("완료 확인된 세션이 없음. 쉬는 세션까지 정리하려면 tab".into());
             return;
         }
         let Mode::Confirm(mut confirm) = std::mem::take(&mut self.works.mode) else {
@@ -1552,11 +1646,17 @@ impl Jihwi {
             // 목록을 읽는 사이 다시 일을 시작한 세션은 끝내지 않는다.
             let finished = self.finished(scope);
             let (own, jobs) = self.clean_jobs(&finished);
-            let in_app = finished.iter().filter(|n| self.in_app(n));
-            let in_app = in_app.map(|n| n.address.clone()).collect();
+            let in_app: HashSet<String> = finished
+                .iter()
+                .filter(|n| self.in_app(n))
+                .map(|n| n.address.clone())
+                .collect();
             confirm.own.retain(|key| own.contains(key));
             confirm.jobs.retain(|job| jobs.contains(job));
-            self.hide(in_app, cx);
+            confirm.hide.retain(|address| in_app.contains(address));
+            if !confirm.hide.is_empty() {
+                self.hide(confirm.hide, cx);
+            }
         }
         let own = confirm.own.iter();
         let closing: Vec<Work> = own.filter_map(|key| self.works.remove(*key)).collect();
@@ -1809,6 +1909,21 @@ impl Jihwi {
                 .truncate()
                 .child(line.clone())
         });
+        let note = confirm.note.as_ref().map(|text| {
+            div()
+                .id("confirm-note")
+                .mx(px(10.0))
+                .my(px(4.0))
+                .p(px(8.0))
+                .rounded(px(5.0))
+                .bg(color(theme.background))
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(color(theme.text))
+                .child(text.clone())
+        });
         Some(
             popup("confirm", "확인", 520.0, theme)
                 .role(Role::AlertDialog)
@@ -1819,6 +1934,7 @@ impl Jihwi {
                         .child(div().truncate().child(confirm.title.clone())),
                 )
                 .children(lines)
+                .children(note)
                 .with_animation(
                     "confirm-enter",
                     Animation::new(LEAVE).with_easing(ease_out_quint()),

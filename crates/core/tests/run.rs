@@ -1003,3 +1003,40 @@ fn resolving_falls_back_to_a_model_the_run_already_used() {
         git(&top, &["worktree", "prune"]);
     }
 }
+
+#[test]
+fn set_check_changes_only_editable_steps_and_records_proof() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut world = World::new(
+        plan(vec![piece("가", &[], "false"), piece("나", &[1], "old")]),
+        &top,
+        write,
+    );
+    // 실행 전 Waiting 단계는 바꿀 수 있다.
+    assert!(world.run.set_check(1, Some("  cargo test  ".into())));
+    assert_eq!(world.run.plan.steps[1].check.as_deref(), Some("cargo test"));
+    assert!(world.run.set_check(1, Some("   ".into())));
+    assert_eq!(world.run.plan.steps[1].check, None);
+    let proofs = world.run.take_proofs();
+    assert_eq!(proofs.len(), 2);
+    assert_eq!(proofs[0].kind, "완료 명령 변경");
+    assert!(proofs[0].detail.contains("전: old") && proofs[0].detail.contains("후: cargo test"));
+    assert!(proofs[1].detail.contains("후: 없음"));
+
+    // 범위 밖이거나 도는 중/끝난 단계는 바꿀 수 없다.
+    assert!(!world.run.set_check(99, Some("true".into())));
+    let mut active = world.run.clone();
+    active.start_ready(6, 0);
+    assert_eq!(active.parts[0].phase, Phase::Preparing);
+    assert!(!active.set_check(0, Some("true".into())));
+
+    // 실패한 단계는 바꿀 수 있고, 바꾼 명령으로 통과한다.
+    world.go();
+    assert!(matches!(world.run.parts[0].phase, Phase::Failed(_)));
+    assert!(world.run.set_check(0, Some("true".into())));
+    assert!(world.run.retry(0));
+    world.go();
+    assert_eq!(world.run.parts[0].phase, Phase::Passed);
+    assert!(!world.run.set_check(0, Some("false".into())));
+}
