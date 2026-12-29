@@ -10,11 +10,11 @@ use std::{
 use jihwi_core::{
     plan::{Assigned, DEBATERS, Pattern, Piece, Plan},
     review::Verdict,
-    routing::Duty,
+    routing::{Duty, Rules, Topic},
     run::{Action, Journal, MAX_ATTEMPTS, Phase, ROUNDS, Run},
-    session::Provider,
+    session::{Choice, Provider},
     verify,
-    worktree::{Ground, Repo},
+    worktree::{Clash, Ground, Repo},
 };
 
 struct Folder(PathBuf);
@@ -289,8 +289,8 @@ fn steps_run_in_order_and_each_sees_the_one_before() {
     assert_eq!(results.len(), 1, "마지막 결과에 앞의 것이 들어 있다");
     let (repo, grounds) = (run.repo.unwrap(), folder.0.join("grounds"));
     assert!(repo.summary(&results).unwrap().unwrap().contains("2 files"));
-    repo.merge(&results, "합침", &grounds.join("merge"))
-        .unwrap();
+    let clash = repo.merge(&results, "합침", &grounds.join("merge"));
+    assert_eq!(clash.unwrap(), None);
     assert!(top.join("a.txt").exists() && top.join("b.txt").exists());
     assert_eq!(git(&top, &["log", "-1", "--format=%s"]), "합침");
     repo.remove(&grounds).unwrap();
@@ -633,9 +633,11 @@ fn a_conflict_with_the_user_leaves_the_folder_alone() {
     let head = git(&top, &["rev-parse", "HEAD"]);
     let (results, repo) = (world.run.results(), world.run.repo.clone().unwrap());
     let grounds = folder.0.join("grounds");
-    assert!(
-        repo.merge(&results, "합침", &grounds.join("merge"))
-            .is_err()
+    let clash = repo.merge(&results, "합침", &grounds.join("merge"));
+    let clash = clash.unwrap().unwrap();
+    assert_eq!(
+        (&clash.head, &clash.files[..]),
+        (&head, &["base.txt".to_owned()][..])
     );
     assert_eq!(git(&top, &["rev-parse", "HEAD"]), head);
     assert_eq!(git(&top, &["status", "--porcelain"]), "?? draft.txt");
@@ -890,4 +892,114 @@ fn every_open_run_is_restored_even_if_one_is_broken() {
     let ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
     assert_eq!((ids, broken), (vec!["1", "3"], 1));
     assert!(runs.iter().all(|r| r.halted && !r.active()));
+}
+
+#[test]
+fn a_conflict_is_resolved_on_top_of_the_users_commit() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut tries = 0;
+    let steps = plan(vec![piece("a", &[], "test -f a.txt")]);
+    let mut world = World::new(steps, &top, |turn| {
+        let base = turn.cwd.join("base.txt");
+        if title(turn) == "a" {
+            std::fs::write(turn.cwd.join("a.txt"), "a").unwrap();
+            std::fs::write(base, "에이전트\n").unwrap();
+            return Some(Ok("a 끝".into()));
+        }
+        tries += 1;
+        if tries == 1 {
+            assert_eq!(std::fs::read_to_string(&base).unwrap(), "사용자\n");
+            assert!(turn.prompt.contains("base.txt") && turn.prompt.contains("a 끝"));
+            let commit = turn.prompt.split("커밋하세요: ").nth(1).unwrap();
+            let commit = commit.lines().next().unwrap();
+            let merge = Command::new("git")
+                .arg("-C")
+                .arg(turn.cwd)
+                .args(["merge", commit])
+                .output();
+            assert!(!merge.unwrap().status.success());
+            // 표시를 지우지 않고 풀었다고 한다.
+            git(turn.cwd, &["add", "-A"]);
+        } else {
+            assert!(turn.prompt.contains("충돌 표시"));
+            std::fs::write(base, "사용자와 에이전트\n").unwrap();
+        }
+        Some(Ok("풀었음".into()))
+    });
+    world.go();
+    std::fs::write(top.join("base.txt"), "사용자\n").unwrap();
+    std::fs::write(top.join("theirs.txt"), "사용자만의 것\n").unwrap();
+    git(&top, &["add", "-A"]);
+    git(&top, &["commit", "-qm", "사용자"]);
+    let place = folder.0.join("grounds/merge");
+    let repo = world.run.repo.clone().unwrap();
+    let clash = repo.merge(&world.run.results(), "합침", &place).unwrap();
+
+    let rules = Rules::default();
+    let models = [
+        (Provider::Claude, "opus"),
+        (Provider::Codex, "gpt-6.3-astra"),
+    ];
+    let models = models.map(|(provider, model)| Choice {
+        provider,
+        model: model.into(),
+        name: model.into(),
+        efforts: vec!["medium".into()],
+    });
+    let free = HashMap::new();
+    assert!(!world.run.resolve(&rules, &models, &free), "충돌이 없다");
+    world.run.clash = clash;
+    assert!(world.run.resolve(&rules, &models, &free));
+    assert!(!world.run.done());
+    world.go();
+    assert_eq!(world.phases(), [&Phase::Passed, &Phase::Passed]);
+    let (by, prompt) = world.asked.last().unwrap().clone();
+    assert_eq!(by, Provider::Claude, "푼 쪽과 다른 구독이 검토한다");
+    assert!(prompt.contains("사용자와 에이전트"));
+    assert!(
+        !prompt.contains("사용자만의 것"),
+        "사용자의 변경은 검토하지 않는다"
+    );
+    let results = world.run.results();
+    assert_eq!(results.len(), 1);
+    assert!(repo.summary(&results).unwrap().unwrap().contains("2 files"));
+    assert_eq!(repo.merge(&results, "합침", &place).unwrap(), None);
+    let text = std::fs::read_to_string(top.join("base.txt")).unwrap();
+    assert_eq!(text, "사용자와 에이전트\n");
+    assert!(top.join("a.txt").exists() && top.join("theirs.txt").exists());
+    drop(world);
+    assert_eq!(tries, 2);
+}
+
+#[test]
+fn resolving_falls_back_to_a_model_the_run_already_used() {
+    let folder = folder();
+    let top = repo(&folder);
+    let rules = Rules::default();
+    let models = [Choice {
+        provider: Provider::Claude,
+        model: "sonnet".into(),
+        name: "sonnet".into(),
+        efforts: vec!["low".into()],
+    }];
+    for (topic, expected) in [(None, Some("sonnet")), (Some(Topic::Security), None)] {
+        let mut steps = plan(vec![piece("a", &[], "")]);
+        steps.steps[0].topics.extend(topic);
+        steps.steps[0].assigned.as_mut().unwrap().model = "sonnet".into();
+        steps.steps[0].others.clear();
+        let mut world = World::new(steps, &top, write);
+        world.go();
+        assert!(world.run.done());
+        world.run.clash = Some(Clash {
+            head: git(&top, &["rev-parse", "HEAD"]),
+            files: vec!["base.txt".into()],
+        });
+        assert!(world.run.resolve(&rules, &models, &HashMap::new()));
+        let assigned = world.run.plan.steps[1].assigned.as_ref();
+        assert_eq!(assigned.map(|a| a.model.as_str()), expected, "{topic:?}");
+        drop(world);
+        std::fs::remove_dir_all(folder.0.join("grounds")).ok();
+        git(&top, &["worktree", "prune"]);
+    }
 }

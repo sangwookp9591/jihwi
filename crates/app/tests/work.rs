@@ -1547,6 +1547,66 @@ async fn a_conflicting_run_waits_without_touching_the_folder(cx: &mut TestAppCon
     assert_eq!(text, "첫째");
     assert_eq!(repo.git(&["status", "--porcelain"]), "");
     assert_eq!(app.all_phases().len(), 1, "버리거나 고칠 수 있게 남는다");
+
+    // 앱을 껐다 켜도 충돌한 상태에서 이어 한다.
+    app.view.update(&mut app.cx, |v, _| v.close_all());
+    app.load_runs(&repo);
+    app.keys("escape escape cmd-p");
+    let before = app.started();
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+    assert_eq!(app.started(), before, "묻기 전에는 시작하지 않는다");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Run);
+    assert_eq!(app.started(), before + 1);
+    let spec = app.log.lock().unwrap().specs[before].clone();
+    assert!(spec.prompt.contains("git merge") && spec.prompt.contains("mine.txt"));
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p.join("mine.txt")).unwrap();
+    assert_eq!(
+        read(spec.cwd.clone()),
+        "첫째",
+        "사용자의 최신 커밋에서 시작한다"
+    );
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(&spec.cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let commit = spec.prompt.split("커밋하세요: ").nth(1).unwrap();
+    let commit = commit.lines().next().unwrap();
+    assert!(!git(&["merge", commit]).status.success());
+    std::fs::write(spec.cwd.join("mine.txt"), "첫째와 둘째").unwrap();
+    git(&["add", "-A"]);
+    app.answer(before);
+    assert!(app.all_phases()[0].iter().all(Phase::done));
+    assert_eq!(read(repo.top()), "첫째", "다시 묻기 전에는 합치지 않는다");
+    app.keys("up up up up");
+    app.merge();
+    assert_eq!(read(repo.top()), "첫째와 둘째");
+    assert!(app.all_phases().is_empty());
+    assert_eq!(repo.git(&["worktree", "list"]).lines().count(), 1);
+}
+
+#[gpui::test]
+async fn a_conflict_the_person_undid_is_merged_without_a_session(cx: &mut TestAppContext) {
+    let repo = Repo::new("undone");
+    let mut app = App::open(cx).await;
+    let two = vec![piece("가", &[], "mine.txt"), piece("나", &[1], "mine.txt")];
+    app.run_in(&repo, two);
+    app.work_and_answer(0, "mine.txt");
+    app.answer(1);
+    std::fs::write(repo.top().join("mine.txt"), "사람").unwrap();
+    repo.git(&["commit", "-qam", "사람"]);
+    app.merge();
+    assert!(app.warning().contains("충돌"), "{}", app.warning());
+    repo.git(&["revert", "--no-edit", "HEAD"]);
+    app.merge();
+    assert_eq!(app.warning(), "작업을 끝맺음");
+    assert_eq!(app.started(), 2, "새 세션을 쓰지 않는다");
 }
 
 #[gpui::test]

@@ -323,24 +323,34 @@ impl Plan {
         budgets: &HashMap<Provider, BudgetState>,
     ) {
         for at in 0..self.steps.len() {
-            let step = &self.steps[at];
-            let makers = step.reviews.iter();
-            let makers = makers.filter_map(|&i| Some(self.steps[i].assigned.as_ref()?.provider));
-            let need = Need {
-                duty: step.duty,
-                topics: step.topics.clone(),
-                avoid: makers.collect(),
-            };
-            self.steps[at].assigned = rules.route(&need, models, budgets).map(|route| {
-                let choice = &models[route.model];
-                Assigned {
-                    provider: choice.provider,
-                    model: choice.model.clone(),
-                    effort: choice.efforts.get(route.effort).cloned(),
-                    reason: route.reason,
-                }
-            });
+            self.assign_step(at, rules, models, budgets);
         }
+    }
+
+    pub(crate) fn assign_step(
+        &mut self,
+        at: usize,
+        rules: &Rules,
+        models: &[Choice],
+        budgets: &HashMap<Provider, BudgetState>,
+    ) {
+        let step = &self.steps[at];
+        let makers = step.reviews.iter();
+        let makers = makers.filter_map(|&i| Some(self.steps[i].assigned.as_ref()?.provider));
+        let need = Need {
+            duty: step.duty,
+            topics: step.topics.clone(),
+            avoid: makers.collect(),
+        };
+        self.steps[at].assigned = rules.route(&need, models, budgets).map(|route| {
+            let choice = &models[route.model];
+            Assigned {
+                provider: choice.provider,
+                model: choice.model.clone(),
+                effort: choice.efforts.get(route.effort).cloned(),
+                reason: route.reason,
+            }
+        });
     }
 
     /// 단계마다 이미 쓴 구독을 뺀 나머지에서 대신할 모델을 고른다.

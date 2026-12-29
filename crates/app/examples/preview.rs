@@ -23,9 +23,11 @@ use jihwi_core::{
     budget::BudgetState,
     model::{Certainty, Fact, LinkKind},
     planner,
+    run::{Journal, Phase},
     session::{self, Agent, Ask, Choice, Provider, Update},
     transcript::{Usage, Vital},
     verify::Outcome,
+    worktree::Clash,
 };
 
 fn node(address: &str, agent: &str, label: &str, state: &str, cwd: &str) -> Fact {
@@ -472,6 +474,35 @@ fn trust(
     shot(cx, "run-second")?;
     press(cx, Box::new(Dismiss))?;
     shot(cx, "runs")?;
+    // 충돌은 저장된 작업을 다시 여는 방법으로 보여준다.
+    let file = home.join("clash.sqlite");
+    let mut run = window.update(cx, |view, _, _| view.run_now().cloned())?;
+    if let Some(run) = &mut run {
+        for part in &mut run.parts {
+            part.phase = Phase::Passed;
+        }
+        run.clash = Some(Clash {
+            head: run
+                .repo
+                .as_ref()
+                .map(|r| r.head())
+                .transpose()?
+                .unwrap_or_default(),
+            files: ["src/refund.rs", "src/api.rs", "docs/api.md", "README.md"]
+                .map(Into::into)
+                .into(),
+        });
+        Journal::open(&file)?.save(run)?;
+    }
+    window.update(cx, |view, _, _| {
+        view.close_all();
+        view.load_runs(&file, home.join("grounds"));
+    })?;
+    press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(PlanWork))?;
+    shot(cx, "clash")?;
+    press(cx, Box::new(Open))?;
+    shot(cx, "clash-confirm")?;
     std::fs::remove_dir_all(&home)?;
 
     let mut facts = sample();

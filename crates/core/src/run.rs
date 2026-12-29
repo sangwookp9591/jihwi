@@ -3,7 +3,10 @@
 //! 화면은 `Action`을 실행하고 결과를 알려준다. 패턴이 달라도 엔진은 하나이고, 패턴은
 //! 자리(세션과 worktree)를 언제 새로 만들지와 동시에 몇 개를 쓸지만 정한다.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
@@ -11,12 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     audit,
-    plan::{Assigned, DEBATERS, Pattern, Plan},
+    budget::BudgetState,
+    plan::{Assigned, DEBATERS, Pattern, Plan, Step},
     review::{self, Verdict},
-    routing::{Duty, Topic},
-    session::{Provider, answers_as},
+    routing::{Duty, Need, Rules, Topic},
+    session::{Choice, Provider, answers_as},
     verify::Outcome,
-    worktree::{Ground, Repo, Sealed},
+    worktree::{Clash, Ground, Repo, Sealed},
 };
 
 /// 한 단계를 맡기는 횟수. 이만큼 실패하면 사람에게 넘긴다.
@@ -129,6 +133,35 @@ pub struct Part {
     /// 요청과 다른 모델이 답했으면 그 모델
     #[serde(default)]
     pub answered_by: Option<String>,
+    /// 충돌을 푸는 단계면 그 위에서 시작할 사용자의 커밋
+    #[serde(default)]
+    onto: Option<String>,
+}
+
+impl Part {
+    fn new(cwd: PathBuf) -> Self {
+        Self {
+            phase: Phase::Waiting,
+            attempts: 0,
+            seat: None,
+            result: String::new(),
+            commit: None,
+            evidence: None,
+            cwd,
+            conflicts: Vec::new(),
+            talk: None,
+            turn: 0,
+            start: None,
+            doubts: Vec::new(),
+            warned: false,
+            reviews: 0,
+            proof: None,
+            review: None,
+            unreviewed: false,
+            answered_by: None,
+            onto: None,
+        }
+    }
 }
 
 /// 앱이 직접 확인한 사실 하나. 작업을 끝맺은 뒤에도 남는다.
@@ -232,6 +265,9 @@ pub struct Run {
     /// 사람이 이미 받아들인 변경. 뒤 단계에서 다시 묻지 않는다.
     #[serde(default)]
     accepted: Vec<String>,
+    /// 마지막으로 합치려다 만난 충돌
+    #[serde(default)]
+    pub clash: Option<Clash>,
     #[serde(skip)]
     proofs: Vec<Proof>,
 }
@@ -239,26 +275,6 @@ pub struct Run {
 impl Run {
     /// 저장소가 아니면 격리할 수 없으므로 한 번에 한 단계만 실행한다.
     pub fn new(id: String, plan: Plan, root: PathBuf, repo: Option<Repo>) -> Self {
-        let part = Part {
-            phase: Phase::Waiting,
-            attempts: 0,
-            seat: None,
-            result: String::new(),
-            commit: None,
-            evidence: None,
-            cwd: root.clone(),
-            conflicts: Vec::new(),
-            talk: None,
-            turn: 0,
-            start: None,
-            doubts: Vec::new(),
-            warned: false,
-            reviews: 0,
-            proof: None,
-            review: None,
-            unreviewed: false,
-            answered_by: None,
-        };
         let note = match &repo {
             None => Some("git 저장소가 아니라 한 단계씩 실행".into()),
             Some(repo) if repo.dirty => Some("커밋하지 않은 변경은 작업에 들어가지 않음".into()),
@@ -266,7 +282,7 @@ impl Run {
         };
         Self {
             id,
-            parts: vec![part; plan.steps.len()],
+            parts: vec![Part::new(root.clone()); plan.steps.len()],
             plan,
             root,
             repo,
@@ -274,6 +290,7 @@ impl Run {
             note,
             seats: Vec::new(),
             accepted: Vec::new(),
+            clash: None,
             proofs: Vec::new(),
         }
     }
@@ -307,9 +324,85 @@ impl Run {
 
     /// 뒤에 기다리는 단계가 없는 단계들의 커밋. 합치면 모든 결과가 들어간다.
     pub fn results(&self) -> Vec<String> {
-        let last =
-            (0..self.parts.len()).filter(|i| !self.plan.steps.iter().any(|s| s.after.contains(i)));
-        last.filter_map(|i| self.parts[i].commit.clone()).collect()
+        let ends = self.ends();
+        ends.filter_map(|i| self.parts[i].commit.clone()).collect()
+    }
+
+    /// 뒤에 기다리는 단계가 없는 단계
+    fn ends(&self) -> impl Iterator<Item = usize> {
+        let followed = |i: usize| self.plan.steps.iter().any(|s| s.after.contains(&i));
+        (0..self.parts.len()).filter(move |&i| !followed(i))
+    }
+
+    /// 합치다 만난 충돌을 푸는 단계를 끝에 붙인다. 붙였으면 true
+    ///
+    /// 사용자의 커밋 위에서 시작해 이 작업의 결과를 합친다. 다른 단계처럼 완료 명령과 검토를
+    /// 거치고, 끝나면 사람이 다시 합치기를 고른다.
+    pub fn resolve(
+        &mut self,
+        rules: &Rules,
+        models: &[Choice],
+        budgets: &HashMap<Provider, BudgetState>,
+    ) -> bool {
+        if !self.done() {
+            return false;
+        }
+        let Some(clash) = self.clash.take() else {
+            return false;
+        };
+        let at = self.parts.len();
+        // 앞에서도 풀었으면 그때 모은 명령에 모두 들어 있다.
+        let check = match self.parts.last() {
+            Some(last) if last.onto.is_some() => self.plan.steps[at - 1].check.clone(),
+            _ => self.plan.check(),
+        };
+        let topics = self.plan.steps.iter().flat_map(|s| &s.topics);
+        let step = Step {
+            title: "충돌 풀기".into(),
+            task: "이 작업의 결과를 사용자의 브랜치에 합치다 충돌했습니다. 지금 폴더는 사용자의 최신 커밋에서 시작합니다. \
+                   `git log`와 `git show`로 양쪽이 무엇을 왜 바꿨는지 확인하고, 두 변경이 모두 살아 있게 합치세요. \
+                   한쪽을 버려야만 하면 무엇을 왜 버렸는지 답에 적으세요."
+                .into(),
+            duty: Duty::T2Code,
+            topics: topics.copied().collect(),
+            after: self.ends().collect(),
+            files: clash.files,
+            check,
+            done: "양쪽의 변경이 모두 살아 있고 충돌 표시가 남지 않음".into(),
+            compare: false,
+            reviews: BTreeSet::new(),
+            assigned: None,
+            others: Vec::new(),
+        };
+        self.plan.steps.push(step);
+        self.plan.assign_step(at, rules, models, budgets);
+        // 어려운 단계에 맞는 모델이 없으면 이 작업을 하던 모델에 맡긴다. 제외한 모델은 쓰지 않는다.
+        if self.plan.steps[at].assigned.is_none() {
+            let need = Need {
+                duty: Duty::T2Code,
+                topics: self.plan.steps[at].topics.clone(),
+                avoid: BTreeSet::new(),
+            };
+            let usable = |a: &&Assigned| {
+                let known = models
+                    .iter()
+                    .find(|m| m.provider == a.provider && m.model == a.model);
+                known.is_some_and(|m| rules.allows(&need, m, budgets))
+            };
+            let before = self.plan.steps.iter().rev();
+            let found = before.filter_map(|s| s.assigned.as_ref()).find(usable);
+            self.plan.steps[at].assigned = found.map(|a| Assigned {
+                reason: "맞는 모델이 없어 앞 단계와 같은 모델".into(),
+                ..a.clone()
+            });
+        }
+        self.plan.assign_others(rules, models, budgets);
+        self.parts.push(Part {
+            onto: Some(clash.head),
+            ..Part::new(self.root.clone())
+        });
+        self.halted = false;
+        true
     }
 
     /// 단계 하나가 쓰는 세션 수
@@ -374,7 +467,9 @@ impl Run {
         if let Some(seat) = self.parts[part].seat {
             return seat;
         }
-        if self.plan.pattern == Pattern::Board && !self.debates(part) {
+        // 충돌은 사용자의 커밋에서 시작해야 하므로 쓰던 폴더를 이어 쓰지 않는다.
+        let fresh = self.parts[part].onto.is_some();
+        if self.plan.pattern == Pattern::Board && !self.debates(part) && !fresh {
             let free = |s: &Seat| s.busy.is_none() && !s.spoiled;
             let wanted = self.plan.steps[part].assigned.as_ref();
             let same = self
@@ -395,8 +490,13 @@ impl Run {
 
     fn wanted(&self, part: usize) -> Vec<String> {
         let after = self.plan.steps[part].after.iter();
-        after
-            .filter_map(|&a| self.parts[a].commit.clone())
+        let commits = after.filter_map(|&a| self.parts[a].commit.clone());
+        // 사용자의 커밋이 먼저 들어가야 그 뒤의 변경만 살펴보고 검토할 수 있다.
+        self.parts[part]
+            .onto
+            .clone()
+            .into_iter()
+            .chain(commits)
             .collect()
     }
 
@@ -680,6 +780,12 @@ impl Run {
                 Some("git 저장소가 아니라 테스트를 약하게 바꿨는지 확인하지 못함".into());
             return self.finish(part);
         };
+        // 파일을 `git add`만 해도 git은 풀린 충돌로 본다.
+        let marked = |l: &str| l.starts_with("+<<<<<<< ") || l.starts_with("+>>>>>>> ");
+        if !self.parts[part].conflicts.is_empty() && diff.lines().any(marked) {
+            let reason = "충돌 표시(`<<<<<<<`, `>>>>>>>`)가 파일에 남아 있습니다. 내용을 합치고 표시를 지우세요.";
+            return self.retry_or_fail(part, reason.into(), false);
+        }
         self.prove(part, "커밋", true, commit.clone());
         self.parts[part].commit = Some(commit);
         let check = self.plan.steps[part].check.clone().unwrap_or_default();

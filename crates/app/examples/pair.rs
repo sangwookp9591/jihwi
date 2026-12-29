@@ -2,7 +2,8 @@
 //!
 //! `cargo run -p jihwi-app --example pair -- <빈 폴더>`
 //!
-//! 두 작업이 README.md의 같은 줄을 고치므로 두 번째는 충돌한다. 그때 원래 폴더가 그대로인지 본다.
+//! 두 작업이 README.md의 같은 줄을 고치므로 두 번째는 충돌한다. 그때 원래 폴더가
+//! 그대로인지 보고, 새 세션에 맡겨 풀고 합친다.
 //! 단계는 모두 넷이지만 동시에 도는 세션은 셋을 넘지 않아야 한다.
 
 use std::{
@@ -114,6 +115,53 @@ impl Desk<'_> {
     }
 }
 
+/// 모든 단계가 끝날 때까지 승인하며 기다린다. 동시에 가장 많이 돈 세션 수를 돌려준다.
+fn wait(
+    desk: &mut Desk,
+    updates: &mpsc::Receiver<(usize, Update)>,
+    sinks: &Mutex<Vec<Sink>>,
+) -> Result<usize> {
+    let start = Instant::now();
+    let mut shown = Vec::new();
+    let mut most = 0;
+    loop {
+        let phases = |r: &Run| r.parts.iter().map(|p| p.phase.clone()).collect::<Vec<_>>();
+        let (now, used) = desk.read(|v| {
+            let used: usize = v.all_runs().map(Run::sessions).sum();
+            (v.all_runs().map(phases).collect::<Vec<_>>(), used)
+        })?;
+        most = most.max(used);
+        if now != shown {
+            println!("{:>3}초 세션 {used}개 {now:?}", start.elapsed().as_secs());
+            shown = now;
+        }
+        if shown.iter().flatten().all(Phase::done) {
+            break;
+        }
+        let failed = |p: &Phase| matches!(p, Phase::Failed(_) | Phase::Doubtful(_));
+        if shown.iter().flatten().any(failed) || start.elapsed() > LIMIT {
+            desk.window.update(desk.cx, |view, _, _| view.close_all())?;
+            bail!("끝까지 가지 못함");
+        }
+        if let Ok((index, update)) = updates.recv_timeout(Duration::from_millis(200)) {
+            let ask = match &update {
+                Update::Ask(ask) => Some(ask.clone()),
+                _ => None,
+            };
+            (sinks.lock().unwrap()[index])(update);
+            desk.cx.run_until_parked();
+            if let Some(ask) = ask {
+                ensure!(ask.risk.is_none(), "예상하지 못한 명령: {}", ask.detail);
+                desk.press(Inbox)?;
+                desk.cx.advance_clock(Duration::from_millis(500));
+                desk.press(Approve)?;
+            }
+        }
+        desk.cx.run_until_parked();
+    }
+    Ok(most)
+}
+
 fn main() -> Result<()> {
     let folder = std::env::args().nth(1).context("폴더가 필요함")?;
     let folder = PathBuf::from(folder).canonicalize()?;
@@ -175,45 +223,8 @@ fn main() -> Result<()> {
     desk.begin("beta", &repo)?;
     println!("알림: {:?}", desk.read(|v| v.warning().map(str::to_owned))?);
 
-    let start = Instant::now();
-    let mut shown = Vec::new();
-    let mut most = 0;
-    loop {
-        let phases = |r: &Run| r.parts.iter().map(|p| p.phase.clone()).collect::<Vec<_>>();
-        let (now, used) = desk.read(|v| {
-            let used: usize = v.all_runs().map(Run::sessions).sum();
-            (v.all_runs().map(phases).collect::<Vec<_>>(), used)
-        })?;
-        most = most.max(used);
-        if now != shown {
-            println!("{:>3}초 세션 {used}개 {now:?}", start.elapsed().as_secs());
-            shown = now;
-        }
-        ensure!(shown.len() == 2, "작업 둘이 시작되지 않음");
-        if shown.iter().flatten().all(Phase::done) {
-            break;
-        }
-        let failed = |p: &Phase| matches!(p, Phase::Failed(_) | Phase::Doubtful(_));
-        if shown.iter().flatten().any(failed) || start.elapsed() > LIMIT {
-            desk.window.update(desk.cx, |view, _, _| view.close_all())?;
-            bail!("끝까지 가지 못함");
-        }
-        if let Ok((index, update)) = updates.recv_timeout(Duration::from_millis(200)) {
-            let ask = match &update {
-                Update::Ask(ask) => Some(ask.clone()),
-                _ => None,
-            };
-            (sinks.lock().unwrap()[index])(update);
-            desk.cx.run_until_parked();
-            if let Some(ask) = ask {
-                ensure!(ask.risk.is_none(), "예상하지 못한 명령: {}", ask.detail);
-                desk.press(Inbox)?;
-                desk.cx.advance_clock(Duration::from_millis(500));
-                desk.press(Approve)?;
-            }
-        }
-        desk.cx.run_until_parked();
-    }
+    let most = wait(&mut desk, &updates, &sinks)?;
+    ensure!(desk.read(|v| v.all_runs().count())? == 2);
     ensure!(most <= SESSIONS, "세션이 {most}개까지 돌았음");
     println!("동시에 가장 많이 돈 세션 {most}개");
 
@@ -237,7 +248,27 @@ fn main() -> Result<()> {
     ensure!(readme()?.trim() == "title alpha" && !repo.join("beta.txt").exists());
     ensure!(git(&repo, &["status", "--porcelain"])?.is_empty());
     ensure!(desk.read(|v| v.all_runs().count())? == 1, "작업이 사라짐");
-    println!("원래 폴더는 그대로이고 둘째 작업은 남아 있음");
+    println!("원래 폴더는 그대로임. 이제 새 세션이 충돌을 푼다");
+    desk.press(Open)?;
+    desk.press(Open)?;
+    wait(&mut desk, &updates, &sinks)?;
+    ensure!(!repo.join("beta.txt").exists(), "승인하기 전에 합쳐짐");
+    let (answer, review) = desk.read(|v| {
+        let part = v.run_now().and_then(|r| r.parts.last());
+        part.map(|p| (p.result.clone(), p.review.clone()))
+            .unwrap_or_default()
+    })?;
+    println!("세션의 답: {answer}\n검토: {review:?}");
+    while desk.read(|v| v.purpose())? != Purpose::Run {
+        desk.press(PlanWork)?;
+    }
+    for _ in 0..5 {
+        desk.press(MoveUp)?;
+    }
+    println!("다시 합치기: {}", desk.merge()?);
+    ensure!(repo.join("alpha.txt").exists() && repo.join("beta.txt").exists());
+    ensure!(desk.read(|v| v.all_runs().count())? == 0, "작업이 남음");
+    println!("README.md: {}", readme()?.trim());
     desk.window.update(desk.cx, |view, _, _| view.close_all())?;
     Ok(())
 }

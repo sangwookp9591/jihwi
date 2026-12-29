@@ -22,7 +22,7 @@ use jihwi_core::{
     run::{Action, Journal, MAX_ATTEMPTS, Phase, Proof, Run},
     session::{Line, Provider, Spec},
     verify::Outcome,
-    worktree::{Ground, Repo},
+    worktree::{Clash, Ground, Repo},
 };
 
 use crate::{
@@ -43,6 +43,8 @@ pub(crate) enum End {
     Merge,
     /// 결과를 버린다.
     Discard,
+    /// 합치다 만난 충돌을 새 세션에 맡긴다. 작업은 끝나지 않는다.
+    Resolve,
 }
 
 /// 세션이 맡은 자리. 자리 번호는 작업마다 0부터 센다.
@@ -193,6 +195,16 @@ fn title(task: &str) -> String {
     line.chars().take(60).collect()
 }
 
+/// 이름이 많으면 앞의 몇 개만 적는다.
+fn few(names: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let shown = names[..names.len().min(SHOWN)].join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} 외 {more}개"),
+    }
+}
+
 /// 지금 작업이 어디까지 왔는지 한 줄로
 fn summary(run: &Run) -> (String, bool) {
     let done = run.parts.iter().filter(|p| p.phase.done()).count();
@@ -204,7 +216,9 @@ fn summary(run: &Run) -> (String, bool) {
         .parts
         .iter()
         .any(|p| matches!(p.phase, Phase::Doubtful(_)));
-    let (state, attention) = if run.done() {
+    let (state, attention) = if run.done() && run.clash.is_some() {
+        ("모두 끝남, 충돌해서 합치지 못함", true)
+    } else if run.done() {
         ("모두 끝남, 합치기 전", true)
     } else if run.halted {
         ("멈춤", true)
@@ -868,11 +882,18 @@ impl Jihwi {
             return;
         };
         let (id, repo, results) = (run.id.clone(), run.repo.clone(), run.results());
+        let clash = run.clash.clone().filter(|_| end == End::Merge);
         cx.spawn(async move |this, cx| {
             let found = repo.clone();
-            let changes = cx
-                .background_spawn(async move { found.map(|r| r.summary(&results)).transpose() })
+            let (changes, same) = cx
+                .background_spawn(async move {
+                    // 그사이 사용자가 커밋했으면 충돌이 없어졌을 수 있어 먼저 다시 합쳐 본다.
+                    let now = found.as_ref().and_then(|r| r.head().ok());
+                    let same = clash.is_some_and(|c| Some(c.head) == now);
+                    (found.map(|r| r.summary(&results)).transpose(), same)
+                })
                 .await;
+            let end = if same { End::Resolve } else { end };
             this.update(cx, |this, cx| {
                 let here = matches!(this.works.mode, Mode::Run);
                 let same = this.run_now().is_some_and(|r| r.id == id);
@@ -895,6 +916,20 @@ impl Jihwi {
     ) -> Confirm {
         let mut detail = Vec::new();
         let run = self.run_now();
+        if end == End::Resolve {
+            let files = run.and_then(|r| r.clash.as_ref()).map(|c| few(&c.files));
+            let name = run.map(|r| title(&r.plan.task)).unwrap_or_default();
+            return Confirm {
+                title: format!("충돌 풀기: {name}"),
+                detail: vec![
+                    format!("충돌한 파일: {}", files.unwrap_or_default()),
+                    "새 세션이 양쪽의 변경을 함께 살려 고칩니다. 구독 사용량이 듭니다.".into(),
+                    "작업용 폴더에서만 고칩니다. 끝나면 합칠지 다시 묻습니다.".into(),
+                ],
+                end: run.map(|r| (r.id.clone(), end)),
+                ..Confirm::default()
+            };
+        }
         match (&repo, end) {
             (None, _) => detail.push("파일은 이미 폴더에 있고 그대로 둡니다.".to_owned()),
             (Some(repo), End::Merge) => {
@@ -911,6 +946,7 @@ impl Jihwi {
                 detail.push("작업용 폴더와 그 안의 변경을 지웁니다. 되돌릴 수 없습니다.".into());
                 detail.push("원래 폴더는 바뀌지 않습니다.".into());
             }
+            (Some(_), End::Resolve) => {}
         }
         if repo.is_some() {
             detail.push(match changes {
@@ -948,7 +984,7 @@ impl Jihwi {
         let (action, word) = match (end, &repo) {
             (End::Merge, Some(_)) => ("작업 합치기", None),
             (End::Discard, Some(_)) => ("작업 버리기", Some("삭제")),
-            (_, None) => ("작업 끝맺기", None),
+            (End::Resolve, _) | (_, None) => ("작업 끝맺기", None),
         };
         Confirm {
             title: format!("{action}: {name}"),
@@ -959,7 +995,25 @@ impl Jihwi {
         }
     }
 
+    /// 충돌을 푸는 단계를 붙이고 바로 시작한다.
+    fn resolve_run(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (models, budgets) = (self.usable_models(), self.budget_states());
+        let Some(live) = self.runs.get_mut(id) else {
+            return;
+        };
+        if live.run.resolve(&self.works.rules, &models, &budgets) {
+            live.row = live.run.parts.len();
+            self.runs.shown = Some(id.to_owned());
+            self.works.mode = Mode::Run;
+            self.drive(id, Vec::new(), cx);
+        }
+    }
+
     pub(crate) fn end_run(&mut self, id: &str, end: End, cx: &mut Context<Self>) {
+        if end == End::Resolve {
+            self.resolve_run(id, cx);
+            return;
+        }
         if self.runs.busy {
             self.works.warning = Some("다른 작업을 시작하거나 끝맺는 중. 잠시 뒤에 다시".into());
             return;
@@ -992,12 +1046,15 @@ impl Jihwi {
                     .background_spawn(async move { repo.merge(&results, &name, &place) })
                     .await;
                 let stopped = this.update(cx, |this, cx| {
-                    if let Err(e) = &merged {
-                        this.runs.busy = false;
-                        this.works.warning = Some(format!("{e:#}"));
-                        cx.notify();
-                    }
-                    merged.is_err()
+                    let reason = match merged {
+                        Ok(None) => return false,
+                        Ok(Some(clash)) => this.note_clash(&id, clash),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    this.runs.busy = false;
+                    this.works.warning = Some(reason);
+                    cx.notify();
+                    true
                 });
                 if stopped.unwrap_or(true) {
                     return;
@@ -1038,7 +1095,7 @@ impl Jihwi {
                 this.works.warning = Some(match (result, end) {
                     (Err(e), _) => format!("{e:#}"),
                     (Ok(()), End::Merge) => "작업을 끝맺음".into(),
-                    (Ok(()), End::Discard) => "작업을 버림".into(),
+                    (Ok(()), _) => "작업을 버림".into(),
                 });
                 this.refresh(cx);
                 this.start_waiting(cx);
@@ -1047,6 +1104,21 @@ impl Jihwi {
         })
         .detach();
         cx.notify();
+    }
+
+    /// 충돌을 적어 두고, 다른 화면을 열지 않았으면 풀 수 있는 화면을 보여준다.
+    fn note_clash(&mut self, id: &str, clash: Clash) -> String {
+        let reason = format!("충돌해서 합치지 않음: {}", few(&clash.files));
+        if let Some(live) = self.runs.get_mut(id) {
+            live.run.clash = Some(clash);
+            live.row = 0;
+        }
+        self.save_run(id);
+        if self.browsing() {
+            self.runs.shown = Some(id.to_owned());
+            self.works.mode = Mode::Run;
+        }
+        reason
     }
 
     fn forget_run(&mut self, id: &str) {
@@ -1090,7 +1162,13 @@ impl Jihwi {
         match live.row.checked_sub(1) {
             None => {
                 if run.done() {
-                    hints.push(hint("↩", "합치기", open));
+                    let clashed = run.clash.is_some();
+                    let label = if clashed {
+                        "충돌 풀기"
+                    } else {
+                        "합치기"
+                    };
+                    hints.push(hint("↩", label, open));
                 } else {
                     if run.halted {
                         hints.push(hint("↩", "이어 하기", open));
@@ -1195,6 +1273,8 @@ impl Jihwi {
                 if run.waits_for_room() {
                     let limit = self.works.settings.sessions.max(1);
                     format!("동시 세션 상한 {limit}개를 다 써서 자리를 기다림")
+                } else if let Some(clash) = &run.clash {
+                    format!("충돌한 파일: {}", few(&clash.files))
                 } else {
                     run.note.clone().unwrap_or_else(|| run.plan.reason.clone())
                 },

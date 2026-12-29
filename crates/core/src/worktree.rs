@@ -40,6 +40,14 @@ pub struct Sealed {
     pub diff: String,
 }
 
+/// 사용자의 폴더에 합치다 만난 충돌
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clash {
+    /// 충돌했을 때 사용자의 커밋
+    pub head: String,
+    pub files: Vec<String>,
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<Output> {
     let mut command = Command::new("git");
     // 다른 저장소를 가리키는 값을 물려받지 않는다.
@@ -191,11 +199,18 @@ impl Repo {
         Ok(Sealed { commit, diff })
     }
 
+    /// 사용자의 폴더가 지금 가리키는 커밋
+    pub fn head(&self) -> Result<String> {
+        ask(&self.top, &["rev-parse", "HEAD"])
+    }
+
     /// 합치면 바뀌는 양. 바뀐 것이 없으면 None
     pub fn summary(&self, commits: &[String]) -> Result<Option<String>> {
         let mut lines = Vec::new();
         for commit in commits {
-            let stat = ask(&self.top, &["diff", "--shortstat", &self.base, commit])?;
+            // 충돌을 푼 커밋에는 사용자의 변경도 들어 있어 갈라진 곳부터 잰다.
+            let range = format!("HEAD...{commit}");
+            let stat = ask(&self.top, &["diff", "--shortstat", &range])?;
             lines.extend(Some(stat).filter(|s| !s.is_empty()));
         }
         Ok((!lines.is_empty()).then(|| lines.join(", ")))
@@ -204,14 +219,15 @@ impl Repo {
     /// 사용자의 폴더에 합친다. `folder`에서 먼저 합쳐 보고, 충돌하면 사용자의 폴더는 건드리지 않는다.
     ///
     /// 커밋하지 않은 변경이 있는 폴더에서 충돌이 나면 git이 그 변경을 되살리지 못할 수 있다.
-    pub fn merge(&self, commits: &[String], message: &str, folder: &Path) -> Result<()> {
+    /// 충돌했으면 그 내용을 돌려주고, 합쳤으면 None이다.
+    pub fn merge(&self, commits: &[String], message: &str, folder: &Path) -> Result<Option<Clash>> {
         let now = ask(&self.top, &["symbolic-ref", "--short", "-q", "HEAD"]).ok();
         ensure!(
             now == self.branch,
             "작업을 시작한 브랜치({})가 아님",
             self.branch.as_deref().unwrap_or("없음")
         );
-        let head = ask(&self.top, &["rev-parse", "HEAD"])?;
+        let head = self.head()?;
         if folder.exists() {
             quietly(folder, &["checkout", "-q", "--detach", &head])?;
         } else {
@@ -223,15 +239,25 @@ impl Repo {
                 continue;
             }
             if let Err(error) = quietly(folder, &["merge", "--no-edit", commit]) {
+                let args = ["-c", "core.quotePath=false", "diff"];
+                let open = [&args[..], &["--name-only", "--diff-filter=U"]].concat();
+                let files = ask(folder, &open)?;
                 git(folder, &["merge", "--abort"])?;
-                return Err(error.context("그사이 바뀐 내용과 충돌해 합치지 않음"));
+                // 충돌이 아닌 실패까지 세션에 맡기지 않는다.
+                if files.is_empty() {
+                    return Err(error);
+                }
+                return Ok(Some(Clash {
+                    head,
+                    files: files.lines().map(str::to_owned).collect(),
+                }));
             }
         }
         let ready = ask(folder, &["rev-parse", "HEAD"])?;
         if ready != head {
             ask(&self.top, &["merge", "--no-ff", "-m", message, &ready])?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// 작업에 쓴 worktree를 모두 지운다. 합치지 않은 변경은 사라진다.
