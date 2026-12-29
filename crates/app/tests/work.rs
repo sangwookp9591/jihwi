@@ -2463,3 +2463,126 @@ async fn bot_mention_long_message_is_packetized_and_logged(cx: &mut TestAppConte
     assert!(ledger_md.contains("mention-"));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[gpui::test]
+async fn host_resource_pressure_throttles_and_resumes_run_sessions(cx: &mut TestAppContext) {
+    use jihwi_core::metrics::{HostMetrics, SystemSnapshot};
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    let repo = Repo::new("pressure");
+    let mut app = App::open(cx).await;
+    // PC CPU/메모리가 포화(High) 상태이면 동시 실행 상한이 1개로 줄어든다.
+    app.view.update(&mut app.cx, |v, cx| {
+        v.set_metrics(
+            SystemSnapshot {
+                host: HostMetrics {
+                    cpu_percent: 92.0,
+                    used_memory: 28 * GIB,
+                    total_memory: 32 * GIB,
+                    process_count: 500,
+                },
+                ..SystemSnapshot::default()
+            },
+            cx,
+        );
+    });
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[], "b")]);
+    assert_eq!(app.started(), 1, "자원 포화 시 한 세션만 시작한다");
+    assert_eq!(app.all_phases()[0][..2], [Phase::Running, Phase::Waiting]);
+
+    // 자원 압박이 Normal로 내려가면 대기 중이던 단계를 즉시 시작한다.
+    app.view.update(&mut app.cx, |v, cx| {
+        v.set_metrics(
+            SystemSnapshot {
+                host: HostMetrics {
+                    cpu_percent: 25.0,
+                    used_memory: 10 * GIB,
+                    total_memory: 32 * GIB,
+                    process_count: 300,
+                },
+                ..SystemSnapshot::default()
+            },
+            cx,
+        );
+    });
+    app.cx.run_until_parked();
+    assert_eq!(
+        app.started(),
+        2,
+        "자원 여유 회복 후 대기 단계가 자동 재개된다"
+    );
+}
+
+#[gpui::test]
+async fn passed_idle_session_is_marked_as_done_card(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let first = app.begin("완료된 작업", "claude:done1");
+    app.event(first, Update::Idle);
+    assert!(
+        !app.view
+            .read_with(&app.cx, |v, _| v.is_done_card("claude:done1"))
+    );
+
+    // 완료 명령이 성공하면 완료 카드로 표시된다.
+    app.keys("cmd-t");
+    app.text("cargo test");
+    app.keys("enter");
+    app.wait(100);
+    assert_eq!(app.progress("claude:done1"), Progress::Passed);
+    assert!(
+        app.view
+            .read_with(&app.cx, |v, _| v.is_done_card("claude:done1"))
+    );
+
+    // 다시 일을 시작하면 완료 카드 표시가 해제된다.
+    app.event(first, Update::Working);
+    assert!(
+        !app.view
+            .read_with(&app.cx, |v, _| v.is_done_card("claude:done1"))
+    );
+}
+
+#[gpui::test]
+async fn picked_sessions_can_be_deleted_together(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let a = app.begin("첫째", "claude:pick-a");
+    let b = app.begin("둘째", "claude:pick-b");
+    let c = app.begin("셋째", "claude:pick-c");
+    app.event(a, Update::Idle);
+    app.event(b, Update::Idle);
+    app.event(c, Update::Idle);
+
+    // pick-c가 선택되어 있는 상태에서 ⌘D, pick-b로 이동해 ⌘D
+    app.keys("cmd-d");
+    app.keys("up");
+    app.keys("cmd-d");
+    let picked = app.view.read_with(&app.cx, |v, _| v.picked_count());
+    assert_eq!(picked, 2);
+    let selected_addr = app.selected();
+    let other_picked = "claude:pick-c".to_owned();
+    assert_eq!(selected_addr, "claude:pick-b");
+    app.calls();
+
+    // ⌘⌫로 선택 삭제 확인창을 열고 "삭제" 입력 후 확정
+    app.keys("cmd-backspace");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+    app.text("삭제");
+    app.keys("enter");
+    app.wait(200);
+
+    let jobs = app.jobs();
+    let deleted: Vec<String> = jobs
+        .into_iter()
+        .filter_map(|j| match j {
+            Job::Delete { address } => Some(address),
+            _ => None,
+        })
+        .collect();
+    assert!(deleted.contains(&selected_addr), "{deleted:?}");
+    assert!(deleted.contains(&other_picked), "{deleted:?}");
+    assert!(
+        !deleted.contains(&"claude:pick-a".to_owned()),
+        "{deleted:?}"
+    );
+    assert_eq!(app.view.read_with(&app.cx, |v, _| v.picked_count()), 0);
+}

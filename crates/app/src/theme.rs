@@ -6,6 +6,7 @@ use gpui::{Hsla, WindowAppearance, rgb};
 pub struct Theme {
     pub background: u32,
     pub panel: u32,
+    pub done: u32,
     pub selection: u32,
     pub line: u32,
     pub text: u32,
@@ -18,6 +19,7 @@ pub struct Theme {
 pub const DARK: Theme = Theme {
     background: 0x101113,
     panel: 0x18191c,
+    done: 0x15221a,
     selection: 0x25282e,
     line: 0x4a4e57,
     text: 0xe8e9eb,
@@ -30,6 +32,7 @@ pub const DARK: Theme = Theme {
 pub const LIGHT: Theme = Theme {
     background: 0xfafaf9,
     panel: 0xffffff,
+    done: 0xe8f5ec,
     selection: 0xe9ebee,
     line: 0xb4b8bf,
     text: 0x1b1c1f,
@@ -107,7 +110,7 @@ mod tests {
     #[test]
     fn text_is_readable_in_both_themes() {
         for theme in [DARK, LIGHT] {
-            for surface in [theme.background, theme.panel, theme.selection] {
+            for surface in [theme.background, theme.panel, theme.done, theme.selection] {
                 for ink in [
                     theme.text,
                     theme.muted,

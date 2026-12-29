@@ -724,7 +724,7 @@ impl Jihwi {
         self.works.list.iter().find(|w| w.record.address == address)
     }
 
-    fn selected_node(&self) -> Option<&Node> {
+    pub(crate) fn selected_node(&self) -> Option<&Node> {
         Some(&self.layout.nodes[self.selected_index()?].node)
     }
 
@@ -852,18 +852,50 @@ impl Jihwi {
     }
 
     pub(crate) fn can_finish(&self) -> bool {
+        if !self.browsing() {
+            return false;
+        }
         let external = |n: &Node| control::can_end(&n.address, n.pid) || self.in_app(n);
-        self.browsing()
-            && (self.selected_work().is_some() || self.selected_node().is_some_and(external))
+        if !self.picked.is_empty() {
+            return self
+                .layout
+                .nodes
+                .iter()
+                .filter(|p| self.picked.contains(&p.node.address))
+                .any(|p| self.record(&p.node.address).is_some() || external(&p.node));
+        }
+        self.selected_work().is_some() || self.selected_node().is_some_and(external)
     }
 
     pub(crate) fn can_delete(&self) -> bool {
-        self.can_finish()
-            && !self.selected_node().is_some_and(|n| self.in_app(n))
-            && self
-                .selected
-                .as_deref()
-                .is_some_and(|a| control::session_id(a).is_some())
+        if !self.browsing() {
+            return false;
+        }
+        let deletable = |n: &Node| {
+            !self.in_app(n)
+                && control::session_id(&n.address).is_some()
+                && (self.record(&n.address).is_some() || control::can_end(&n.address, n.pid))
+        };
+        if !self.picked.is_empty() {
+            return self
+                .layout
+                .nodes
+                .iter()
+                .filter(|p| self.picked.contains(&p.node.address))
+                .any(|p| deletable(&p.node));
+        }
+        self.selected_node().is_some_and(deletable)
+    }
+
+    pub(crate) fn done_addresses(&self) -> HashSet<String> {
+        self.finished(Scope::Passed)
+            .into_iter()
+            .map(|n| n.address.clone())
+            .collect()
+    }
+
+    pub fn is_done_card(&self, address: &str) -> bool {
+        self.done_addresses().contains(address)
     }
 
     pub fn set_models(&mut self, models: Vec<Choice>, cx: &mut Context<Self>) {
@@ -2036,6 +2068,10 @@ impl Jihwi {
     }
 
     pub(crate) fn finish(&mut self, _: &Finish, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browsing() && !self.picked.is_empty() {
+            self.confirm_picked(false, window, cx);
+            return;
+        }
         let in_app = self.selected_node().filter(|n| self.in_app(n));
         let Some(node) = in_app.filter(|_| self.can_finish()) else {
             self.confirm_end(false, window, cx);
@@ -2056,6 +2092,10 @@ impl Jihwi {
     pub(crate) fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         if self.purpose() == Purpose::Plan {
             self.remove_step(cx);
+            return;
+        }
+        if self.browsing() && !self.picked.is_empty() {
+            self.confirm_picked(true, window, cx);
             return;
         }
         if self.browsing() && self.selected_node().is_some_and(|n| self.in_app(n)) {
@@ -2329,6 +2369,100 @@ impl Jihwi {
         cx.notify();
     }
 
+    fn confirm_picked(&mut self, delete: bool, window: &mut Window, cx: &mut Context<Self>) {
+        const SHOWN: usize = 10;
+        let selected_nodes: Vec<&Node> = self
+            .layout
+            .nodes
+            .iter()
+            .filter(|p| self.picked.contains(&p.node.address))
+            .map(|p| &p.node)
+            .collect();
+        if selected_nodes.is_empty() {
+            return;
+        }
+        let mut targets: Vec<&Node> = Vec::new();
+        let mut skipped_in_app = 0_usize;
+        let mut hide = Vec::new();
+        for node in selected_nodes {
+            if delete {
+                if self.in_app(node) {
+                    skipped_in_app += 1;
+                } else if control::session_id(&node.address).is_some()
+                    && (self.record(&node.address).is_some()
+                        || control::can_end(&node.address, node.pid))
+                {
+                    targets.push(node);
+                }
+            } else if self.in_app(node) {
+                hide.push(node.address.clone());
+                targets.push(node);
+            } else if self.record(&node.address).is_some()
+                || control::can_end(&node.address, node.pid)
+            {
+                targets.push(node);
+            }
+        }
+        if targets.is_empty() {
+            self.works.warning = Some(if skipped_in_app > 0 {
+                "선택한 세션은 모두 다른 앱 세션이라 그 앱에서 지워야 합니다".into()
+            } else {
+                "처리할 수 있는 선택한 세션이 없습니다".into()
+            });
+            cx.notify();
+            return;
+        }
+        let (own, mut jobs) = self.clean_jobs(&targets);
+        if delete {
+            for node in &targets {
+                jobs.push(Job::Delete {
+                    address: node.address.clone(),
+                });
+            }
+        }
+        let mut detail: Vec<String> = targets
+            .iter()
+            .take(SHOWN)
+            .map(|n| format!("{}  {}", self.progress_label(n), node_name(n)))
+            .collect();
+        if targets.len() > SHOWN {
+            detail.push(format!("그 밖에 {}개", targets.len() - SHOWN));
+        }
+        if delete {
+            detail.push("선택한 세션의 대화 기록까지 함께 지웁니다.".into());
+            if skipped_in_app > 0 {
+                detail.push(format!(
+                    "다른 앱 세션 {skipped_in_app}개는 지울 수 없어 뺐습니다."
+                ));
+            }
+        } else {
+            if !hide.is_empty() {
+                detail.push(format!(
+                    "다른 앱 세션 {}개는 끝내지 않고 화면에서만 뺍니다.",
+                    hide.len()
+                ));
+            }
+            detail.push("대화 기록은 남아 있어 각 CLI에서 다시 열 수 있습니다.".into());
+        }
+        let action = if delete { "지우기" } else { "끝내기" };
+        self.works.mode = Mode::Confirm(Confirm {
+            title: format!("선택한 세션 {}개 {action}", targets.len()),
+            detail,
+            word: delete.then_some("삭제"),
+            own,
+            jobs,
+            resume: None,
+            handoff: None,
+            scope: None,
+            end: None,
+            forget: false,
+            hide,
+            note: None,
+        });
+        self.clear_input(window, cx);
+        cx.notify();
+    }
+
     fn proceed(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Mode::Confirm(Confirm {
             word: Some(word), ..
@@ -2346,6 +2480,7 @@ impl Jihwi {
         let Mode::Confirm(mut confirm) = std::mem::take(&mut self.works.mode) else {
             return;
         };
+        self.picked.clear();
         self.clear_input(window, cx);
         if confirm.forget {
             self.works.warning = Some(match self.runs.forget_proofs() {

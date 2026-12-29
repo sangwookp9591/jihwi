@@ -123,6 +123,9 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 | 폴더별 완료 명령과 `⌘P` 계획 초안 유실 | `Settings::folder_checks`에 폴더별 완료 명령을 저장해 다음 `⌘T`에 미리 채우고, `Mode::Plan`을 `esc`로 닫으면 `saved_plan`에 남겨 `⌘P`로 다시 연다 |
 | `⌘N` 새 작업 화면의 모델 검색·Finder·새 폴더·원격 브랜치 부재 및 상단 잘림 | `render_draft`를 고정 헤더(프롬프트 + 폴더/Finder/실행 위치/브랜치/모델 칩 바 + 추천 이유)와 스크롤 본문(`max_h(260)`)으로 분리했다. 최근 폴더 기억(`Settings::recent_folders`), Finder 선택기(`⌘O`), 없는 경로의 `+ 새 폴더 만들기`, 검색 가능한 모델 피커(`⌘M`), `현재 폴더`/`새 워크트리` 토글 및 로컬·원격(`origin/*`) 브랜치 피커(`⌘G`, `tab`으로 `git fetch`)를 추가했다 |
 | 긴 세션 채팅 전달로 인한 압축 누락·연쇄 할루시네이션, 인계 시 목표 변질, 공유 원장·규칙 기록 부재 | `crates/core/src/ledger.rs`를 추가해 ① 1,000자 초과 릴레이·단계 지시·`@세션` 지시를 `~/.jihwi/packets/*.md`와 SQLite `packets`에 저장하고 채팅엔 짧은 포인터만 전달, ② 인계와 수동 교체(`⌘⇧H`, 0 AI 비용)를 3계층 체크포인트(불변 목표 원문 + Rust 자동 수집 git/검증/작업 상태 + 맥락 메모)로 `~/.jihwi/handoffs/*.md`와 SQLite `handoffs`에 저장, ③ `runs.sqlite`에 `rules`·`packets`·`handoffs`·`work_events` 테이블과 `~/.jihwi/ledger.md` 스냅샷을 추가해 감독 봇(`⌘B`)에 연동하고 [RULES.md](RULES.md)로 문서화했다 |
+| PC 자원·구독 부하를 무시한 정적 세션 상한·모델 배치 | `HostMetrics::pressure()`와 `effective_session_limit`으로 PC CPU·메모리 압박도에 따라 동시 실행 세션 수를 조절(완화 시 대기 단계 자동 재개)하고, `Rules::route_with_resources`·`Run::rebalance_waiting`으로 가벼운 작업을 유휴 프로바이더로 분산 및 `High` 압박 시 `effort`를 낮춘다(AI 비용 0) |
+| 완료되어 할 일이 없는 세션 카드 미구분 및 특정 세션 선택 삭제 부재 | `Theme::done` 배경·은은한 녹색 테두리로 완료 확인 통과(`finished(Scope::Passed)`) 카드를 구분하고, `⌘D` / `⌘+클릭` 다중 선택(`picked`) 후 `⌘E` 일괄 끝내기 · `⌘⌫` 일괄 삭제(`삭제` 확인어 필수) · `esc` 선택 해제를 지원한다 |
+| `Antigravity.app` 데스크톱 세션 미감지 | `process::extract_procs`가 `Antigravity.app`의 공유 `language_server`도 식별해 `agy::sessions`가 `.gemini/antigravity` 대화·요약을 함께 읽고, `pid: None` + `control::in_app`으로 앱 전체 종료를 막는다. `transcript.rs`도 앱 대화 기록 경로를 함께 찾는다 |
 
 ## 남은 일
 

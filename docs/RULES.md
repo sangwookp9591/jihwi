@@ -2,7 +2,7 @@
 
 2026-12-29 기준. 아래 규칙은 앱 시작 시 `runs.sqlite`의 `rules` 테이블에 자동 동기화되며, `~/.jihwi/ledger.md`에도 함께 출력됩니다. 코드의 원본 정의는 [`crates/core/src/ledger.rs`](../crates/core/src/ledger.rs)의 `default_rules()`입니다.
 
-## 적용 중인 6대 규칙
+## 적용 중인 7대 규칙
 
 | ID | 분류 | 제목 | 내용 |
 | --- | --- | --- | --- |
@@ -12,6 +12,7 @@
 | `cost-guard` | 비용 | 자동 배경 AI 호출 금지 | CPU/메모리 경고 원인 요약, 패킷화, 3계층 상태 수집, 공유 원장 갱신, 수동 세션 교체(`⌘⇧H`)는 추가 AI 호출 없이 로컬 Rust로 처리한다. |
 | `worktree-isolation` | 격리 | 병렬 작업 worktree 분리 및 환경 심볼릭 링크 | 나눈 작업과 새 워크트리 실행은 `~/.jihwi/worktrees` 아래에 분리하고 `.gitignore` 대상 `.env*`·`node_modules`·`.venv`·`venv`만 심볼릭 링크로 잇는다. 합치기는 diff 확인 후 사람이 승인한다. |
 | `clean-safety` | 안전 | 완료 확인 우선 정리 및 파괴 작업 확인 | 세션 정리(`⌘⇧E`)는 완료 확인된 세션부터 열고 쉬는 세션으로 저절로 넘어가지 않는다. 삭제·강제 정리 등 되돌리기 어려운 조작은 대상과 확인어를 요구한다. |
+| `resource-dynamic-alloc` | 자원 | 자원 기반 모델·에이전트 동적 할당 | PC CPU·메모리 압박도(`Elevated`/`High`), 구독 예산(`BudgetState`), 프로바이더별 활성 세션 수(3개 이상)에 따라 동시 실행 세션 상한과 가벼운 작업의 모델·effort를 실시간 재배치한다. |
 
 ## 저장 위치와 보관 정책
 

@@ -26,8 +26,8 @@ use jihwi_core::{
 use crate::{
     bot::BotState,
     command::{
-        self, Approve, COMMANDS, Delete, Deny, Dismiss, MoveDown, MoveLeft, MoveRight, MoveUp,
-        NextAttention, Open, Processes, ShowCommands,
+        self, Approve, COMMANDS, Delete, Deny, Dismiss, Finish, MoveDown, MoveLeft, MoveRight,
+        MoveUp, NextAttention, Open, Processes, ShowCommands, TogglePick,
     },
     input::TextInput,
     processes::Diagnosis,
@@ -101,6 +101,8 @@ pub struct Jihwi {
     recent: Vec<bool>,
     /// 새로 고쳐도 같은 세션을 가리키도록 위치가 아닌 주소로 기억한다.
     pub(crate) selected: Option<String>,
+    /// 일괄 끝내기·삭제를 위해 다중 선택한 세션 주소
+    pub(crate) picked: HashSet<String>,
     pub(crate) detail: Detail,
     pub(crate) palette: Option<usize>,
     query: String,
@@ -162,6 +164,7 @@ impl Jihwi {
             layout: Layout::default(),
             recent: Vec::new(),
             selected: None,
+            picked: HashSet::new(),
             detail: Detail::Closed,
             palette: None,
             query: String::new(),
@@ -273,6 +276,8 @@ impl Jihwi {
             })
             .collect();
         self.layout = layout;
+        self.picked
+            .retain(|addr| self.layout.nodes.iter().any(|n| &n.node.address == addr));
         self.notice = self
             .layout
             .nodes
@@ -294,7 +299,30 @@ impl Jihwi {
     }
 
     pub fn set_metrics(&mut self, metrics: SystemSnapshot, cx: &mut Context<Self>) {
+        let before = self.metrics.host.pressure();
+        let after = metrics.host.pressure();
         self.metrics = metrics;
+        if after != before {
+            let max = self.works.settings.sessions.max(1);
+            let eff = self.effective_sessions();
+            let level = match after {
+                jihwi_core::metrics::ResourcePressure::Normal => "보통",
+                jihwi_core::metrics::ResourcePressure::Elevated => "높음",
+                jihwi_core::metrics::ResourcePressure::High => "포화",
+            };
+            self.runs.record_event(
+                "resource_limit",
+                "metrics",
+                "scheduler",
+                &format!("PC 자원 {level}: 동시 실행 상한 {eff}/{max}"),
+                "",
+            );
+            self.rebalance_runs();
+            self.runs.refresh_ledger_file();
+            if after < before {
+                self.start_waiting(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -344,7 +372,34 @@ impl Jihwi {
     }
 
     pub(crate) fn can_dismiss(&self) -> bool {
-        self.detail == Detail::Open || !self.browsing() || !self.query.is_empty()
+        self.detail == Detail::Open
+            || !self.browsing()
+            || !self.query.is_empty()
+            || !self.picked.is_empty()
+    }
+
+    pub(crate) fn can_toggle_pick(&self) -> bool {
+        self.browsing() && self.selected_node().is_some_and(|n| n.agent != "orca-run")
+    }
+
+    pub(crate) fn toggle_pick(&mut self, _: &TogglePick, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_toggle_pick() {
+            return;
+        }
+        if let Some(addr) = self.selected.clone() {
+            self.toggle_pick_address(&addr, cx);
+        }
+    }
+
+    pub(crate) fn toggle_pick_address(&mut self, address: &str, cx: &mut Context<Self>) {
+        if !self.picked.remove(address) {
+            self.picked.insert(address.to_owned());
+        }
+        cx.notify();
+    }
+
+    pub fn picked_count(&self) -> usize {
+        self.picked.len()
     }
 
     pub(crate) fn can_show_commands(&self) -> bool {
@@ -605,6 +660,8 @@ impl Jihwi {
         }
         if self.palette.take().is_some() || !self.query.is_empty() {
             self.clear_input(window, cx);
+        } else if self.browsing() && !self.picked.is_empty() {
+            self.picked.clear();
         } else if self.leave_draft(window, cx) {
             // 적은 글을 고칠 수 있는 화면으로 돌아갔다.
         } else if self.leave_run() {
@@ -755,8 +812,15 @@ impl Jihwi {
                 Diagnosis::Ready { .. } if host.high() => " · 요약됨",
                 _ => "",
             };
+            let max_sessions = self.works.settings.sessions.max(1);
+            let eff_sessions = self.effective_sessions();
+            let limit_note = if eff_sessions < max_sessions {
+                format!(" · 동시 {eff_sessions}/{max_sessions}")
+            } else {
+                String::new()
+            };
             let text = format!(
-                "CPU {cpu} · {mem} ({mem_pct}%) · {}개{diag_note}",
+                "CPU {cpu} · {mem} ({mem_pct}%) · {}개{diag_note}{limit_note}",
                 host.process_count
             );
             let ink = if host.high() {
@@ -852,6 +916,7 @@ impl Jihwi {
     ) -> impl IntoElement {
         let (width, height) = self.canvas_size(window);
         let selected = self.selected_index();
+        let done = self.done_addresses();
         let paths = self.strokes(theme, width, height);
         let nodes: Vec<_> = self
             .layout
@@ -862,7 +927,10 @@ impl Jihwi {
                 let (x, y) = self.on_screen(n);
                 x < width && x + NODE_WIDTH > 0.0 && y < height && y + NODE_HEIGHT > 0.0
             })
-            .map(|(i, n)| self.render_node(i, n, selected == Some(i), theme, cx))
+            .map(|(i, n)| {
+                let is_done = done.contains(&n.node.address);
+                self.render_node(i, n, selected == Some(i), is_done, theme, cx)
+            })
             .collect();
         div()
             .id("graph")
@@ -947,6 +1015,7 @@ impl Jihwi {
         index: usize,
         placed: &Placed,
         selected: bool,
+        is_done: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -1009,10 +1078,30 @@ impl Jihwi {
             Progress::Working | Progress::Passed => theme.active,
             _ => theme.muted,
         };
+        let picked = self.picked.contains(&node.address);
+        let border_color = if picked {
+            color(theme.attention)
+        } else if selected {
+            color(theme.text)
+        } else if is_done {
+            color(theme.active).opacity(0.45)
+        } else {
+            color(theme.panel)
+        };
+        let bg_color = if selected {
+            color(theme.selection)
+        } else if is_done {
+            color(theme.done)
+        } else {
+            color(theme.panel)
+        };
         div()
             .id(id.clone())
             .role(Role::ListItem)
-            .aria_label(SharedString::from(format!("{label}, {status}, {spoken}")))
+            .aria_label(SharedString::from(format!(
+                "{}{label}, {status}, {spoken}",
+                if picked { "선택됨, " } else { "" }
+            )))
             .absolute()
             .left(px(x))
             .top(px(y))
@@ -1021,12 +1110,8 @@ impl Jihwi {
             .px(px(10.0))
             .rounded(px(6.0))
             .border_1()
-            .border_color(color(if selected { theme.text } else { theme.panel }))
-            .bg(color(if selected {
-                theme.selection
-            } else {
-                theme.panel
-            }))
+            .border_color(border_color)
+            .bg(bg_color)
             .flex()
             .items_center()
             .gap(px(10.0))
@@ -1039,6 +1124,12 @@ impl Jihwi {
                             let addr = this.layout.nodes[index].node.address.clone();
                             this.select(index, window, cx);
                             this.insert_session_mention(&addr, window, cx);
+                            return;
+                        }
+                        if event.modifiers.platform && !run {
+                            let addr = this.layout.nodes[index].node.address.clone();
+                            this.select(index, window, cx);
+                            this.toggle_pick_address(&addr, cx);
                             return;
                         }
                         this.select(index, window, cx);
@@ -1084,6 +1175,16 @@ impl Jihwi {
                                     .text_color(color(if run { theme.muted } else { theme.text }))
                                     .child(label),
                             )
+                            .when(picked, |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(color(theme.attention))
+                                        .child("선택"),
+                                )
+                            })
                             .child(mark(progress, &node.state, self.glow, theme)),
                     )
                     .child(
@@ -1473,6 +1574,28 @@ impl Jihwi {
             Purpose::Find | Purpose::Answer | Purpose::Instruct => {}
         }
         let mut hints = Vec::new();
+        if self.purpose() == Purpose::Find && !self.picked.is_empty() {
+            if self.can_finish() {
+                hints.push((
+                    "⌘E".into(),
+                    "선택 끝내기",
+                    Some((|| Box::new(Finish)) as ActionOf),
+                ));
+            }
+            if self.can_delete() {
+                hints.push((
+                    "⌘⌫".into(),
+                    "선택 삭제",
+                    Some((|| Box::new(Delete)) as ActionOf),
+                ));
+            }
+            hints.push((
+                "esc".into(),
+                "선택 해제",
+                Some((|| Box::new(Dismiss)) as ActionOf),
+            ));
+            return hints;
+        }
         if self.is_new_work() {
             hints.push(enter("새 작업으로 시작"));
         } else if self.purpose() == Purpose::Instruct && !self.query.is_empty() {
@@ -1492,6 +1615,7 @@ impl Jihwi {
         let mut hidden = vec![
             "cmd-q",
             "cmd-l",
+            "cmd-d",
             "cmd-j",
             "cmd-u",
             "cmd-shift-h",
@@ -1511,6 +1635,8 @@ impl Jihwi {
 
     fn render_bottom(&self, theme: Theme, cx: &Context<Self>) -> impl IntoElement + use<> {
         let warning = self.works.warning.clone();
+        let picked_badge = (self.browsing() && !self.picked.is_empty())
+            .then(|| format!("선택 {}개", self.picked.len()));
         let target_badge = self.bot_open().then(|| match self.mention_state(cx) {
             MentionState::Target { tag, .. } => (format!("→ @{tag}로 전송"), theme.message),
             MentionState::Picking { .. } => ("@세션 고르는 중".into(), theme.message),
@@ -1558,6 +1684,13 @@ impl Jihwi {
                     .overflow_hidden()
                     .text_size(px(12.0))
                     .text_color(color(theme.muted))
+                    .children(picked_badge.map(|text| {
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(theme.attention))
+                            .child(text)
+                    }))
                     .children(target_badge.map(|(text, ink)| {
                         div()
                             .flex_none()
@@ -1660,6 +1793,7 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::open_processes))
             .on_action(cx.listener(Self::open_bot))
             .on_action(cx.listener(Self::connect))
+            .on_action(cx.listener(Self::toggle_pick))
             .on_action(cx.listener(Self::switch_session))
             .on_action(cx.listener(Self::verify))
             .on_action(cx.listener(Self::clean_up))

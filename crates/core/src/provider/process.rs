@@ -15,8 +15,10 @@ pub struct Proc {
     /// 실행 파일 이름. `codex`, `agy`처럼 CLI를 구분할 때 쓴다.
     pub name: String,
     pub env: HashMap<String, String>,
-    /// `codex app-server`로 띄웠는지
+    /// `codex app-server`나 Antigravity 앱 공유 `language_server`로 띄웠는지
     pub server: bool,
+    /// `Antigravity.app`의 공유 `language_server` 프로세스인지
+    pub agy_app: bool,
 }
 
 /// 한도 조회처럼 Jihwi가 잠깐 띄운 프로세스에 붙이는 환경 변수. 세션으로 세지 않는다.
@@ -57,13 +59,21 @@ pub(crate) fn extract_procs(system: &System) -> Procs {
                 .unwrap_or(p.name())
                 .to_string_lossy()
                 .into_owned();
+            let agy_app = name == "language_server"
+                && (p
+                    .exe()
+                    .is_some_and(|e| e.to_string_lossy().to_lowercase().contains("antigravity"))
+                    || p.cmd()
+                        .iter()
+                        .any(|arg| arg.to_string_lossy().to_lowercase().contains("antigravity")));
             (
                 pid.as_u32(),
                 Proc {
                     parent: p.parent().map(Pid::as_u32),
                     name,
                     env,
-                    server: p.cmd().iter().any(|arg| arg == "app-server"),
+                    server: agy_app || p.cmd().iter().any(|arg| arg == "app-server"),
+                    agy_app,
                 },
             )
         })

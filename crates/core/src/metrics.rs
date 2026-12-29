@@ -13,8 +13,29 @@ const MIB: f64 = 1024.0 * 1024.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const HIGH_HOST_PERCENT: f32 = 85.0;
 const HIGH_HOST_MEM_PERCENT: u8 = 85;
+const ELEVATED_HOST_PERCENT: f32 = 65.0;
+const ELEVATED_HOST_MEM_PERCENT: u8 = 70;
 const HIGH_SESSION_CPU: f32 = 100.0;
 const HIGH_SESSION_MEM: u64 = 2 * 1024 * 1024 * 1024;
+
+/// PC 전체 CPU·메모리 압박 수준.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum ResourcePressure {
+    #[default]
+    Normal,
+    Elevated,
+    High,
+}
+
+/// 자원 압박 수준에 따라 동시에 돌릴 수 있는 작업 세션 상한.
+pub fn effective_session_limit(configured: usize, pressure: ResourcePressure) -> usize {
+    let base = configured.max(1);
+    match pressure {
+        ResourcePressure::Normal => base,
+        ResourcePressure::Elevated => (base / 2).max(2).min(base),
+        ResourcePressure::High => 1,
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HostMetrics {
@@ -35,6 +56,21 @@ impl HostMetrics {
 
     pub fn high(&self) -> bool {
         self.cpu_percent >= HIGH_HOST_PERCENT || self.memory_percent() >= HIGH_HOST_MEM_PERCENT
+    }
+
+    pub fn pressure(&self) -> ResourcePressure {
+        if self.total_memory == 0 && self.cpu_percent == 0.0 {
+            return ResourcePressure::Normal;
+        }
+        if self.high() {
+            ResourcePressure::High
+        } else if self.cpu_percent >= ELEVATED_HOST_PERCENT
+            || self.memory_percent() >= ELEVATED_HOST_MEM_PERCENT
+        {
+            ResourcePressure::Elevated
+        } else {
+            ResourcePressure::Normal
+        }
     }
 }
 

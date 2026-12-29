@@ -13,8 +13,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     budget::BudgetState,
+    metrics::ResourcePressure,
     session::{Choice, Provider},
 };
+
+/// 한 프로바이더의 활성 세션이 이 수 이상이면 가벼운 작업을 다른 구독으로 분산한다.
+pub const BUSY_PROVIDER_THRESHOLD: usize = 3;
+
+/// 현재 PC 자원 압박도와 프로바이더별 활성 세션 수.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResourceContext {
+    pub pressure: ResourcePressure,
+    pub active_by_provider: HashMap<Provider, usize>,
+}
 
 const DEFAULT: &str = include_str!("../routing.toml");
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -247,6 +258,17 @@ impl Rules {
         models: &[Choice],
         budgets: &HashMap<Provider, BudgetState>,
     ) -> Option<Route> {
+        self.route_with_resources(need, models, budgets, &ResourceContext::default())
+    }
+
+    /// PC 자원 압박도와 프로바이더별 활성 세션 부하를 함께 고려해 모델·effort를 동적으로 고른다.
+    pub fn route_with_resources(
+        &self,
+        need: &Need,
+        models: &[Choice],
+        budgets: &HashMap<Provider, BudgetState>,
+        resources: &ResourceContext,
+    ) -> Option<Route> {
         // 되돌리기 어려운 조작은 다른 종류로 분류됐어도 그 줄의 모델만 쓴다.
         let boundary = need.topics.contains(&Topic::Boundary) || need.duty == Duty::T2Boundary;
         let duty = if boundary {
@@ -263,10 +285,23 @@ impl Rules {
             })
         };
         let state = |p: Provider| budgets.get(&p).copied().unwrap_or(BudgetState::Unknown);
+        let active = |p: Provider| resources.active_by_provider.get(&p).copied().unwrap_or(0);
         let cost = |p: Provider| match state(p) {
             BudgetState::Low => 2,
             BudgetState::Normal if place.light => 1,
             _ => 0,
+        };
+        let load_penalty = |p: Provider| {
+            if !place.light {
+                return 0;
+            }
+            let count = active(p);
+            if count >= BUSY_PROVIDER_THRESHOLD || resources.pressure >= ResourcePressure::Elevated
+            {
+                count
+            } else {
+                0
+            }
         };
         let found = |family: &Family| {
             models
@@ -288,8 +323,19 @@ impl Rules {
                 !excluded(model) && state(family.provider) != BudgetState::Exhausted
             })
             .filter_map(|(_, family, effort)| found(family).map(|(i, c)| (i, c, *effort)))
-            .min_by_key(|(_, c, _)| (need.avoid.contains(&c.provider), cost(c.provider)))?;
+            .min_by_key(|(_, c, _)| {
+                (
+                    need.avoid.contains(&c.provider),
+                    cost(c.provider),
+                    load_penalty(c.provider),
+                )
+            })?;
         let provider = choice.provider;
+        let first_busy = place.light
+            && provider != first
+            && (active(first) >= BUSY_PROVIDER_THRESHOLD
+                || (resources.pressure >= ResourcePressure::Elevated
+                    && active(first) > active(provider)));
         let why = if provider == first {
             match state(provider) {
                 BudgetState::Low => "부족하지만 나은 대안이 없음".to_owned(),
@@ -301,6 +347,19 @@ impl Rules {
             format!("이 주제에는 {top}를 쓰지 않아서")
         } else if need.avoid.contains(&first) {
             format!("{}가 만든 결과를 다른 구독으로 검토", first.name())
+        } else if first_busy && active(first) >= BUSY_PROVIDER_THRESHOLD {
+            format!(
+                "{} 활성 세션이 많아({}) {}로 분산",
+                first.name(),
+                active(first),
+                provider.name()
+            )
+        } else if first_busy {
+            format!(
+                "PC 자원 압박으로 {} 대신 {}로 분산",
+                first.name(),
+                provider.name()
+            )
         } else {
             match state(first) {
                 BudgetState::Exhausted => format!("{}를 다 써서 대신", first.name()),
@@ -309,11 +368,25 @@ impl Rules {
                 _ => format!("{}를 쓸 수 없어서 대신", first.name()),
             }
         };
-        let position = choice.efforts.iter().position(|e| e == effort);
+        let mut position = choice
+            .efforts
+            .iter()
+            .position(|e| e == effort)
+            .unwrap_or_else(|| choice.default_effort());
+        let saved_effort =
+            place.light && resources.pressure == ResourcePressure::High && position > 0;
+        if saved_effort {
+            position = position.saturating_sub(1);
+        }
+        let reason = if saved_effort {
+            format!("{}: {why} (PC 자원 절약)", place.name)
+        } else {
+            format!("{}: {why}", place.name)
+        };
         Some(Route {
             model,
-            effort: position.unwrap_or_else(|| choice.default_effort()),
-            reason: format!("{}: {why}", place.name),
+            effort: position,
+            reason,
         })
     }
 }

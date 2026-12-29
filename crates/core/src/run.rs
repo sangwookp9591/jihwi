@@ -18,7 +18,7 @@ use crate::{
     ledger::{HandoffRecord, LEDGER_RETENTION_DAYS, Packet, RuleEntry, WorkEvent},
     plan::{Assigned, DEBATERS, Pattern, Plan, Step},
     review::{self, Verdict},
-    routing::{Duty, Need, Rules, Topic},
+    routing::{BUSY_PROVIDER_THRESHOLD, Duty, Need, ResourceContext, Rules, Topic},
     session::{Choice, Provider, answers_as},
     verify::Outcome,
     worktree::{Clash, Ground, Repo, Sealed},
@@ -1149,6 +1149,92 @@ impl Run {
             self.note = Some("구독 사용량이 부족해 한 단계씩 실행".into());
         }
         slow
+    }
+
+    /// 대기 중인 단계의 모델·effort를 구독 예산, 프로바이더 부하, PC 자원 압박도에 맞게 재배치한다.
+    /// 이미 실행 중이거나 끝난 단계는 건드리지 않는다.
+    pub fn rebalance_waiting(
+        &mut self,
+        rules: &Rules,
+        models: &[Choice],
+        budgets: &HashMap<Provider, BudgetState>,
+        resources: &ResourceContext,
+    ) -> Vec<(usize, String)> {
+        use crate::metrics::ResourcePressure;
+        let mut changed = Vec::new();
+        let len = self.parts.len();
+        for i in 0..len {
+            if self.parts[i].phase != Phase::Waiting {
+                continue;
+            }
+            let Some(current) = self.plan.steps[i].assigned.clone() else {
+                continue;
+            };
+            let current_budget = budgets
+                .get(&current.provider)
+                .copied()
+                .unwrap_or(BudgetState::Unknown);
+            let current_busy = resources
+                .active_by_provider
+                .get(&current.provider)
+                .copied()
+                .unwrap_or(0)
+                >= BUSY_PROVIDER_THRESHOLD;
+            let should_check = matches!(current_budget, BudgetState::Low | BudgetState::Exhausted)
+                || resources.pressure == ResourcePressure::High
+                || current_busy;
+            if !should_check {
+                continue;
+            }
+            let step = &self.plan.steps[i];
+            let mut need = Need {
+                duty: step.duty,
+                topics: step.topics.clone(),
+                avoid: step
+                    .reviews
+                    .iter()
+                    .filter_map(|&r| {
+                        self.plan
+                            .steps
+                            .get(r)?
+                            .assigned
+                            .as_ref()
+                            .map(|a| a.provider)
+                    })
+                    .collect(),
+            };
+            if need.topics.contains(&Topic::Boundary) {
+                need.duty = Duty::T2Boundary;
+            }
+            let Some(route) = rules.route_with_resources(&need, models, budgets, resources) else {
+                continue;
+            };
+            let choice = &models[route.model];
+            let next_effort = choice.efforts.get(route.effort).cloned();
+            if choice.provider == current.provider
+                && choice.model == current.model
+                && next_effort == current.effort
+            {
+                continue;
+            }
+            let summary = format!(
+                "{}: {} {} -> {} {} ({})",
+                step.title,
+                current.provider.name(),
+                current.model,
+                choice.provider.name(),
+                choice.model,
+                route.reason
+            );
+            self.plan.steps[i].assigned = Some(Assigned {
+                provider: choice.provider,
+                model: choice.model.clone(),
+                effort: next_effort,
+                reason: route.reason,
+            });
+            changed.push((i, summary));
+        }
+        changed
     }
 
     /// 앱이 꺼졌다 켜지면 돌던 세션은 없다. 사람이 이어 하기를 고를 때까지 기다린다.

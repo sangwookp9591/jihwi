@@ -156,12 +156,16 @@ fn locate(home: &Path, claude: &Path, provider: Provider, id: &str) -> Option<Pa
             .map(|project| project.path().join(format!("{id}.jsonl")))
             .find(|path| path.is_file()),
         Provider::Codex => codex_thread(home, id, "rollout_path").map(PathBuf::from),
-        Provider::Agy => Some(
-            home.join(".gemini/antigravity-cli/brain")
-                .join(id)
-                .join(".system_generated/logs/transcript.jsonl"),
-        )
-        .filter(|path| path.is_file()),
+        Provider::Agy => [
+            home.join(".gemini/antigravity-cli/brain"),
+            home.join(".gemini/antigravity/brain"),
+        ]
+        .into_iter()
+        .map(|base| {
+            base.join(id)
+                .join(".system_generated/logs/transcript.jsonl")
+        })
+        .find(|path| path.is_file()),
     }
 }
 

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{
     command::run_budget,
-    process::{Procs, open_files, pids},
+    process::{Proc, Procs, open_files, pids},
     text,
 };
 use crate::{
@@ -30,9 +30,26 @@ struct Summary {
 }
 
 pub(crate) fn sessions(home: &Path, procs: &Procs) -> Result<Vec<Fact>> {
-    let open = open_conversations(&open_files(&pids(procs, "agy"))?);
+    // 전용 `agy` CLI PID를 먼저 읽어 같은 대화가 열려 있으면 전용 PID를 우선한다.
+    let cli_pids = pids(procs, "agy");
+    let mut app_pids: Vec<u32> = procs
+        .iter()
+        .filter(|(_, p)| p.agy_app)
+        .map(|(pid, _)| *pid)
+        .collect();
+    app_pids.sort_unstable();
+    let mut all_files = open_files(&cli_pids)?;
+    // Antigravity.app 공유 language_server는 닫힌 과거 대화 .db도 열어 두므로
+    // 실제 활성 대화를 나타내는 presence/*.lock 파일만 취한다.
+    all_files.extend(
+        open_files(&app_pids)?
+            .into_iter()
+            .filter(|(_, path)| path.contains("/presence/") && path.ends_with(".lock")),
+    );
+    let open = open_conversations(&all_files);
     let mut folders: BTreeSet<PathBuf> = open.values().map(|(_, folder)| folder.clone()).collect();
     folders.insert(home.join(".gemini/antigravity-cli"));
+    folders.insert(home.join(".gemini/antigravity"));
 
     let mut summaries = HashMap::new();
     for folder in &folders {
@@ -43,7 +60,7 @@ pub(crate) fn sessions(home: &Path, procs: &Procs) -> Result<Vec<Fact>> {
             }
         }
     }
-    Ok(facts(&open, &summaries))
+    Ok(facts(&open, &summaries, procs))
 }
 
 /// 열린 대화 파일이나 잠금 파일로 살아 있는 대화와 기록 폴더를 찾는다.
@@ -75,11 +92,27 @@ fn read_summaries(path: &Path) -> Result<Vec<Summary>> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("agy 대화 목록을 열 수 없음")?;
     db.busy_timeout(Duration::from_secs(2))?;
-    let mut query = db.prepare(
-        "SELECT conversation_id, title, status, has_waiting_steps, parent_conversation_id, spawner_conversation_id,
+    let mut cols = BTreeSet::new();
+    let mut pragma = db.prepare("PRAGMA table_info(conversation_summaries)")?;
+    for name in pragma.query_map([], |r| r.get::<_, String>(1))? {
+        cols.insert(name?);
+    }
+    let waiting_col = if cols.contains("has_waiting_steps") {
+        "has_waiting_steps"
+    } else {
+        "0"
+    };
+    let spawner_col = if cols.contains("spawner_conversation_id") {
+        "spawner_conversation_id"
+    } else {
+        "''"
+    };
+    let sql = format!(
+        "SELECT conversation_id, title, status, {waiting_col}, parent_conversation_id, {spawner_col},
                 workspace_uris
-         FROM conversation_summaries",
-    )?;
+         FROM conversation_summaries"
+    );
+    let mut query = db.prepare(&sql)?;
     let rows = query.query_map([], |r| {
         Ok(Summary {
             id: r.get(0)?,
@@ -123,6 +156,7 @@ pub fn first_folder(uris: &str) -> Option<String> {
 fn facts(
     open: &BTreeMap<String, (u32, PathBuf)>,
     summaries: &HashMap<String, Summary>,
+    procs: &Procs,
 ) -> Vec<Fact> {
     let mut facts = Vec::new();
     for (id, (pid, _)) in open {
@@ -136,7 +170,8 @@ fn facts(
                 .unwrap_or_else(|| id.clone()),
             state: summary.map_or("open", state).into(),
             cwd: summary.and_then(|s| s.folder.clone()),
-            pid: Some(*pid),
+            // Antigravity 앱 공유 서버는 끝내면 앱 전체가 종료되므로 세션 PID로 두지 않는다.
+            pid: Some(*pid).filter(|pid| !procs.get(pid).is_some_and(Proc::shared_server)),
             model: None,
         });
     }

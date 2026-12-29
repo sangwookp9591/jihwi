@@ -2,8 +2,11 @@ use std::collections::HashMap;
 
 use jihwi_core::{
     budget::BudgetState::{self, *},
+    metrics::ResourcePressure,
     model::Fact,
-    routing::{Duty, Need, Rules, Topic},
+    plan::{Piece, Plan},
+    routing::{Duty, Need, ResourceContext, Rules, Topic},
+    run::Run,
     session::{
         Choice,
         Provider::{self, *},
@@ -341,4 +344,78 @@ fn fallback_never_takes_a_forbidden_model() {
     );
     let boundary = Need::from(Duty::T2Boundary);
     assert!(!allows(&boundary, "haiku", &free), "배치표의 모델만 쓴다");
+}
+
+#[test]
+fn busy_provider_and_high_pressure_dynamically_route_light_work() {
+    let models = models();
+    let budgets = HashMap::new();
+
+    // codex 활성 세션이 3개 이상이면 t1-code(light)는 claude로 분산된다.
+    let busy_codex = ResourceContext {
+        pressure: ResourcePressure::Normal,
+        active_by_provider: HashMap::from([(Codex, 3), (Claude, 0), (Agy, 0)]),
+    };
+    let route = rules()
+        .route_with_resources(&Need::from(Duty::T1Code), &models, &budgets, &busy_codex)
+        .unwrap();
+    assert_eq!(models[route.model].provider, Claude);
+    assert!(route.reason.contains("분산"), "{}", route.reason);
+
+    // PC 자원 압박이 High일 때는 light 작업의 effort를 한 단계 낮춘다.
+    let high_pressure = ResourceContext {
+        pressure: ResourcePressure::High,
+        active_by_provider: HashMap::new(),
+    };
+    let light_route = rules()
+        .route_with_resources(&Need::from(Duty::T1Code), &models, &budgets, &high_pressure)
+        .unwrap();
+    assert_eq!(models[light_route.model].provider, Codex);
+    assert_eq!(models[light_route.model].efforts[light_route.effort], "low");
+    assert!(
+        light_route.reason.contains("절약"),
+        "{}",
+        light_route.reason
+    );
+
+    // 중요한 설계·경계 작업은 High 압박에서도 effort를 낮추지 않는다.
+    let judge_route = rules()
+        .route_with_resources(
+            &Need::from(Duty::T2Judge),
+            &models,
+            &budgets,
+            &high_pressure,
+        )
+        .unwrap();
+    assert_eq!(models[judge_route.model].model, "opus");
+    assert_eq!(
+        models[judge_route.model].efforts[judge_route.effort],
+        "high"
+    );
+}
+
+#[test]
+fn run_rebalance_waiting_reassigns_only_waiting_steps() {
+    let models = models();
+    let mut plan = Plan::new(
+        "동적 재배치 테스트",
+        vec![Piece {
+            title: "테스트 작성".into(),
+            task: "단위 테스트를 추가한다".into(),
+            duty: Some(Duty::T1Code),
+            ..Piece::default()
+        }],
+    )
+    .unwrap();
+    plan.assign(rules(), &models, &HashMap::new());
+    let mut run = Run::new("r1".into(), plan, "/tmp".into(), None);
+    assert_eq!(run.plan.steps[0].assigned.as_ref().unwrap().provider, Codex);
+
+    let budgets = HashMap::from([(Codex, Low), (Claude, Ample)]);
+    let changed = run.rebalance_waiting(rules(), &models, &budgets, &ResourceContext::default());
+    assert_eq!(changed.len(), 1);
+    assert_eq!(
+        run.plan.steps[0].assigned.as_ref().unwrap().provider,
+        Claude
+    );
 }

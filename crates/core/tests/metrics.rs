@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use jihwi_core::metrics::{
-    HostMetrics, ProcMetrics, ProcessEntry, aggregate_sessions, collect_processes, diagnose_prompt,
-    format_bytes, format_cpu, format_duration, format_memory_pair, format_since,
-    format_start_time_in,
+    HostMetrics, ProcMetrics, ProcessEntry, ResourcePressure, aggregate_sessions,
+    collect_processes, diagnose_prompt, effective_session_limit, format_bytes, format_cpu,
+    format_duration, format_memory_pair, format_since, format_start_time_in,
 };
 
 #[test]
@@ -237,6 +237,35 @@ fn formats_durations_and_start_times() {
         "12-28 14:30"
     );
     assert_eq!(format_since(0, 120), "2분째");
+}
+
+#[test]
+fn computes_resource_pressure_and_effective_session_limit() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let normal = HostMetrics {
+        cpu_percent: 30.0,
+        used_memory: 10 * GIB,
+        total_memory: 32 * GIB,
+        process_count: 300,
+    };
+    let elevated_mem = HostMetrics {
+        used_memory: 23 * GIB,
+        ..normal
+    };
+    let high_cpu = HostMetrics {
+        cpu_percent: 88.0,
+        ..normal
+    };
+    assert_eq!(HostMetrics::default().pressure(), ResourcePressure::Normal);
+    assert_eq!(normal.pressure(), ResourcePressure::Normal);
+    assert_eq!(elevated_mem.pressure(), ResourcePressure::Elevated);
+    assert_eq!(high_cpu.pressure(), ResourcePressure::High);
+
+    assert_eq!(effective_session_limit(6, ResourcePressure::Normal), 6);
+    assert_eq!(effective_session_limit(6, ResourcePressure::Elevated), 3);
+    assert_eq!(effective_session_limit(2, ResourcePressure::Elevated), 2);
+    assert_eq!(effective_session_limit(1, ResourcePressure::Elevated), 1);
+    assert_eq!(effective_session_limit(6, ResourcePressure::High), 1);
 }
 
 #[test]

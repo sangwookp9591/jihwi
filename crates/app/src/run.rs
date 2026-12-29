@@ -18,6 +18,7 @@ use gpui::{
 use jihwi_core::{
     budget::BudgetState,
     ledger::{self, HandoffRecord, LedgerSummary, Packet, WorkEvent},
+    metrics::effective_session_limit,
     model::{Certainty, Fact, LinkKind},
     plan::Pattern,
     run::{Action, Journal, MAX_ATTEMPTS, Phase, Proof, Run},
@@ -590,9 +591,14 @@ impl Jihwi {
         }
     }
 
+    /// PC 자원 압박도를 반영한 현재 동시 실행 세션 상한.
+    pub(crate) fn effective_sessions(&self) -> usize {
+        effective_session_limit(self.works.settings.sessions, self.metrics.host.pressure())
+    }
+
     /// 남은 세션 수만큼 먼저 시작한 작업부터 다음 단계를 고른다.
     fn next_steps(&mut self) -> Vec<(String, Action)> {
-        let limit = self.works.settings.sessions.max(1);
+        let limit = self.effective_sessions();
         let mut used: usize = self.all_runs().map(Run::sessions).sum();
         let mut found = Vec::new();
         for live in &mut self.runs.list {
@@ -897,7 +903,41 @@ impl Jihwi {
                 .is_some()
     }
 
-    /// 구독 사용량이 부족해지면 동시에 도는 세션을 줄인다.
+    /// 대기 중인 단계의 모델·effort를 현재 구독 예산, 프로바이더 부하, PC 자원에 맞춰 재배치한다.
+    pub(crate) fn rebalance_runs(&mut self) {
+        let models = self.usable_models();
+        if models.is_empty() {
+            return;
+        }
+        let budgets = self.budget_states();
+        let resources = self.resource_context();
+        let rules = self.works.rules.clone();
+        let mut updates: Vec<(String, Vec<String>)> = Vec::new();
+        for live in &mut self.runs.list {
+            let changed = live
+                .run
+                .rebalance_waiting(&rules, &models, &budgets, &resources);
+            if !changed.is_empty() {
+                updates.push((
+                    live.run.id.clone(),
+                    changed.into_iter().map(|(_, s)| s).collect(),
+                ));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        for (id, summaries) in updates {
+            for summary in summaries {
+                self.runs
+                    .record_event("rebalance", "router", &id, &summary, "");
+            }
+            self.save_run(&id);
+        }
+        self.runs.refresh_ledger_file();
+    }
+
+    /// 구독 사용량이 부족해지면 동시에 도는 세션을 줄이고 대기 단계를 재배치한다.
     pub(crate) fn slow_run(&mut self) {
         let budgets = self.budget_states();
         let low = |s: &BudgetState| matches!(s, BudgetState::Low | BudgetState::Exhausted);
@@ -913,6 +953,7 @@ impl Jihwi {
         for id in slowed {
             self.save_run(&id);
         }
+        self.rebalance_runs();
     }
 
     fn close_seats(&mut self, id: &str) -> Vec<crate::work::Work> {

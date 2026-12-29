@@ -8,14 +8,14 @@ use gpui::{
 };
 use jihwi_core::{
     budget::BudgetState,
-    routing::{Need, Route, Rules},
+    routing::{Need, ResourceContext, Route, Rules},
     session::{Choice, Provider},
     settings::{Settings, WhenFull},
 };
 
 use crate::{
     command::OpenSettings,
-    theme::{Theme, color},
+    theme::{Theme, Tone, color, tone},
     view::{Jihwi, LEAVE, popup, row},
     work::Mode,
 };
@@ -104,6 +104,22 @@ impl Jihwi {
         self.choose(&self.works.rules.guess(task))
     }
 
+    pub(crate) fn resource_context(&self) -> ResourceContext {
+        let mut active_by_provider: HashMap<Provider, usize> = HashMap::new();
+        for placed in &self.layout.nodes {
+            if placed.node.agent == "orca-run" || tone(&placed.node.state) != Tone::Active {
+                continue;
+            }
+            if let Some(provider) = Provider::of(&placed.node.address) {
+                *active_by_provider.entry(provider).or_insert(0) += 1;
+            }
+        }
+        ResourceContext {
+            pressure: self.metrics.host.pressure(),
+            active_by_provider,
+        }
+    }
+
     /// 써도 되는 모델이 하나도 없으면 `None`이다. 그때는 사람이 직접 고른다.
     pub(crate) fn choose(&self, need: &Need) -> Option<Route> {
         let usable = self.usable();
@@ -120,17 +136,23 @@ impl Jihwi {
             });
         }
         let models = self.usable_models();
-        let (rules, budgets) = (&self.works.rules, self.budget_states());
-        let mut route = rules.route(need, &models, &budgets).or_else(|| {
-            let model = models
-                .iter()
-                .position(|m| rules.allows(need, m, &budgets))?;
-            Some(Route {
-                model,
-                effort: models[model].default_effort(),
-                reason: "맞는 모델이 없어 쓸 수 있는 첫 모델".into(),
-            })
-        })?;
+        let (rules, budgets, resources) = (
+            &self.works.rules,
+            self.budget_states(),
+            self.resource_context(),
+        );
+        let mut route = rules
+            .route_with_resources(need, &models, &budgets, &resources)
+            .or_else(|| {
+                let model = models
+                    .iter()
+                    .position(|m| rules.allows(need, m, &budgets))?;
+                Some(Route {
+                    model,
+                    effort: models[model].default_effort(),
+                    reason: "맞는 모델이 없어 쓸 수 있는 첫 모델".into(),
+                })
+            })?;
         route.model = usable[route.model].0;
         if settings.model.is_some() {
             route.reason = format!("설정한 모델을 쓸 수 없음. {}", route.reason);
@@ -152,10 +174,12 @@ impl Jihwi {
     /// 설정한 기본 모델과 상관없이 규칙대로 고른다.
     pub(crate) fn choose_by_rule(&self, need: &Need) -> Option<Choice> {
         let models = self.usable_models();
-        let route = self
-            .works
-            .rules
-            .route(need, &models, &self.budget_states())?;
+        let route = self.works.rules.route_with_resources(
+            need,
+            &models,
+            &self.budget_states(),
+            &self.resource_context(),
+        )?;
         let mut choice = models.into_iter().nth(route.model)?;
         // 고른 effort만 남겨 하나로 정한다.
         choice.efforts = choice

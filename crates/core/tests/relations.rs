@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use jihwi_core::{
-    graph,
+    control, graph,
     model::{Batch, Certainty, Fact, LinkKind},
     provider::{
         agy, orca,
@@ -30,6 +30,7 @@ fn proc(parent: u32, handle: &str) -> Proc {
         name: String::new(),
         env: HashMap::from([("ORCA_TERMINAL_HANDLE".into(), handle.into())]),
         server: false,
+        agy_app: false,
     }
 }
 
@@ -147,4 +148,18 @@ fn only_a_server_without_an_orca_session_is_shared() {
     assert!(!own.shared_server(), "Orca는 세션마다 서버를 띄운다");
     own.env.clear();
     assert!(own.shared_server(), "데스크톱 앱의 서버");
+}
+
+#[test]
+fn antigravity_app_sessions_are_marked_in_app() {
+    let app = Proc {
+        parent: Some(1),
+        name: "language_server".into(),
+        env: HashMap::new(),
+        server: true,
+        agy_app: true,
+    };
+    assert!(app.shared_server());
+    assert!(control::in_app("agy:abc-123", None));
+    assert!(!control::in_app("agy:abc-123", Some(42)));
 }
