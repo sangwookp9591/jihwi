@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -16,6 +16,7 @@ use jihwi_app::{
 use jihwi_core::{
     living, provider,
     session::{self, Provider},
+    shell,
     store::Store,
     transcript,
 };
@@ -27,6 +28,7 @@ const BUDGET_REFRESH: Duration = Duration::from_secs(300);
 
 fn main() -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME이 없음")?);
+    find_clis(&home);
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
@@ -94,6 +96,18 @@ fn main() -> Result<()> {
             cx.activate(true);
         });
     Ok(())
+}
+
+/// 앱과 앱이 띄우는 모든 명령이 터미널에서처럼 CLI를 찾게 한다.
+fn find_clis(home: &Path) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+    let folders = shell::complete(&path, home, &shell);
+    if let Some(path) = folders.and_then(|f| std::env::join_paths(f).ok()) {
+        // SAFETY: 창을 띄우기 전이라 환경 변수를 읽는 다른 스레드가 없다. 셸의 출력을 읽는
+        // 스레드가 남아 있을 수 있지만 환경 변수는 보지 않는다.
+        unsafe { std::env::set_var("PATH", path) };
+    }
 }
 
 async fn watch_sessions(home: PathBuf, view: WeakEntity<Jihwi>, cx: &mut AsyncApp) {

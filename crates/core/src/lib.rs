@@ -13,6 +13,7 @@ pub mod routing;
 pub mod run;
 pub mod session;
 pub mod settings;
+pub mod shell;
 pub mod store;
 pub mod transcript;
 pub mod verify;

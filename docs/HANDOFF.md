@@ -7,9 +7,10 @@
 - [PLAN.md](PLAN.md)의 M1~M5를 모두 끝냈고 `main`에 올렸다.
 - 리뷰에서 나온 낮은 등급 문제 7건을 고쳤다. 바뀐 동작은 아래 "고친 문제"에 있다.
 - 작업판(codex)과 토론(세 구독)도 실제 CLI로 끝까지 돌렸다. 토론에서 Codex가 파일을 읽지 못하던 문제를 찾아 고쳤다.
-- 테스트 172개, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
+- `scripts/bundle.sh --install`로 `/Applications/Jihwi.app`을 만들어 Dock에서 켤 수 있다.
+- 나눈 작업을 동시에 여러 개 실행하는 기능은 [설계](MULTIRUN.md)만 있다. 그 문서의 "정할 것"을 사용자가 답하면 시작한다.
+- 테스트 176개, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
 - 실제 claude, codex, agy로 나눈 작업을 실행하고 합치는 것까지 확인했다. Claude가 만들고 agy가 검토하는 `mixed`도 한 번 통과했다.
-- 정해진 다음 단계는 없다. 아래 "남은 일"에서 사용자가 고른다.
 
 ## 먼저 읽을 것
 
@@ -46,6 +47,8 @@
 | 교차 검토의 글과 답 | `crates/core/src/review.rs`. CLI는 `planner.rs`의 `ask`로 부른다 |
 | 멈춤, 답 없음, 교착 | `crates/core/src/watch.rs` |
 | 앱이 띄운 프로세스 명단, 끌 때 정리 | `crates/core/src/living.rs`. 묶음으로 띄우는 것은 모두 `living::spawn`을 거친다 |
+| Dock에서 켰을 때의 PATH | `crates/core/src/shell.rs` |
+| 앱 묶음과 아이콘 | `scripts/bundle.sh`, `scripts/icon.swift`, `assets/` |
 | CLI별 규격 | `crates/core/src/session/protocol.rs`의 `Driver` |
 | 모델 배치 규칙 | `crates/core/routing.toml`, `routing.rs` |
 | 세션 만들기, 지시, 끝내기, 확인창 | `crates/app/src/work.rs` |
@@ -106,14 +109,14 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 
 ### 1. 아직 확인하지 못한 것
 
-- 앱을 다시 켰을 때 세션이 나오기까지 25초가 넘은 적이 있다. 그때 컴퓨터 부하가 130을 넘었다. 부하 50에서 수집만 따로 재니 Orca를 포함해 1.0~1.6초였다. 앱을 다시 켜서 재지는 않았다.
+- 앱을 켜고 세션이 나오기까지 부하 44에서 2.4~2.7초였다. 25초가 넘은 것은 부하 130일 때 한 번이고 다시 나오지 않았다.
 - Orca의 답 없는 질문(`question_status`가 `pending`)은 Orca 코드와 모의 자료로만 확인했다. 실제 기록에서는 본 적이 없다. 2026-12-28에 다시 읽었을 때도 0건이었다.
 - 작업판은 codex로만 돌렸다. 토론에서 claude와 agy가 셸 명령을 쓰려 하면 앱이 거부한다. 두 CLI는 읽기 도구가 따로 있어 파일은 읽는다.
-- 앱을 끌 때의 정리는 신호를 무시하는 가짜 프로세스로 시험했다. 실제 앱을 꺼서 보지는 않았다.
+- 실제 앱은 0.2~0.3초 안에 꺼지고 자식 프로세스를 남기지 않았다. 다만 띄운 세션이 없을 때였다. 신호를 무시하는 세션은 가짜 프로세스로만 시험했다.
+- Dock 메뉴의 `종료`는 도는 세션이 있어도 묻지 않는 것으로 보인다. GPUI에 종료를 막는 자리가 없다. `⌘Q`와 창 닫기는 묻는다.
 
 ### 2. 제안만 한 것
 
 사용자가 하기로 정하지 않았다. 시작하기 전에 묻는다.
 
-- `.app` 묶음으로 만들어 Dock에서 실행하기
-- 나눈 작업을 동시에 여러 개 실행하기. 지금은 하나만 된다
+- 나눈 작업을 동시에 여러 개 실행하기. 지금은 하나만 된다. 설계는 [MULTIRUN.md](MULTIRUN.md)에 있다

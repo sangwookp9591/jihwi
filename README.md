@@ -17,6 +17,14 @@ cargo run --release --bin jihwi   # 화면
 cargo run --bin probe             # 텍스트 출력
 ```
 
+Dock에서 켜려면 앱으로 만들어 넣습니다. 처음 켠 뒤 Dock 아이콘을 오른쪽 클릭해 `옵션 > Dock에 유지`를 고르세요.
+
+```sh
+scripts/bundle.sh --install       # /Applications/Jihwi.app. 옵션을 빼면 target/Jihwi.app만 만듭니다
+```
+
+직접 빌드한 컴퓨터에서만 쓰는 서명이라 다른 사람에게 보내면 macOS가 막습니다.
+
 | 하고 싶은 일 | 방법 |
 | --- | --- |
 | 세션 찾기 | 글자를 입력. 맞는 세션이 없으면 `Enter`로 새 작업이 됩니다 |
