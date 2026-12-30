@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod awake;
 pub mod budget;
 pub mod connect;
 pub mod control;

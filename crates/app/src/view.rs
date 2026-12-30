@@ -7,7 +7,7 @@ use std::{
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable,
     FontWeight, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, Role, ScrollEvent,
-    SharedString, Window, canvas, div, ease_out_quint, img, point, prelude::*, px,
+    ScrollHandle, SharedString, Window, canvas, div, ease_out_quint, img, point, prelude::*, px,
 };
 use jihwi_core::{
     budget::BudgetState,
@@ -30,6 +30,7 @@ use crate::{
         MoveLeft, MoveRight, MoveUp, NextAttention, Open, Processes, ShowCommands, TogglePick,
     },
     flows::Flows,
+    frame::{Icon, SIDE, icon},
     input::TextInput,
     processes::Diagnosis,
     progress::{Check, Progress, RunCheck, default_run, short_model, usage_text},
@@ -37,6 +38,42 @@ use crate::{
     theme::{Theme, Tone, color, state_label, tone},
     work::{Mode, Purpose, Works},
 };
+
+/// 고른 세션에 하는 일. `⌘K` 창에서 따로 묶는다.
+const OF_SESSION: [&str; 15] = [
+    "enter",
+    "cmd-m",
+    "cmd-shift-p",
+    "cmd-shift-f",
+    "cmd-y",
+    "cmd-shift-y",
+    "cmd-.",
+    "cmd-t",
+    "cmd-l",
+    "cmd-d",
+    "cmd-shift-h",
+    "cmd-shift-l",
+    "cmd-e",
+    "cmd-backspace",
+    "cmd-o",
+];
+
+#[derive(Clone, Copy)]
+enum Entry {
+    Command(&'static command::Command),
+    /// 지도에서의 순서
+    Session(usize),
+}
+
+impl Entry {
+    fn group(&self) -> &'static str {
+        match self {
+            Entry::Command(c) if OF_SESSION.contains(&c.key) => "이 세션",
+            Entry::Command(_) => "앱",
+            Entry::Session(_) => "세션",
+        }
+    }
+}
 
 const NODE_WIDTH: f32 = 272.0;
 const NODE_HEIGHT: f32 = 60.0;
@@ -103,6 +140,8 @@ pub struct Jihwi {
     recent: Vec<bool>,
     /// 새로 고쳐도 같은 세션을 가리키도록 위치가 아닌 주소로 기억한다.
     pub(crate) selected: Option<String>,
+    /// 저절로 골라진 것이 아니라 사람이 지도에서 골랐는지
+    pub(crate) aimed: bool,
     /// 일괄 끝내기·삭제를 위해 다중 선택한 세션 주소
     pub(crate) picked: HashSet<String>,
     pub(crate) detail: Detail,
@@ -120,6 +159,7 @@ pub struct Jihwi {
     pub(crate) file_pick: usize,
     pub(crate) file_cache: Option<(PathBuf, Instant, Vec<String>)>,
     pub(crate) palette: Option<usize>,
+    palette_scroll: ScrollHandle,
     pub(crate) query: String,
     pub(crate) budgets: Vec<BudgetLine>,
     pub metrics: SystemSnapshot,
@@ -129,6 +169,7 @@ pub struct Jihwi {
     pub(crate) settings_file: Option<PathBuf>,
     /// 앱이 꺼져도 세션이 남게 하는 곳. 없으면 앱과 함께 끝난다.
     pub(crate) stay: Option<crate::stay::Stay>,
+    pub(crate) awake: Option<jihwi_core::awake::Awake>,
     /// 설정 파일을 읽지 못했는지. 처음 저장할 때 그 파일을 따로 남긴다.
     pub(crate) settings_unread: bool,
     scroll: Point<Pixels>,
@@ -182,6 +223,7 @@ impl Jihwi {
             layout: Layout::default(),
             recent: Vec::new(),
             selected: None,
+            aimed: false,
             picked: HashSet::new(),
             detail: Detail::Closed,
             chat_wide: true,
@@ -193,6 +235,7 @@ impl Jihwi {
             file_pick: 0,
             file_cache: None,
             palette: None,
+            palette_scroll: ScrollHandle::new(),
             query: String::new(),
             budgets: Vec::new(),
             metrics: SystemSnapshot::default(),
@@ -201,6 +244,7 @@ impl Jihwi {
             flows: Flows::default(),
             settings_file: None,
             stay: None,
+            awake: None,
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
             notice: Some("세션을 찾는 중".into()),
@@ -211,6 +255,7 @@ impl Jihwi {
     pub fn set_facts(&mut self, facts: Vec<Fact>, cx: &mut Context<Self>) {
         self.observed = facts;
         self.yield_sessions();
+        self.go_on_cut(cx);
         self.show_working(cx);
         self.refresh(cx);
         self.load_history(cx);
@@ -244,6 +289,14 @@ impl Jihwi {
             }
             fact
         }));
+        self.wake_snoozed(&facts, cx);
+        let snoozed = &self.works.settings.snoozed;
+        facts.retain(|fact| match fact {
+            Fact::Node { address, .. } | Fact::Alias { address, .. } => {
+                !snoozed.contains_key(address)
+            }
+            Fact::Link { from, to, .. } => !snoozed.contains_key(from) && !snoozed.contains_key(to),
+        });
         let before: Vec<(String, String)> = self
             .layout
             .nodes
@@ -255,6 +308,7 @@ impl Jihwi {
         self.set_layout(layout::layout(&graph), cx);
         self.note_progress(&before, cx);
         self.wake(cx);
+        self.stay_awake();
         self.keep_sessions();
     }
 
@@ -321,6 +375,7 @@ impl Jihwi {
             .then(|| "살아 있는 세션이 없음".into());
         if self.selected_index().is_none() {
             self.selected = self.layout.nodes.first().map(|n| n.node.address.clone());
+            self.aimed = false;
             if self.detail == Detail::Open {
                 self.detail = Detail::Closed;
             }
@@ -416,6 +471,7 @@ impl Jihwi {
             || !self.browsing()
             || !self.query.is_empty()
             || !self.picked.is_empty()
+            || self.aimed
     }
 
     pub(crate) fn can_toggle_pick(&self) -> bool {
@@ -457,6 +513,7 @@ impl Jihwi {
             | Purpose::Connect
             | Purpose::Settings
             | Purpose::Tune
+            | Purpose::Snooze
             | Purpose::Run
             | Purpose::Runs
             | Purpose::Inbox
@@ -480,7 +537,11 @@ impl Jihwi {
         if !self.finding() {
             return true;
         }
-        let n = &node.node;
+        self.says(&node.node)
+    }
+
+    /// 입력한 글이 세션의 이름이나 폴더, 모델, 상태에 들어 있는지
+    fn says(&self, n: &graph::Node) -> bool {
         [
             n.label.as_str(),
             &n.agent,
@@ -492,13 +553,24 @@ impl Jihwi {
         .any(|field| field.to_lowercase().contains(&self.query))
     }
 
-    fn commands(&self) -> Vec<&'static command::Command> {
-        COMMANDS
-            .iter()
-            .filter(|c| {
-                c.key != "cmd-k" && (c.when)(self) && c.label.to_lowercase().contains(&self.query)
-            })
-            .collect()
+    /// `⌘K` 창에 나오는 것. 고른 세션의 명령, 앱의 명령, 이름이 맞는 세션 순서다.
+    fn entries(&self) -> Vec<Entry> {
+        // 움직이고 닫는 키는 창 안에서 고를 까닭이 없다.
+        let skip = ["cmd-k", "escape", "up", "down", "left", "right"];
+        let usable = COMMANDS.iter().filter(|c| {
+            !skip.contains(&c.key) && (c.when)(self) && c.label.to_lowercase().contains(&self.query)
+        });
+        let (own, app): (Vec<_>, Vec<_>) = usable.partition(|c| OF_SESSION.contains(&c.key));
+        let mut entries: Vec<Entry> = own.into_iter().chain(app).map(Entry::Command).collect();
+        if !self.query.is_empty() {
+            let nodes = self.layout.nodes.iter().enumerate();
+            entries.extend(
+                nodes
+                    .filter(|(_, n)| n.node.agent != "orca-run" && self.says(&n.node))
+                    .map(|(i, _)| Entry::Session(i)),
+            );
+        }
+        entries
     }
 
     pub(crate) fn input_query(&self) -> &str {
@@ -508,6 +580,11 @@ impl Jihwi {
     fn query_changed(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         if self.palette.is_some() {
             self.palette = Some(0);
+            self.reveal_entry();
+        } else if !text.is_empty() && self.addressee().is_some() {
+            // 적은 글은 그대로 두고 채팅만 연다.
+            self.detail = Detail::Open;
+            self.load_history(cx);
         } else if self.purpose() == Purpose::Folder {
             self.find_folders(text);
             self.load_draft_branches(cx);
@@ -718,12 +795,13 @@ impl Jihwi {
 
     fn step(&mut self, step: Step, window: &Window, cx: &mut Context<Self>) {
         if let Some(current) = self.palette {
-            let last = self.commands().len().saturating_sub(1);
+            let last = self.entries().len().saturating_sub(1);
             self.palette = Some(match step {
                 Step::Up => current.saturating_sub(1),
                 Step::Down => (current + 1).min(last),
                 _ => current,
             });
+            self.reveal_entry();
             cx.notify();
             return;
         }
@@ -810,6 +888,14 @@ impl Jihwi {
             }
             return;
         }
+        if self.purpose() == Purpose::Snooze {
+            match step {
+                Step::Up => self.step_snooze(-1, cx),
+                Step::Down => self.step_snooze(1, cx),
+                Step::Left | Step::Right => {}
+            }
+            return;
+        }
         if self.purpose() == Purpose::Tune {
             match step {
                 Step::Up => self.step_tune(-1, 0, cx),
@@ -850,7 +936,9 @@ impl Jihwi {
                 return;
             }
         }
-        let next = if self.query.is_empty() || self.purpose() == Purpose::Instruct {
+        let walking = self.query.is_empty() || self.purpose() == Purpose::Instruct;
+        self.aimed |= walking && self.browsing();
+        let next = if walking {
             self.selected_index()
                 .and_then(|i| self.layout.step(i, step))
         } else {
@@ -872,11 +960,16 @@ impl Jihwi {
 
     pub(crate) fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.palette {
-            let action = self.commands().get(index).map(|c| (c.action)());
+            let entry = self.entries().get(index).copied();
             self.palette = None;
             self.clear_input(window, cx);
-            if let Some(action) = action {
-                window.dispatch_action(action, cx);
+            match entry {
+                Some(Entry::Command(c)) => window.dispatch_action((c.action)(), cx),
+                Some(Entry::Session(index)) => {
+                    self.detail = Detail::Open;
+                    self.select(index, window, cx);
+                }
+                None => {}
             }
         } else if self.submit(window, cx) {
             // 입력한 글을 썼으므로 상세를 열지 않는다.
@@ -926,6 +1019,7 @@ impl Jihwi {
             }
         } else if self.detail == Detail::Open {
             self.detail = Detail::Closing;
+            self.aimed = true;
             // 채팅에 가려 있던 지도에서 보던 세션이 보이게 한다.
             if let Some(index) = self.selected_index() {
                 self.reveal(index, window, cx);
@@ -941,6 +1035,9 @@ impl Jihwi {
                 .ok();
             })
             .detach();
+        } else {
+            // 고른 세션을 놓으면 입력한 글은 다시 찾기와 새 작업에 쓴다.
+            self.aimed = false;
         }
         cx.notify();
     }
@@ -964,6 +1061,7 @@ impl Jihwi {
             return;
         }
         self.palette = Some(0);
+        self.palette_scroll = ScrollHandle::new();
         self.works.mode = Mode::Browse;
         self.clear_input(window, cx);
         cx.notify();
@@ -1011,6 +1109,7 @@ impl Jihwi {
             .map(|i| (from + i) % nodes.len())
             .find(|&i| self.needs_person(&nodes[i].node));
         if let Some(next) = next {
+            self.aimed |= self.query.is_empty();
             self.select(next, window, cx);
         }
     }
@@ -1023,14 +1122,14 @@ impl Jihwi {
             0.0
         };
         (
-            f32::from(size.width) - self.side_width() - detail,
+            f32::from(size.width) - SIDE - detail,
             f32::from(size.height) - TOP - self.bottom_height(cx),
         )
     }
 
     pub(crate) fn detail_width(&self, window: &Window) -> f32 {
         if self.chats() && self.chat_wide {
-            f32::from(window.viewport_size().width) - self.side_width()
+            f32::from(window.viewport_size().width) - SIDE
         } else if self.chats() {
             CHAT
         } else {
@@ -1176,7 +1275,10 @@ impl Jihwi {
             return shell.child(settings).child(keys);
         }
         if let Some(hero) = self.render_hero(theme, cx) {
-            return shell.child(hero).children(self.over(px(24.0), theme, cx));
+            return shell
+                .child(hero)
+                .children(self.over(px(24.0), theme, cx))
+                .children(self.render_palette(theme, cx));
         }
         let covered = self.detail != Detail::Closed && self.chats() && self.chat_wide;
         let bottom = self.bottom_height(cx);
@@ -1209,6 +1311,7 @@ impl Jihwi {
                     ),
             )
             .children(self.over(px(bottom + 4.0), theme, cx))
+            .children(self.render_palette(theme, cx))
     }
 
     /// 입력 카드 위에 뜨는 목록과 확인창
@@ -1235,7 +1338,7 @@ impl Jihwi {
             self.render_check(theme).map(IntoElement::into_any_element),
             self.render_tune(theme, cx)
                 .map(IntoElement::into_any_element),
-            self.render_palette(theme, cx)
+            self.render_snooze(theme, cx)
                 .map(IntoElement::into_any_element),
         ]
         .into_iter()
@@ -1375,6 +1478,8 @@ impl Jihwi {
             self.insert_session_mention(&address, window, cx);
         } else if event.modifiers.platform && !run {
             self.toggle_pick_address(&address, cx);
+        } else if self.query.is_empty() {
+            self.aimed = true;
         }
     }
 
@@ -1461,16 +1566,20 @@ impl Jihwi {
             _ => theme.muted,
         };
         let picked = self.picked.contains(&node.address);
+        // 저절로 골라진 세션은 테두리만 두어, 입력한 글이 그리로 가지 않음을 보인다.
+        let held = selected && (self.aimed || self.detail == Detail::Open);
         let border_color = if picked {
             color(theme.attention)
-        } else if selected {
+        } else if held {
             color(theme.text)
+        } else if selected {
+            color(theme.line)
         } else if is_done {
             color(theme.active).opacity(0.45)
         } else {
             color(theme.border)
         };
-        let bg_color = if selected {
+        let bg_color = if held {
             color(theme.selection)
         } else if is_done {
             color(theme.done)
@@ -1814,50 +1923,182 @@ impl Jihwi {
         self.selected_work().is_some() || self.readable().is_some()
     }
 
+    /// 고른 줄이 보이게 목록을 움직인다.
+    fn reveal_entry(&self) {
+        let Some(at) = self.palette else { return };
+        let entries = self.entries();
+        // 묶음이 바뀔 때마다 이름표가 한 줄씩 끼어 있다.
+        let titles = entries
+            .iter()
+            .take(at + 1)
+            .map(Entry::group)
+            .collect::<Vec<_>>()
+            .chunk_by(|a, b| a == b)
+            .count();
+        self.palette_scroll.scroll_to_item(at + titles);
+    }
+
+    /// 본문 위쪽 가운데에 뜨는 명령 창
     fn render_palette(
         &self,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let current = self.palette?;
-        let commands = self.commands();
-        let empty = commands.is_empty();
-        let rows: Vec<_> = commands
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| {
-                row(theme, i == current)
-                    .id(c.key)
-                    .role(Role::ListBoxOption)
-                    .aria_label(SharedString::from(format!(
-                        "{} {}",
-                        c.label,
-                        command::key_label(c.key)
-                    )))
-                    .justify_between()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.palette = Some(i);
-                        this.open(&Open, window, cx);
-                    }))
-                    .child(c.label)
-                    .child(
-                        div()
-                            .text_color(color(theme.muted))
-                            .child(command::key_label(c.key)),
-                    )
-            })
-            .collect();
+        let entries = self.entries();
+        let empty = entries.is_empty();
+        let muted = color(theme.muted);
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut last = None;
+        for (i, entry) in entries.into_iter().enumerate() {
+            let group = entry.group();
+            if last != Some(group) {
+                last = Some(group);
+                let name = self.selected_node().filter(|_| group == "이 세션");
+                rows.push(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .pt(px(if i == 0 { 4.0 } else { 12.0 }))
+                        .pb(px(4.0))
+                        .text_size(px(11.0))
+                        .line_height(px(16.0))
+                        .text_color(muted)
+                        .child(div().flex_none().child(group))
+                        .children(
+                            name.map(|n| div().min_w_0().truncate().child(one_line(&n.label))),
+                        )
+                        .into_any_element(),
+                );
+            }
+            let line = div()
+                .id(("entry", i))
+                .role(Role::ListBoxOption)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(10.0))
+                .h(px(34.0))
+                .px(px(12.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .when(i == current, |el| el.bg(color(theme.selection)))
+                .hover(|el| el.bg(color(theme.selection)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.palette = Some(i);
+                    this.open(&Open, window, cx);
+                }));
+            rows.push(match entry {
+                Entry::Command(c) => {
+                    let key = command::key_label(c.key);
+                    line.aria_label(SharedString::from(format!("{} {key}", c.label)))
+                        .debug_selector(|| format!("command-{}", c.key))
+                        .child(div().flex_1().child(c.label))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(color(theme.border))
+                                .bg(color(theme.background))
+                                .text_size(px(11.0))
+                                .line_height(px(18.0))
+                                .text_color(muted)
+                                .child(key),
+                        )
+                        .into_any_element()
+                }
+                Entry::Session(index) => {
+                    let node = &self.layout.nodes[index].node;
+                    let folder = node.cwd.as_deref().and_then(|c| c.rsplit('/').next());
+                    let label = one_line(&node.label);
+                    line.aria_label(SharedString::from(label.clone()))
+                        .child(self.render_icon(&node.agent, 16.0, theme))
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.0))
+                                .text_color(muted)
+                                .child(folder.unwrap_or_default().to_owned()),
+                        )
+                        .child(mark(self.mark_of(node), &node.state, self.glow, theme))
+                        .into_any_element()
+                }
+            });
+        }
+        let panel = popup("commands", "명령 찾기", 580.0, theme)
+            .p_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(18.0))
+                    .py(px(13.0))
+                    .border_b_1()
+                    .border_color(color(theme.border))
+                    .text_size(px(15.0))
+                    .line_height(px(24.0))
+                    .child(icon(Icon::Search, 16.0, theme.muted))
+                    .child(div().flex_1().min_w_0().child(self.input.clone())),
+            )
+            .child(
+                div()
+                    .id("entries")
+                    .role(Role::ListBox)
+                    .aria_label("명령과 세션")
+                    .max_h(px(420.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.palette_scroll)
+                    .p(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .children(rows)
+                    .when(empty, |el| {
+                        el.child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .text_color(muted)
+                                .child("맞는 명령이나 세션이 없음"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .px(px(18.0))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(color(theme.border))
+                    .child(self.render_hints(theme, cx)),
+            );
         Some(
-            popup("commands", "명령", 360.0, theme)
-                .role(Role::ListBox)
-                .children(rows)
-                .when(empty, |el| {
-                    el.child(
-                        row(theme, false)
-                            .text_color(color(theme.muted))
-                            .child("맞는 명령이 없음"),
-                    )
-                })
+            div()
+                .id("commands-behind")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui::black().opacity(0.22))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.dismiss(&Dismiss, window, cx)),
+                )
+                .px(px(MARGIN))
+                .pt(px(84.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(panel)
                 .with_animation(
                     "commands-enter",
                     Animation::new(LEAVE).with_easing(ease_out_quint()),
@@ -1943,6 +2184,9 @@ impl Jihwi {
                 let turn = arrows("←→", "바꾸기");
                 return vec![arrows("↑↓", "항목"), turn, enter("적용"), close];
             }
+            Purpose::Snooze => {
+                return vec![arrows("↑↓", "때"), enter("미루기"), close];
+            }
             Purpose::Settings => {
                 return vec![arrows("↑↓", "항목"), arrows("←→", "바꾸기"), close];
             }
@@ -2001,6 +2245,7 @@ impl Jihwi {
             "cmd-j",
             "cmd-u",
             "cmd-shift-h",
+            "cmd-shift-l",
             "cmd-shift-f",
             "alt-up",
             "alt-down",
@@ -2016,7 +2261,15 @@ impl Jihwi {
             usable()
                 .filter(|c| !is_arrow(c) && !hidden.contains(&c.key))
                 .filter(|c| c.key != "enter" || !self.is_new_work())
-                .map(|c| (command::key_label(c.key), c.label, Some(c.action))),
+                .map(|c| {
+                    let release = c.key == "escape" && self.addressee().is_some();
+                    let label = if release {
+                        "놓고 세션 찾기"
+                    } else {
+                        c.label
+                    };
+                    (command::key_label(c.key), label, Some(c.action))
+                }),
         );
         hints
     }
@@ -2171,6 +2424,7 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::pick_branch_panel))
             .on_action(cx.listener(Self::pick_method_panel))
             .on_action(cx.listener(Self::pick_grant_panel))
+            .on_action(cx.listener(Self::open_snooze))
             .on_action(cx.listener(Self::toggle_chat_wide))
             .on_action(cx.listener(Self::history_prev))
             .on_action(cx.listener(Self::history_next))

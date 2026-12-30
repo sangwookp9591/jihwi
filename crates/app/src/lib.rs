@@ -15,6 +15,7 @@ pub mod progress;
 mod proofs;
 pub mod run;
 pub mod settings;
+mod snooze;
 pub mod stay;
 pub mod theme;
 pub mod view;

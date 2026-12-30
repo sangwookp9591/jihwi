@@ -235,6 +235,83 @@ pub fn fetch(cwd: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 원격에 있는 최신 커밋의 이름. 그대로 써야 하면 까닭도 돌려준다.
+pub fn latest(cwd: &Path, base_ref: &str) -> (String, Option<String>) {
+    let stay = |why: String| (base_ref.to_owned(), Some(why));
+    if let Err(e) = fetch(cwd) {
+        return stay(format!("원격을 읽지 못해 {base_ref}에서 시작함: {e:#}"));
+    }
+    // `HEAD`도 지금 브랜치의 원격을 찾는다. 원격 브랜치는 가져오기만 하면 최신이다.
+    let query = match base_ref {
+        "HEAD" => "@{upstream}".to_owned(),
+        name => format!("{name}@{{upstream}}"),
+    };
+    let Ok(remote) = ask(cwd, &["rev-parse", "--abbrev-ref", &query]) else {
+        return (base_ref.to_owned(), None);
+    };
+    match git(cwd, &["merge-base", "--is-ancestor", base_ref, &remote]) {
+        Ok(output) if output.status.success() => (remote, None),
+        _ => stay(format!("{remote}에 없는 커밋이 있어 {base_ref}에서 시작함")),
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    pub removed: usize,
+    /// 변경이나 합치지 않은 커밋이 있거나 쓰는 중이라 남긴 수
+    pub kept: usize,
+}
+
+/// 새 작업용 worktree 가운데 다 합쳐졌고 쓰지 않는 것만 지운다.
+pub fn sweep(grounds: &Path, busy: &[PathBuf]) -> Swept {
+    let busy: Vec<PathBuf> = busy.iter().filter_map(|p| p.canonicalize().ok()).collect();
+    let mut swept = Swept::default();
+    let entries = std::fs::read_dir(grounds.join("sessions"));
+    for entry in entries.into_iter().flatten().flatten() {
+        let Ok(folder) = entry.path().canonicalize() else {
+            continue;
+        };
+        if !folder.is_dir() {
+            continue;
+        }
+        let used = busy.iter().any(|b| b.starts_with(&folder));
+        if !used && remove_merged(&folder).is_ok() {
+            swept.removed += 1;
+        } else {
+            swept.kept += 1;
+        }
+    }
+    swept
+}
+
+fn remove_merged(folder: &Path) -> Result<()> {
+    let repo = Repo::find(folder).context("git 저장소가 아님")?;
+    ensure!(
+        repo.top.canonicalize()? == folder && !repo.dirty,
+        "변경이 남아 있음"
+    );
+    // 목록의 맨 앞은 언제나 원래 폴더다.
+    let list = ask(folder, &["worktree", "list", "--porcelain"])?;
+    let main = list
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("worktree "));
+    let main = Path::new(main.context("원래 폴더를 알 수 없음")?);
+    ensure!(main.canonicalize()? != folder, "원래 폴더는 지우지 않음");
+    let here = git(main, &["merge-base", "--is-ancestor", &repo.base, "HEAD"])?;
+    let pushed = || ask(main, &["branch", "-r", "--contains", &repo.base]);
+    ensure!(
+        here.status.success() || !pushed()?.is_empty(),
+        "합치지 않은 커밋이 있음"
+    );
+    // `--force`가 없어 그사이 생긴 변경이 있으면 git이 거절한다.
+    ask(main, &["worktree", "remove", &folder.to_string_lossy()])?;
+    if let Some(branch) = repo.branch.filter(|b| b.starts_with("jihwi/")) {
+        git(main, &["branch", "-d", &branch])?;
+    }
+    Ok(())
+}
+
 fn slugify(hint: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;

@@ -3,6 +3,7 @@
 use anyhow::Result;
 use gpui::{Context, FontWeight, Role, SharedString, Window, div, prelude::*, px};
 use jihwi_core::{
+    awake::Awake,
     control,
     host::{Asleep, Found, Hosts, Kept, rewind},
     model::Fact,
@@ -14,7 +15,7 @@ use crate::{
     run::Place,
     theme::{Theme, color},
     view::{Jihwi, popup, row},
-    work::{Mode, Sink, Work},
+    work::{GO_ON, Mode, Sink, Work},
 };
 
 type Attach = Box<dyn Fn(&str, Sink) -> Found>;
@@ -25,11 +26,18 @@ pub struct Stay {
     kept: Vec<Kept>,
     attach: Attach,
     keep: Keep,
+    /// 저절로 이을 세션
+    cut: Vec<usize>,
 }
 
 impl Stay {
     pub fn new(kept: Vec<Kept>, attach: Attach, keep: Keep) -> Self {
-        Self { kept, attach, keep }
+        Self {
+            kept,
+            attach,
+            keep,
+            cut: Vec::new(),
+        }
     }
 }
 
@@ -84,6 +92,7 @@ impl Jihwi {
         let first = self.works.next;
         let mut news: Vec<(usize, Vec<Update>)> = Vec::new();
         let mut cut = 0;
+        let mut fell = Vec::new();
         for (at, old) in kept.iter().enumerate() {
             let key = first + at;
             let found = match (&old.host, &self.stay) {
@@ -123,6 +132,10 @@ impl Jihwi {
                     if old.working || old.cut {
                         record.state = State::Cut;
                         cut += 1;
+                        // 전부터 멈춰 있던 것은 사람이 그대로 둔 것이다.
+                        if old.working && old.seat.is_none() {
+                            fell.push(key);
+                        }
                     }
                     self.recall(key, old.address.clone(), cx);
                     Work::new(key, agent, record, old.task.clone())
@@ -155,6 +168,12 @@ impl Jihwi {
         for (id, actions) in actions {
             self.drive(&id, actions, cx);
         }
+        if self.works.settings.go_on
+            && let Some(stay) = &mut self.stay
+        {
+            cut -= fell.len();
+            stay.cut = fell;
+        }
         if cut > 0 {
             self.works.warning = Some(format!(
                 "하던 중에 끊긴 세션이 {cut}개 있음. 열어서 ↩를 누르면 이어 합니다"
@@ -180,6 +199,49 @@ impl Jihwi {
             .ok();
         })
         .detach();
+    }
+
+    /// 하던 중에 끊긴 세션을 저절로 잇는다. 사람이 다른 곳에서 먼저 이었는지 알 수 있게
+    /// 밖의 세션을 처음 읽은 뒤에 한다.
+    pub(crate) fn go_on_cut(&mut self, cx: &mut Context<Self>) {
+        let Some(stay) = &mut self.stay else {
+            return;
+        };
+        let keys = std::mem::take(&mut stay.cut);
+        let mut count = 0;
+        for key in keys {
+            if let Some(work) = self.works.by_key_mut(key)
+                && work.record.state == State::Cut
+            {
+                work.tell("끊긴 곳부터 이어서 진행 (자동)", GO_ON);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.works.warning = Some(format!("하던 중에 끊긴 세션 {count}개를 이어서 진행"));
+            self.wake(cx);
+        }
+    }
+
+    pub fn use_awake(&mut self, awake: Awake) {
+        self.awake = Some(awake);
+    }
+
+    /// 설정을 켰고 띄운 세션이 하나라도 일하는지. 사람의 답을 기다리는 것은 세지 않는다.
+    pub fn wants_awake(&self) -> bool {
+        self.works.settings.awake && {
+            let mut list = self.works.list.iter();
+            list.any(|w| w.record.working() && w.record.asks.is_empty())
+        }
+    }
+
+    pub(crate) fn stay_awake(&mut self) {
+        let on = self.wants_awake();
+        if let Some(awake) = &mut self.awake
+            && let Err(e) = awake.set(on)
+        {
+            self.works.warning = Some(format!("{e:#}"));
+        }
     }
 
     /// 되살린 세션을 사람이 다른 곳에서 먼저 이었으면 그쪽에 맡긴다.

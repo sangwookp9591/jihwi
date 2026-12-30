@@ -1,4 +1,4 @@
-//! 워크플로우 화면. 왼쪽은 목록, 가운데는 위에서 아래로 흐르는 그래프, 오른쪽은 고른 것의 내용이다.
+//! 워크플로우 화면. 목록은 왼쪽 메뉴에 있고, 가운데는 위에서 아래로 흐르는 그래프, 오른쪽은 고른 것의 내용이다.
 
 use std::time::Instant;
 
@@ -20,13 +20,13 @@ use crate::{
         Skill, Undo, Verify,
     },
     flows::{Item, Spot, Want},
+    frame::SIDE,
     progress::{Progress, short_model},
     theme::{Theme, color},
     view::{ActionOf, Jihwi, MARGIN, Stroke, mark, row},
     work::shorten,
 };
 
-const SIDE: f32 = 236.0;
 const DETAIL: f32 = 332.0;
 const NODE: f32 = 200.0;
 const NARROW: f32 = 112.0;
@@ -243,7 +243,7 @@ impl Jihwi {
         if !self.in_flows() {
             return None;
         }
-        let width = f32::from(window.viewport_size().width) - self.side_width() - SIDE - DETAIL;
+        let width = f32::from(window.viewport_size().width) - SIDE - DETAIL;
         let new = self.flows.making() || self.flows.thinking.as_ref().is_some_and(|t| t.new);
         Some(
             div()
@@ -251,7 +251,6 @@ impl Jihwi {
                 .min_h_0()
                 .flex()
                 .text_size(px(13.0))
-                .child(self.render_side(theme, cx))
                 .child(
                     div()
                         .flex_1()
@@ -342,7 +341,12 @@ impl Jihwi {
         )
     }
 
-    fn render_side(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// 왼쪽 메뉴에서 세션 목록 자리에 들어가는 워크플로우와 봇, 실행 기록
+    pub(crate) fn render_flow_list(
+        &self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let muted = color(theme.muted);
         let label = |text: &'static str| {
             div()
@@ -475,13 +479,11 @@ impl Jihwi {
             .id("flow-side")
             .role(Role::ListBox)
             .aria_label("워크플로우와 봇")
-            .flex_none()
-            .w(px(SIDE))
-            .h_full()
-            .px(px(MARGIN - 10.0))
+            .flex_1()
+            .min_h_0()
+            .mt(px(4.0))
+            .px(px(8.0))
             .overflow_y_scroll()
-            .border_r_1()
-            .border_color(color(theme.line).opacity(0.5))
             .children(rows)
     }
 

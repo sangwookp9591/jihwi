@@ -56,6 +56,7 @@ commands! {
     Connect "cmd-l" "결과를 넘길 세션 연결/해제" Jihwi::can_connect;
     TogglePick "cmd-d" "세션 선택/해제" Jihwi::can_toggle_pick;
     SwitchSession "cmd-shift-h" "새 세션으로 인계" Jihwi::can_switch_session;
+    Snooze "cmd-shift-l" "나중에 보기" Jihwi::can_snooze;
     Finish "cmd-e" "세션 끝내기" Jihwi::can_finish;
     CleanUp "cmd-shift-e" "끝난 세션 모두 정리" Jihwi::can_clean_up;
     Delete "cmd-backspace" "대화 기록까지 지우기" Jihwi::can_delete;

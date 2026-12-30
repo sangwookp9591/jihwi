@@ -13,7 +13,8 @@
 - 워크플로우와 진행 표시는 `f92f1c1`까지 `main`에 푸시했다. 그 앞의 일도 모두 `main`에 올렸다(`f608e57` 이후 실전 검증 중 고친 `provider/command.rs` 고아 프로세스 수정, 멀티라인 한글 IME 단위 테스트, 이 문서 갱신 포함).
 - **마지막에 더한 것(2026-12-30):** 워크플로우 직접 조립 고르기(`flow_make.rs`), 새 작업의 처리 방식·권한과 설정의 기본값(`manner.rs`), claude 자동 압축 설정, agy 파일 수정 요청 알아보기. 권한 단계는 세 CLI로 실제 확인했다.
 - **화면을 새로 그렸다(2026-12-30).** 배치는 [DESIGN.md](DESIGN.md)에 있다. 그림은 `preview <폴더> <graph|works|trust|flows|frames> [dark|light]`로 나눠 동시에 만들 수 있다. 릴리스 빌드의 CPU 프레임 시간은 중앙값 5.8~7.2ms다.
-- 테스트 **294개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
+- **T3 Code 설정에서 골라 넣은 것(2026-12-30):** 나중에 보기(`⌘⇧L`), 일하는 동안 잠들지 않기, 끊긴 세션 저절로 잇기, 사용량이 떨어지면 다른 모델, 새 워크트리에서 시작, 원격의 최신 커밋에서 시작, 다 쓴 워크트리 지우기. 모두 처음에는 꺼져 있다. CLI 새 버전 확인, 브랜치 이름 방식, 프로젝트별 기본값, PR 합치기 설정은 넣지 않았다.
+- 테스트 **306개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
 - 실제 CLI 및 로컬 검증(2026-12-30)으로 확인한 것:
   - 분담(claude, codex, agy, `mixed`), 토론(세 구독) — 이전 확인
   - 작업판(codex 이전 확인 + **claude 43초/3세션, agy 49초/4세션 통과**; 두 쪽 모두 `packets/step-*.md` 파일 패킷 읽기 확인)
@@ -21,7 +22,7 @@
   - `probe`(48.1초, 활성 세션 9개·`Antigravity.app` 포함·관계 84개/전체 2092개·3개 구독 예산 수집)
   - `preview` 릴리스 측정(CPU 프레임 시간 중앙값 10.28ms, 99% 80.64ms, 최대 812.99ms — 활성 세션 9개 동시 실행 환경 기준; 한가할 때 이전 기준은 4.86ms)
   - 실제 `/Applications/Jihwi.app` 종료(`osascript -e 'tell application "Jihwi" to quit'`, 2.06초 종료) 중 `claude -p /usage`가 PPID 1로 남는 버그를 발견해 `crates/core/src/provider/command.rs`를 수정했다.
-- `/Applications/Jihwi.app`은 세션 유지와 새 화면까지 든 버전으로 2026-12-30에 다시 설치했다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
+- `/Applications/Jihwi.app`은 위 설정과 나중에 보기까지 든 버전으로 2026-12-30에 다시 설치했다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
 - GitHub Actions(`.github/workflows/test.yml`): 최근 push(`ad406ff`, `f608e57`)는 코드 오류가 아니라 `macos-26` hosted runner 용량 부족 대기 타임아웃으로 실패했다(`The job was not acquired by Runner of type hosted even after multiple attempts`).
 - 정해진 다음 단계는 없다. 아래 "남은 일"에서 사용자가 고른다.
 
@@ -69,6 +70,7 @@
 | 세션 만들기, 지시, 끝내기, 확인창 | `crates/app/src/work.rs` |
 | 새 작업의 처리 방식과 권한 | `crates/app/src/manner.rs`. 권한이 CLI 옵션이 되는 곳은 `crates/core/src/session/mod.rs`의 `Grant` |
 | 앱을 꺼도 도는 세션 | `crates/core/src/host.rs`. 다시 붙기, 저장, 세션의 권한·모델 바꾸기는 `crates/app/src/stay.rs` |
+| 미루기, 잠들지 않기 | `crates/app/src/snooze.rs`, `crates/core/src/awake.rs` |
 | 노드에 보이는 상태 | `crates/app/src/progress.rs` |
 | 왼쪽 메뉴, 머리말, 입력 카드, 아이콘 | `crates/app/src/frame.rs` |
 | 그래프, 상세 패널, 키 안내 | `crates/app/src/view.rs`. 명령과 키는 `command.rs` |

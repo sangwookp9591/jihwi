@@ -47,7 +47,7 @@ use crate::{
     progress::{CheckState, Progress, RunCheck, usage_text},
     run::{End, Place, last_answer},
     theme::{Theme, Tone, color, tone},
-    view::{ActionOf, Detail, Jihwi, LEAVE, gauge, mark, popup, row, service},
+    view::{ActionOf, Detail, Jihwi, LEAVE, gauge, mark, one_line, popup, row, service},
 };
 
 /// 요청이 뜨자마자 눌린 키는 앞의 요청에 답하려던 것일 수 있다.
@@ -106,7 +106,7 @@ const HANDOFF: &str = "이 대화의 컨텍스트가 거의 찼습니다. 새 �
      사용자가 정한 조건, 남은 일을 적으세요. 확실하지 않은 것은 그렇다고 적으세요.";
 
 /// 하던 중에 끊긴 세션에 빈 글을 보내면 대신 보내는 말
-const GO_ON: &str = "프로세스가 꺼져 하던 일이 멈췄습니다. 바꾸던 파일의 상태를 먼저 확인하고 멈춘 곳부터 이어서 진행해 주세요.";
+pub(crate) const GO_ON: &str = "프로세스가 꺼져 하던 일이 멈췄습니다. 바꾸던 파일의 상태를 먼저 확인하고 멈춘 곳부터 이어서 진행해 주세요.";
 
 fn relay_note(percent: u64) -> Line {
     Line::Tool(format!(
@@ -135,7 +135,7 @@ impl Work {
     }
 
     /// `shown`은 대화에 보이는 글이고 `text`는 실제로 보내는 글이다.
-    fn tell(&mut self, shown: &str, text: &str) {
+    pub(crate) fn tell(&mut self, shown: &str, text: &str) {
         self.interrupted = false;
         if self.asleep || self.record.state == State::Starting {
             self.waiting.push(text.to_owned());
@@ -297,6 +297,11 @@ pub(crate) enum Mode {
     Settings(usize),
     /// 고른 세션의 권한과 모델을 바꾼다.
     Tune(crate::stay::Tune),
+    /// 고른 세션을 언제까지 미룰지 고른다.
+    Snooze {
+        address: String,
+        row: usize,
+    },
     /// 모델이 단계를 나누는 중. 취소하면 새 작업 화면으로 돌아간다.
     Planning {
         draft: Draft,
@@ -345,6 +350,7 @@ pub enum Purpose {
     Check,
     Settings,
     Tune,
+    Snooze,
     Planning,
     Plan,
     EditStep,
@@ -759,6 +765,7 @@ impl Jihwi {
             Mode::Check { .. } => Purpose::Check,
             Mode::Settings(_) => Purpose::Settings,
             Mode::Tune(_) => Purpose::Tune,
+            Mode::Snooze { .. } => Purpose::Snooze,
             Mode::Planning { .. } => Purpose::Planning,
             Mode::Plan(ref planned) if planned.editing.is_some() => Purpose::EditStep,
             Mode::Plan(_) => Purpose::Plan,
@@ -771,14 +778,27 @@ impl Jihwi {
             Mode::Bot { .. } => Purpose::Bot,
             Mode::Flows => Purpose::Flows,
             Mode::Browse if self.detail != Detail::Open => Purpose::Find,
-            Mode::Browse => match self.selected_work() {
-                Some(work) if !work.record.asks.is_empty() => Purpose::Answer,
-                Some(work) if work.record.state == State::Failed => Purpose::Find,
-                Some(_) => Purpose::Instruct,
-                None if self.resumable().is_some() => Purpose::Instruct,
-                None => Purpose::Find,
-            },
+            Mode::Browse => self.purpose_in_chat(),
         }
+    }
+
+    /// 고른 세션을 열었을 때 입력한 글의 쓰임
+    fn purpose_in_chat(&self) -> Purpose {
+        match self.selected_work() {
+            Some(work) if !work.record.asks.is_empty() => Purpose::Answer,
+            Some(work) if work.record.state == State::Failed => Purpose::Find,
+            Some(_) => Purpose::Instruct,
+            None if self.resumable().is_some() => Purpose::Instruct,
+            None => Purpose::Find,
+        }
+    }
+
+    /// 지도에서 사람이 고른 세션. 글자를 치면 찾지 않고 이 세션의 채팅을 연다.
+    pub(crate) fn addressee(&self) -> Option<&Node> {
+        let ready = self.aimed && self.purpose() == Purpose::Find && self.detail != Detail::Open;
+        (ready && self.purpose_in_chat() != Purpose::Find)
+            .then(|| self.selected_node())
+            .flatten()
     }
 
     pub fn confirm_note(&self) -> Option<&str> {
@@ -1036,6 +1056,7 @@ impl Jihwi {
         match self.purpose() {
             Purpose::Settings
             | Purpose::Tune
+            | Purpose::Snooze
             | Purpose::Proofs
             | Purpose::Plan
             | Purpose::Run
@@ -1053,8 +1074,16 @@ impl Jihwi {
 
     pub(crate) fn placeholder(&self) -> String {
         match self.purpose() {
-            Purpose::Command => "명령 찾기".into(),
-            Purpose::Find => "세션을 찾거나 할 일을 입력".into(),
+            Purpose::Command => "명령이나 세션 찾기".into(),
+            Purpose::Find => match self.addressee() {
+                Some(node) => {
+                    let label = one_line(&node.label);
+                    let short: String = label.chars().take(28).collect();
+                    let more = if short.len() < label.len() { "…" } else { "" };
+                    format!("'{short}{more}'에 보낼 메시지 입력")
+                }
+                None => "세션을 찾거나 할 일을 입력".into(),
+            },
             Purpose::Compose => "할 일을 입력".into(),
             Purpose::Folder => match &self.works.mode {
                 Mode::Draft(d) if d.panel == DraftPanel::Models => {
@@ -1088,6 +1117,7 @@ impl Jihwi {
             Purpose::Check => "완료를 확인할 명령. 예: cargo test".into(),
             Purpose::Connect => "결과를 받을 세션 찾기".into(),
             Purpose::Settings | Purpose::Tune => "↑↓ 고르기, ←→ 바꾸기".into(),
+            Purpose::Snooze => "↑↓ 언제까지 미룰지 고르기".into(),
             Purpose::Planning => "단계를 나누는 중".into(),
             Purpose::Plan => "시작하기 전에 모두 바꿀 수 있습니다".into(),
             Purpose::EditStep => self.edit_placeholder().into(),
@@ -1141,8 +1171,9 @@ impl Jihwi {
             Purpose::Connect => self.toggle_link(window, cx),
             Purpose::Confirm => self.proceed(&text, window, cx),
             Purpose::Check => self.start_check(&text, window, cx),
-            Purpose::Settings => self.step_settings(0, 1, cx),
+            Purpose::Settings => self.press_setting(cx),
             Purpose::Tune => self.finish_tune(cx),
+            Purpose::Snooze => self.finish_snooze(cx),
             Purpose::Planning => {}
             Purpose::Plan => self.enter_plan(window, cx),
             Purpose::EditStep => self.finish_edit(&text, window, cx),
@@ -1220,7 +1251,7 @@ impl Jihwi {
             create_path: None,
             panel: DraftPanel::Folders,
             model_pick: 0,
-            use_worktree: false,
+            use_worktree: self.works.settings.apart,
             branches: Vec::new(),
             base_branch: None,
             branch_pick: 0,
@@ -1286,6 +1317,7 @@ impl Jihwi {
     }
 
     pub(crate) fn load_draft_branches(&mut self, cx: &mut Context<Self>) {
+        let apart = self.works.settings.apart;
         let cwd = match &mut self.works.mode {
             Mode::Draft(draft) => {
                 let Some(cwd) = draft.cwd().cloned() else {
@@ -1297,7 +1329,7 @@ impl Jihwi {
                 draft.branches_for = Some(cwd.clone());
                 draft.branches.clear();
                 draft.base_branch = None;
-                draft.use_worktree = false;
+                draft.use_worktree = apart;
                 draft.branch_pick = 0;
                 cwd
             }
@@ -1767,7 +1799,10 @@ impl Jihwi {
                 .base_branch
                 .clone()
                 .unwrap_or_else(|| "HEAD".to_owned());
-            (spec, auto, draft.use_worktree, base_ref)
+            // 브랜치를 다 읽기 전에 시작하면 저장소가 아닌 폴더일 수 있다.
+            let apart = draft.use_worktree
+                && (!draft.branches.is_empty() || worktree::Repo::find(cwd).is_some());
+            (spec, auto, apart, base_ref)
         };
         let mut settings = self.works.settings.clone();
         settings.remember_folder(&spec.cwd);
@@ -1779,21 +1814,33 @@ impl Jihwi {
         let grounds = self.runs.grounds();
         let source_cwd = spec.cwd.clone();
         let hint = spec.prompt.clone();
-        self.works.warning = Some(format!("{base_ref} 기준 워크트리 만드는 중"));
+        let fresh = self.works.settings.fresh;
+        self.works.warning = Some(match fresh {
+            true => "원격의 최신 커밋을 받아 워크트리 만드는 중".into(),
+            false => format!("{base_ref} 기준 워크트리 만드는 중"),
+        });
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    worktree::create_session_worktree(&source_cwd, &base_ref, &grounds, &hint)
+                    let (base, note) = match fresh {
+                        true => worktree::latest(&source_cwd, &base_ref),
+                        false => (base_ref, None),
+                    };
+                    worktree::create_session_worktree(&source_cwd, &base, &grounds, &hint)
+                        .map(|cwd| (cwd, note))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.works.calm();
                 match result {
-                    Ok(wt_cwd) => {
+                    Ok((wt_cwd, note)) => {
                         let mut wt_spec = spec;
                         wt_spec.cwd = wt_cwd;
                         this.launch(wt_spec, auto, window, cx);
+                        if note.is_some() {
+                            this.works.warning = note;
+                        }
                     }
                     Err(e) => {
                         this.works.warning = Some(format!("워크트리를 만들지 못함: {e:#}"));

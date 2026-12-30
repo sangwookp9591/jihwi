@@ -45,6 +45,18 @@ pub struct Settings {
     pub disconnected: Vec<Provider>,
     /// 화면에서 뺀 세션의 주소. 다시 일을 시작하면 지운다.
     pub hidden: Vec<String>,
+    /// 나중에 보려고 미뤄 둔 세션의 주소와 다시 보일 시각(밀리초)
+    pub snoozed: BTreeMap<String, i64>,
+    /// 기본 모델의 사용량을 다 쓰면 다른 모델을 고를지
+    pub spare: bool,
+    /// 새 작업을 새 worktree에서 시작할지
+    pub apart: bool,
+    /// 새 worktree를 원격의 최신 커밋에서 만들지
+    pub fresh: bool,
+    /// 띄운 세션이 일하는 동안 Mac이 잠들지 않게 할지
+    pub awake: bool,
+    /// 하던 중에 끊긴 세션을 다시 켤 때 저절로 이을지
+    pub go_on: bool,
     /// 폴더별 기본 완료 확인 명령
     pub folder_checks: BTreeMap<String, String>,
     /// 최근 작업에 사용한 폴더. 앞일수록 최근이다.
@@ -64,6 +76,12 @@ impl Default for Settings {
             sessions: 6,
             disconnected: Vec::new(),
             hidden: Vec::new(),
+            snoozed: BTreeMap::new(),
+            spare: false,
+            apart: false,
+            fresh: false,
+            awake: false,
+            go_on: false,
             folder_checks: BTreeMap::new(),
             recent_folders: Vec::new(),
         }

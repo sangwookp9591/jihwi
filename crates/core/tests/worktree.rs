@@ -5,7 +5,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use jihwi_core::worktree::{Repo, create_session_worktree, fetch, list_branches};
+use jihwi_core::worktree::{
+    Repo, Swept, create_session_worktree, fetch, latest, list_branches, sweep,
+};
 
 struct TempDir(PathBuf);
 
@@ -195,4 +197,83 @@ fn lists_local_and_remote_branches_and_creates_session_worktree() {
     );
     // 비-git 폴더에서는 빈 목록
     assert!(list_branches(&grounds).is_empty());
+}
+
+fn said(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git").arg("-C").arg(dir).args(args).output();
+    String::from_utf8(output.unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn commit(dir: &Path, name: &str) {
+    fs::write(dir.join(name), name).unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", name]);
+}
+
+/// 원격과, 그것을 복제한 두 폴더. 둘 다 `main`을 따라간다.
+fn cloned(temp: &TempDir) -> (PathBuf, PathBuf) {
+    let (bare, a, b) = (temp.0.join("bare"), temp.0.join("a"), temp.0.join("b"));
+    git(&temp.0, &["init", "-q", "--bare", "-b", "main", "bare"]);
+    git(&temp.0, &["init", "-q", "-b", "main", "a"]);
+    commit(&a, "one");
+    git(&a, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    git(&a, &["push", "-q", "-u", "origin", "main"]);
+    git(&temp.0, &["clone", "-q", "bare", "b"]);
+    (a, b)
+}
+
+#[test]
+fn latest_uses_the_remote_unless_work_would_be_lost() {
+    let temp = TempDir::new("latest");
+    let (a, b) = cloned(&temp);
+    commit(&b, "two");
+    git(&b, &["push", "-q"]);
+    assert_eq!(latest(&a, "HEAD"), ("origin/main".into(), None));
+    assert_eq!(said(&a, &["show", "origin/main:two"]), "two");
+    assert_eq!(latest(&a, "origin/main").0, "origin/main");
+
+    commit(&a, "mine");
+    let (base, why) = latest(&a, "HEAD");
+    assert_eq!(base, "HEAD", "올리지 않은 커밋을 빼놓지 않는다");
+    assert!(why.unwrap().contains("없는 커밋"));
+
+    git(&a, &["remote", "set-url", "origin", "/없는/곳"]);
+    let (base, why) = latest(&a, "main");
+    assert_eq!(base, "main");
+    assert!(why.unwrap().contains("읽지 못해"));
+}
+
+#[test]
+fn sweep_removes_only_merged_and_unused() {
+    let temp = TempDir::new("sweep");
+    let (a, _) = cloned(&temp);
+    let grounds = temp.0.join("grounds");
+    let make = |hint: &str| create_session_worktree(&a, "HEAD", &grounds, hint).unwrap();
+    let (done, busy, dirty, ahead) = (make("done"), make("busy"), make("dirty"), make("ahead"));
+    let merged = make("merged");
+    fs::write(dirty.join("new"), "x").unwrap();
+    commit(&ahead, "ahead");
+    commit(&merged, "merged");
+    let branch = said(&merged, &["branch", "--show-current"]);
+    git(&a, &["merge", "-q", "--no-edit", &branch]);
+
+    let swept = sweep(&grounds, std::slice::from_ref(&busy));
+    assert_eq!(
+        swept,
+        Swept {
+            removed: 2,
+            kept: 3
+        }
+    );
+    assert!(!done.exists() && !merged.exists());
+    assert!(busy.exists() && dirty.join("new").exists() && ahead.join("ahead").exists());
+    assert_eq!(said(&a, &["branch", "--list", &branch]), "");
+    assert_eq!(
+        said(&a, &["branch", "--list", "jihwi/*"]).lines().count(),
+        3
+    );
+    assert_eq!(sweep(&temp.0.join("없음"), &[]), Swept::default());
 }

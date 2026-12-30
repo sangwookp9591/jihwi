@@ -8,9 +8,11 @@ use gpui::{
 };
 use jihwi_core::{
     budget::BudgetState,
+    model::Fact,
     routing::{Need, ResourceContext, Route, Rules},
     session::{Choice, Grant, Provider},
     settings::{Settings, WhenFull},
+    worktree,
 };
 
 use crate::{
@@ -29,21 +31,29 @@ const MAX_SESSIONS: usize = 12;
 enum Item {
     Model,
     Effort,
+    Spare,
     Method,
     Grant,
+    Apart,
     WhenFull,
     Limit,
     Wide,
     Sessions,
     Provider(Provider),
+    Fresh,
+    Sweep,
+    Awake,
+    GoOn,
     Hidden,
 }
 
-const ITEMS: [Item; 12] = [
+const ITEMS: [Item; 18] = [
     Item::Model,
     Item::Effort,
+    Item::Spare,
     Item::Method,
     Item::Grant,
+    Item::Apart,
     Item::WhenFull,
     Item::Limit,
     Item::Wide,
@@ -51,40 +61,84 @@ const ITEMS: [Item; 12] = [
     Item::Provider(Provider::Claude),
     Item::Provider(Provider::Codex),
     Item::Provider(Provider::Agy),
+    Item::Fresh,
+    Item::Sweep,
+    Item::Awake,
+    Item::GoOn,
     Item::Hidden,
 ];
 
-/// 왼쪽 메뉴의 묶음과 그 첫 항목
-const PARTS: [(&str, &str, Icon, usize); 5] = [
-    (
-        "새 작업",
-        "새 작업을 열었을 때 골라져 있는 값입니다.",
-        Icon::New,
-        0,
-    ),
-    (
-        "대화 길이",
-        "대화가 길어졌을 때 어떻게 할지 정합니다.",
-        Icon::Chat,
-        4,
-    ),
-    (
-        "동시 실행",
-        "나눈 작업이 한꺼번에 쓰는 세션 수입니다.",
-        Icon::Layers,
-        7,
-    ),
-    (
-        "구독",
-        "읽고 쓸 CLI를 고릅니다. 로그인은 각 CLI가 맡습니다.",
-        Icon::Plug,
-        8,
-    ),
-    ("화면", "보이는 세션을 정합니다.", Icon::Eye, 11),
+/// 왼쪽 메뉴의 한 줄
+struct Part {
+    /// 앞줄과 다르면 메뉴에 제목으로 나온다.
+    group: &'static str,
+    name: &'static str,
+    about: &'static str,
+    icon: Icon,
+    first: Item,
+}
+
+static PARTS: [Part; 7] = [
+    Part {
+        group: "세션",
+        name: "새 작업",
+        about: "새 작업을 열었을 때 골라져 있는 값입니다.",
+        icon: Icon::New,
+        first: Item::Model,
+    },
+    Part {
+        group: "세션",
+        name: "대화 길이",
+        about: "대화가 길어졌을 때 어떻게 할지 정합니다.",
+        icon: Icon::Chat,
+        first: Item::WhenFull,
+    },
+    Part {
+        group: "세션",
+        name: "동시 실행",
+        about: "나눈 작업이 한꺼번에 쓰는 세션 수입니다.",
+        icon: Icon::Layers,
+        first: Item::Sessions,
+    },
+    Part {
+        group: "연결",
+        name: "구독",
+        about: "읽고 쓸 CLI를 고릅니다. 로그인은 각 CLI가 맡습니다.",
+        icon: Icon::Plug,
+        first: Item::Provider(Provider::Claude),
+    },
+    Part {
+        group: "연결",
+        name: "워크트리",
+        about: "새 작업을 원래 폴더와 떨어진 git worktree에서 할 때의 값입니다.",
+        icon: Icon::Branch,
+        first: Item::Fresh,
+    },
+    Part {
+        group: "앱",
+        name: "계속 실행",
+        about: "자리를 비웠거나 앱을 다시 켤 때 일이 멈추지 않게 합니다.",
+        icon: Icon::Clock,
+        first: Item::Awake,
+    },
+    Part {
+        group: "앱",
+        name: "화면",
+        about: "보이는 세션을 정합니다.",
+        icon: Icon::Eye,
+        first: Item::Hidden,
+    },
 ];
 
+fn place_of(item: Item) -> usize {
+    ITEMS.iter().position(|i| *i == item).unwrap_or(0)
+}
+
 fn part_of(at: usize) -> usize {
-    PARTS.iter().rposition(|p| p.3 <= at).unwrap_or(0)
+    PARTS
+        .iter()
+        .rposition(|p| place_of(p.first) <= at)
+        .unwrap_or(0)
 }
 
 fn switch(on: bool, theme: Theme) -> impl IntoElement {
@@ -180,6 +234,7 @@ impl Jihwi {
         let settings = &self.works.settings;
         if let Some(wanted) = &settings.model
             && let Some((model, choice)) = usable.iter().find(|(_, m)| m.model == *wanted)
+            && !(settings.spare && self.spent(choice.provider))
         {
             let effort = settings.effort.as_ref();
             let effort = effort.and_then(|e| choice.efforts.iter().position(|x| x == e));
@@ -209,9 +264,20 @@ impl Jihwi {
             })?;
         route.model = usable[route.model].0;
         if settings.model.is_some() {
-            route.reason = format!("설정한 모델을 쓸 수 없음. {}", route.reason);
+            let spent = usable
+                .iter()
+                .any(|(_, m)| Some(&m.model) == settings.model.as_ref());
+            let why = match spent {
+                true => "기본 모델의 사용량을 다 씀",
+                false => "설정한 모델을 쓸 수 없음",
+            };
+            route.reason = format!("{why}. {}", route.reason);
         }
         Some(route)
+    }
+
+    fn spent(&self, provider: Provider) -> bool {
+        self.budget_states().get(&provider) == Some(&BudgetState::Exhausted)
     }
 
     pub(crate) fn usable_models(&self) -> Vec<Choice> {
@@ -255,6 +321,43 @@ impl Jihwi {
             self.change(item, right, cx);
         }
         cx.notify();
+    }
+
+    /// `↩`와 누르기. 정리는 화살표로 지나가다 실행되지 않게 여기서만 한다.
+    pub(crate) fn press_setting(&mut self, cx: &mut Context<Self>) {
+        match self.works.mode {
+            Mode::Settings(at) if ITEMS[at] == Item::Sweep => self.sweep_worktrees(cx),
+            _ => self.step_settings(0, 1, cx),
+        }
+    }
+
+    /// 세션이 쓰는 폴더는 남긴다.
+    fn sweep_worktrees(&mut self, cx: &mut Context<Self>) {
+        let seen = self.observed.iter().filter_map(|fact| match fact {
+            Fact::Node { cwd, .. } => cwd.as_ref().map(PathBuf::from),
+            _ => None,
+        });
+        let own = self.works.list.iter().map(|w| w.record.spec.cwd.clone());
+        let busy: Vec<PathBuf> = seen.chain(own).collect();
+        let grounds = self.runs.grounds();
+        self.works.warning = Some("워크트리를 살펴보는 중".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let swept = cx
+                .background_spawn(async move { worktree::sweep(&grounds, &busy) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.works.warning = Some(match (swept.removed, swept.kept) {
+                    (0, 0) => "만들어 둔 워크트리가 없음".into(),
+                    (removed, kept) => format!(
+                        "워크트리 {removed}개를 지움. 쓰는 중이거나 합치지 않은 {kept}개는 남김"
+                    ),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn change(&mut self, item: Item, by: isize, cx: &mut Context<Self>) {
@@ -303,7 +406,16 @@ impl Jihwi {
                 settings.sessions = turn(now - 1, by, MAX_SESSIONS) + 1;
             }
             Item::Provider(provider) => settings.toggle(provider),
-            Item::Hidden => settings.hidden.clear(),
+            Item::Hidden => {
+                settings.hidden.clear();
+                settings.snoozed.clear();
+            }
+            Item::Spare => settings.spare = !settings.spare,
+            Item::Apart => settings.apart = !settings.apart,
+            Item::Fresh => settings.fresh = !settings.fresh,
+            Item::Awake => settings.awake = !settings.awake,
+            Item::GoOn => settings.go_on = !settings.go_on,
+            Item::Sweep => return,
         }
         self.works.warning = None;
         self.keep(settings, cx);
@@ -313,11 +425,15 @@ impl Jihwi {
 
     /// 저장하고 바로 화면에 반영한다.
     pub(crate) fn keep(&mut self, settings: Settings, cx: &mut Context<Self>) {
+        self.store(settings);
+        self.refresh(cx);
+    }
+
+    pub(crate) fn store(&mut self, settings: Settings) {
         if let Err(e) = self.save_settings(&settings) {
             self.works.warning = Some(format!("{e:#}"));
         }
         self.works.settings = settings;
-        self.refresh(cx);
     }
 
     fn save_settings(&mut self, settings: &Settings) -> Result<()> {
@@ -350,8 +466,13 @@ impl Jihwi {
         let settings = &self.works.settings;
         let muted = color(theme.muted);
         let part = part_of(at);
-        let (title, about, _, first) = PARTS[part];
-        let end = PARTS.get(part + 1).map_or(ITEMS.len(), |p| p.3);
+        let Part {
+            name: title, about, ..
+        } = PARTS[part];
+        let first = place_of(PARTS[part].first);
+        let end = PARTS
+            .get(part + 1)
+            .map_or(ITEMS.len(), |p| place_of(p.first));
         let rows = ITEMS[first..end].iter().enumerate().map(|(i, item)| {
             let i = first + i;
             let (name, value) = match item {
@@ -422,19 +543,65 @@ impl Jihwi {
                     .into(),
                 ),
                 Item::Hidden => (
-                    "화면에서 뺀 세션".into(),
-                    match settings.hidden.len() {
+                    "빼거나 미뤄 둔 세션".into(),
+                    match settings.hidden.len() + settings.snoozed.len() {
                         0 => "없음".into(),
                         count => format!("{count}개. ←→로 모두 다시 보기"),
                     },
+                ),
+                Item::Spare => (
+                    "사용량이 떨어지면 다른 모델".into(),
+                    match settings.spare {
+                        true => "남은 구독에서 할 일에 맞는 모델을 고름",
+                        false => "다 써도 기본 모델을 그대로 씀",
+                    }
+                    .into(),
+                ),
+                Item::Apart => (
+                    "새 워크트리에서 시작".into(),
+                    match settings.apart {
+                        true => "git 저장소면 작업마다 폴더와 브랜치를 따로 만듦",
+                        false => "고른 폴더에서 바로 시작함",
+                    }
+                    .into(),
+                ),
+                Item::Fresh => (
+                    "원격의 최신 커밋에서 시작".into(),
+                    match settings.fresh {
+                        true => "만들기 전에 git fetch를 함",
+                        false => "이 컴퓨터에 있는 커밋에서 시작함",
+                    }
+                    .into(),
+                ),
+                Item::Sweep => ("다 쓴 워크트리 지우기".into(), "정리".into()),
+                Item::Awake => (
+                    "일하는 동안 잠들지 않기".into(),
+                    match settings.awake {
+                        true => "세션이 일하는 동안만 Mac이 깨어 있음",
+                        false => "macOS 설정대로 잠듦",
+                    }
+                    .into(),
+                ),
+                Item::GoOn => (
+                    "끊긴 세션 저절로 잇기".into(),
+                    match settings.go_on {
+                        true => "앱을 다시 켜면 바로 이어서 진행함",
+                        false => "멈춤으로 두고 ↩를 기다림",
+                    }
+                    .into(),
                 ),
             };
             let on = match item {
                 Item::Wide => Some(settings.wide),
                 Item::Provider(provider) => Some(settings.connected(*provider)),
+                Item::Spare => Some(settings.spare),
+                Item::Apart => Some(settings.apart),
+                Item::Fresh => Some(settings.fresh),
+                Item::Awake => Some(settings.awake),
+                Item::GoOn => Some(settings.go_on),
                 _ => None,
             };
-            let turns = !matches!(item, Item::Hidden) && on.is_none();
+            let turns = !matches!(item, Item::Hidden | Item::Sweep) && on.is_none();
             let brand = match item {
                 Item::Provider(provider) => Some(self.render_icon(provider.name(), 24.0, theme)),
                 _ => None,
@@ -486,6 +653,16 @@ impl Jihwi {
                     )
                     .child(step("setting-next", "다음 값", "›", 1))
                     .into_any_element(),
+                None if *item == Item::Sweep => div()
+                    .flex_none()
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(color(theme.border))
+                    .bg(color(theme.background))
+                    .child(value.clone())
+                    .into_any_element(),
                 None => div()
                     .text_color(muted)
                     .child(value.clone())
@@ -513,7 +690,10 @@ impl Jihwi {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.works.mode = Mode::Settings(i);
                     // 스위치는 줄 어디를 눌러도 바뀐다.
-                    this.step_settings(0, isize::from(!turns), cx);
+                    match turns {
+                        true => cx.notify(),
+                        false => this.press_setting(cx),
+                    }
                 }))
                 .children(brand)
                 .child(
@@ -573,7 +753,7 @@ impl Jihwi {
                                 .mt(px(14.0))
                                 .text_size(px(12.0))
                                 .text_color(muted)
-                                .child("↑↓ 항목   ←→ 바꾸기   esc 닫기. 바꾸면 바로 저장됩니다."),
+                                .child("↑↓ 항목   ←→ 바꾸기   ↩ 누르기   esc 닫기. 바꾸면 바로 저장됩니다."),
                         ),
                 )
                 .with_animation(
@@ -585,7 +765,7 @@ impl Jihwi {
     }
 
     pub(crate) fn settings_place(&self, at: usize) -> &'static str {
-        PARTS[part_of(at)].0
+        PARTS[part_of(at)].name
     }
 
     pub(crate) fn render_settings_menu(
@@ -604,28 +784,35 @@ impl Jihwi {
             .flex_col()
             .gap(px(1.0))
             .child(back)
-            .child(
-                div()
-                    .px(px(10.0))
-                    .pt(px(16.0))
-                    .pb(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(color(theme.muted))
-                    .child("설정"),
-            )
-            .children(
-                PARTS
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (name, _, shape, first))| {
-                        entry(("settings-part", i), *shape, name, part_of(at) == i, theme)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.works.mode = Mode::Settings(*first);
-                                cx.notify();
-                            }))
-                            .child(*name)
-                    }),
-            )
+            .children(PARTS.iter().enumerate().flat_map(|(i, part)| {
+                let opens = i == 0 || PARTS[i - 1].group != part.group;
+                let head = opens.then(|| {
+                    div()
+                        .px(px(10.0))
+                        .pt(px(16.0))
+                        .pb(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(color(theme.muted))
+                        .child(part.group)
+                        .into_any_element()
+                });
+                let first = place_of(part.first);
+                let line = entry(
+                    ("settings-part", i),
+                    part.icon,
+                    part.name,
+                    part_of(at) == i,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.works.mode = Mode::Settings(first);
+                    this.works.warning = None;
+                    cx.notify();
+                }))
+                .child(part.name)
+                .into_any_element();
+                head.into_iter().chain([line])
+            }))
     }
 }
 
@@ -640,6 +827,20 @@ fn note_of(item: Item) -> &'static str {
         Item::Sessions => "나눈 작업을 모두 합친 수입니다. 하나씩 띄운 세션은 세지 않습니다.",
         Item::Provider(_) => {
             "해제하면 Jihwi가 이 구독을 읽거나 쓰지 않습니다. CLI 로그인은 그대로입니다."
+        }
+        Item::Spare => "기본 모델을 정해 둔 경우에만 씁니다.",
+        Item::Apart => "새 작업마다 ⌘G로 바꿀 수 있습니다.",
+        Item::Fresh => {
+            "올리지 않은 커밋이 있으면 빠뜨리지 않도록 이 컴퓨터의 커밋에서 시작하고 알려 줍니다."
+        }
+        Item::Sweep => {
+            "합쳤거나 올린 것만 지웁니다. 변경이나 합치지 않은 커밋이 있거나 세션이 쓰는 것은 남깁니다. git이 무시하는 파일은 함께 지워집니다."
+        }
+        Item::Awake => {
+            "화면은 꺼질 수 있습니다. 답을 기다리는 세션은 세지 않으며, 앱을 끄거나 덮개를 닫으면 잠들 수 있습니다."
+        }
+        Item::GoOn => {
+            "컴퓨터를 다시 켜는 등으로 일하다 끊긴 세션만 잇습니다. 사용량을 쓰며 권한은 그대로입니다."
         }
         Item::Hidden => "다시 일을 시작한 세션은 저절로 나타납니다.",
     }

@@ -14,8 +14,6 @@ use crate::{
 };
 
 pub(crate) const SIDE: f32 = 256.0;
-/// 워크플로우 화면은 목록이 따로 있어 아이콘만 남긴다. 창을 닫는 단추 셋이 들어갈 너비다.
-const RAIL: f32 = 78.0;
 /// 글이 너무 길게 늘어나지 않는 너비
 pub(crate) const COLUMN: f32 = 780.0;
 
@@ -35,6 +33,8 @@ pub(crate) enum Icon {
     Layers,
     Plug,
     Eye,
+    Branch,
+    Clock,
 }
 
 impl Icon {
@@ -56,6 +56,10 @@ impl Icon {
             Icon::Chat => "M4 5h16v11H10l-4 4v-4H4zM8 9h8M8 12.5h5",
             Icon::Layers => "M12 4l9 4.5-9 4.5-9-4.5zM3 13l9 4.5 9-4.5",
             Icon::Plug => "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4",
+            Icon::Branch => {
+                "M7 4a2 2 0 1 0 0 4a2 2 0 0 0 0-4M7 16a2 2 0 1 0 0 4a2 2 0 0 0 0-4M17 5a2 2 0 1 0 0 4a2 2 0 0 0 0-4M7 8v8M17 9c0 4-10 2-10 7"
+            }
+            Icon::Clock => "M12 4a8 8 0 1 0 0 16a8 8 0 0 0 0-16M12 8v4l3 2",
             Icon::Eye => {
                 "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12M12 9.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 0 0 0-5"
             }
@@ -123,10 +127,6 @@ fn used(note: &str) -> Option<u64> {
 }
 
 impl Jihwi {
-    pub(crate) fn side_width(&self) -> f32 {
-        if self.in_flows() { RAIL } else { SIDE }
-    }
-
     /// 새 작업을 적거나 할 일이 아직 없어 입력 카드를 가운데 두는지
     pub(crate) fn centered(&self) -> bool {
         matches!(self.works.mode, Mode::Compose | Mode::Draft(_))
@@ -149,6 +149,7 @@ impl Jihwi {
             }
             self.dismiss(&Dismiss, window, cx);
         }
+        self.aimed = false;
         self.clear_input(window, cx);
         cx.notify();
     }
@@ -161,13 +162,12 @@ impl Jihwi {
     }
 
     pub(crate) fn render_sidebar(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let rail = self.in_flows();
         let shell = div()
             .id("sidebar")
             .role(Role::Navigation)
             .aria_label("메뉴")
             .flex_none()
-            .w(px(self.side_width()))
+            .w(px(SIDE))
             .h_full()
             .flex()
             .flex_col()
@@ -200,7 +200,7 @@ impl Jihwi {
                 { Some(|| Box::new(ShowCommands)) },
             ),
             (Icon::Map, "세션 지도", "", home, None),
-            (Icon::Flow, "워크플로우", "cmd-r", rail, {
+            (Icon::Flow, "워크플로우", "cmd-r", self.in_flows(), {
                 Some(|| Box::new(Flows))
             }),
             (
@@ -217,39 +217,34 @@ impl Jihwi {
         let menu = menu.map(|(shape, label, key, current, action)| {
             let count = (shape == Icon::Inbox && asks > 0).then_some(asks);
             entry(label, shape, label, current, theme)
-                .when(rail, |el| el.justify_center())
                 .on_click(cx.listener(move |this, _, window, cx| match action {
                     Some(action) => this.go(action, window, cx),
                     None => this.go_home(window, cx),
                 }))
-                .when(!rail, |el| {
-                    el.child(div().flex_1().child(label)).child(match count {
-                        Some(count) => div()
-                            .px(px(6.0))
-                            .rounded_full()
-                            .bg(color(theme.attention))
-                            .text_color(color(theme.panel))
-                            .text_size(px(11.0))
-                            .child(count.to_string()),
-                        None => div()
-                            .text_size(px(11.0))
-                            .text_color(color(theme.muted))
-                            .child(match key {
-                                "" => String::new(),
-                                key => command::key_label(key),
-                            }),
-                    })
+                .child(div().flex_1().child(label))
+                .child(match count {
+                    Some(count) => div()
+                        .px(px(6.0))
+                        .rounded_full()
+                        .bg(color(theme.attention))
+                        .text_color(color(theme.panel))
+                        .text_size(px(11.0))
+                        .child(count.to_string()),
+                    None => div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.muted))
+                        .child(match key {
+                            "" => String::new(),
+                            key => command::key_label(key),
+                        }),
                 })
         });
         let settings = entry("open-settings", Icon::Settings, "설정", false, theme)
-            .when(rail, |el| el.justify_center())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.go(|| Box::new(OpenSettings), window, cx);
             }))
-            .when(!rail, |el| {
-                el.child(div().flex_1().child("설정"))
-                    .child(div().text_size(px(11.0)).child(command::key_label("cmd-,")))
-            });
+            .child(div().flex_1().child("설정"))
+            .child(div().text_size(px(11.0)).child(command::key_label("cmd-,")));
         shell
             .child(
                 div()
@@ -260,11 +255,11 @@ impl Jihwi {
                     .gap(px(1.0))
                     .children(menu),
             )
-            .child(match rail {
-                true => div().flex_1().into_any_element(),
+            .child(match self.in_flows() {
+                true => self.render_flow_list(theme, cx).into_any_element(),
                 false => self.render_sessions(theme, cx),
             })
-            .when(!rail, |el| el.child(self.render_usage(theme)))
+            .child(self.render_usage(theme))
             .child(div().flex_none().p(px(8.0)).child(settings))
             .into_any_element()
     }
@@ -293,7 +288,8 @@ impl Jihwi {
             }
             let folder = node.cwd.as_deref().and_then(|c| c.rsplit('/').next());
             let folder = folder.filter(|f| !f.is_empty()).unwrap_or("폴더 없음");
-            let current = selected == Some(index) && !self.centered();
+            let held = self.aimed || self.detail == Detail::Open;
+            let current = selected == Some(index) && held && !self.centered();
             let item = self.render_session(index, current, theme, cx);
             match folders.iter_mut().find(|(name, _)| name == folder) {
                 Some((_, items)) => items.push(item),
@@ -663,7 +659,11 @@ impl Jihwi {
                 div()
                     .text_size(px(15.0))
                     .line_height(px(24.0))
-                    .child(self.input.clone()),
+                    // 명령 창이 떠 있으면 입력줄은 그 안에 있다.
+                    .map(|el| match self.palette.is_some() {
+                        true => el.h(px(24.0)),
+                        false => el.child(self.input.clone()),
+                    }),
             )
             .child(
                 div()
@@ -671,7 +671,9 @@ impl Jihwi {
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    .child(self.render_hints(theme, cx))
+                    .when(self.palette.is_none(), |el| {
+                        el.child(self.render_hints(theme, cx))
+                    })
                     .when(sends, |el| el.child(self.render_send("보내기", theme))),
             )
     }

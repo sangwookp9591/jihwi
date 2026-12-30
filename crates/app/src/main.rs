@@ -16,6 +16,7 @@ use jihwi_app::{
     view::{BudgetLine, Jihwi},
 };
 use jihwi_core::{
+    awake::Awake,
     host::Hosts,
     living,
     metrics::{self, Meter},
@@ -69,6 +70,7 @@ fn main() -> Result<()> {
                     let mut view = Jihwi::new(window, cx);
                     let folder = home.join("Library/Application Support/jihwi");
                     view.load_settings(folder.join("settings.json"));
+                    view.use_awake(Awake::default());
                     let hosts = std::env::current_exe()
                         .context("실행 파일을 찾을 수 없음")
                         .and_then(|exe| Hosts::new(home.join(".jihwi/hosts"), exe));

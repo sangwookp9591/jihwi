@@ -294,7 +294,7 @@ async fn new_work_takes_a_grant_and_the_app_answers_within_it(cx: &mut TestAppCo
 async fn settings_decide_how_new_work_starts(cx: &mut TestAppContext) {
     let mut app = App::open(cx).await;
     // 모델, effort, 처리 방식, 권한 순서다. 권한은 왼쪽으로 한 번이면 "모두 허용"이다.
-    app.keys("cmd-, down down left down left escape");
+    app.keys("cmd-, down down down left down left escape");
     let chosen = app
         .view
         .read_with(&app.cx, |v, _| (v.settings().method, v.settings().grant));
@@ -504,14 +504,7 @@ async fn mouse_reaches_every_command(cx: &mut TestAppContext) {
     app.cx.run_until_parked();
     assert_eq!(app.purpose(), Purpose::Command);
     app.text("세션 끝내기");
-    let size = app.cx.update(|window, _| window.viewport_size());
-    // 목록은 입력 카드 바로 위 가운데에 있다.
-    let row = gpui::point(
-        size.width / 2.0 + gpui::px(100.0),
-        size.height - gpui::px(130.0),
-    );
-    app.cx.simulate_click(row, Modifiers::default());
-    app.cx.run_until_parked();
+    app.click("command-cmd-e");
     assert_eq!(app.purpose(), Purpose::Confirm);
 }
 
@@ -744,7 +737,7 @@ async fn settings_can_keep_the_full_session(cx: &mut TestAppContext) {
     let mut app = App::open(cx).await;
     app.keys("cmd-,");
     assert_eq!(app.purpose(), Purpose::Settings);
-    app.keys("down down down down right escape");
+    app.keys("down down down down down down right escape");
     let old = app.begin("작업", "claude:old");
     app.event(old, usage(95));
     app.event(old, Update::Idle);
@@ -768,7 +761,7 @@ async fn default_model_and_disconnect_apply_to_new_work(cx: &mut TestAppContext)
     app.view.read_with(&app.cx, |v, _| {
         assert!(v.node("codex:ext").is_some());
     });
-    app.keys("escape escape cmd-, down down down down down down down down down right");
+    app.keys("escape escape cmd-, down down down down down down down down down down down right");
     app.view.read_with(&app.cx, |v, _| {
         assert!(v.node("codex:ext").is_none(), "해제한 구독의 세션은 숨긴다");
     });
@@ -993,7 +986,8 @@ async fn cleanup_hides_sessions_inside_another_app(cx: &mut TestAppContext) {
     assert_eq!(app.jobs(), [end]);
     // 설정에서 다시 보이게 한다.
     app.keys("cmd-,");
-    app.keys("down down down down down down down down down down down right");
+    app.keys(&"down ".repeat(17));
+    app.keys("right");
     assert!(app.hidden().is_empty());
 }
 
@@ -1428,7 +1422,7 @@ async fn broken_settings_file_is_kept(cx: &mut TestAppContext) {
             .update(&mut app.cx, |v, _| v.load_settings(file.clone()));
         assert!(app.warning().contains("기본값"));
         assert_eq!(read("settings.json"), broken, "바꾸기 전에는 그대로다");
-        app.keys("cmd-, down down down down right");
+        app.keys("cmd-, down down down down down down right");
         assert_eq!(read(kept), broken);
         assert!(app.warning().contains(kept), "{}", app.warning());
         assert!(read("settings.json").contains("full_percent"));
@@ -1549,7 +1543,7 @@ impl App {
 
     /// 설정 화면에서 동시 세션 상한을 바꾼다.
     fn turn_sessions(&mut self, keys: &str) {
-        self.keys("cmd-, down down down down down down down");
+        self.keys("cmd-, down down down down down down down down down");
         self.keys(keys);
         self.keys("escape");
     }
@@ -1894,7 +1888,7 @@ async fn cmd_k_keeps_text_being_typed(cx: &mut TestAppContext) {
     assert_eq!(app.log.lock().unwrap().specs[0].prompt, "중요한 작업");
 
     // 찾기 입력줄에 새 작업 글을 적는 중
-    app.keys("escape");
+    app.keys("escape escape");
     app.text("매칭없는새작업");
     app.keys("cmd-k");
     assert_eq!(app.purpose(), Purpose::Find);
@@ -3429,10 +3423,247 @@ async fn settings_change_with_the_mouse(cx: &mut TestAppContext) {
     app.click("설정");
     app.click("구독");
     let before = codex(&app);
-    app.click("setting-9");
+    app.click("setting-11");
     assert_ne!(codex(&app), before);
-    app.click("setting-9");
+    app.click("setting-11");
     assert_eq!(codex(&app), before);
     app.click("설정 닫기");
     assert_eq!(app.purpose(), Purpose::Find);
+}
+
+#[gpui::test]
+async fn typing_talks_to_the_session_picked_on_the_map(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    let open = |app: &App| app.view.read_with(&app.cx, |v, _| v.detail_open());
+    app.keys("escape");
+    assert!(!open(&app));
+    // 지도에서 고른 채 글자를 치면 찾지 않고 채팅이 열린다.
+    app.text("테스트도");
+    assert!(open(&app));
+    assert_eq!(app.purpose(), Purpose::Instruct);
+    app.text(" 돌려줘");
+    app.keys("enter");
+    assert_eq!(app.calls(), ["0 send 테스트도 돌려줘"]);
+    // 놓으면 다시 찾기다.
+    app.keys("escape escape");
+    app.text("twin");
+    assert!(!open(&app));
+    assert_eq!(app.purpose(), Purpose::Find);
+    assert_eq!(app.selected(), "codex:twin");
+}
+
+#[gpui::test]
+async fn clicking_a_node_then_typing_opens_its_chat(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let node = gpui::point(gpui::px(316.0), gpui::px(90.0));
+    app.cx.simulate_click(node, Modifiers::default());
+    app.cx.run_until_parked();
+    let open = |app: &App| app.view.read_with(&app.cx, |v, _| v.detail_open());
+    assert!(!open(&app), "한 번 누르면 고르기만 한다");
+    let picked = app.selected();
+    app.text("dd");
+    assert!(open(&app));
+    assert_eq!(app.selected(), picked);
+    assert_eq!(app.purpose(), Purpose::Instruct);
+}
+
+#[gpui::test]
+async fn command_window_also_finds_sessions(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.keys("cmd-k");
+    app.text("twin");
+    app.keys("enter");
+    assert_eq!(app.selected(), "codex:twin");
+    assert!(app.view.read_with(&app.cx, |v, _| v.detail_open()));
+    assert_ne!(app.purpose(), Purpose::Command);
+}
+
+impl App {
+    fn settings(&self) -> jihwi_core::settings::Settings {
+        self.view.read_with(&self.cx, |v, _| v.settings().clone())
+    }
+
+    fn edit_settings(&mut self, edit: impl FnOnce(&mut jihwi_core::settings::Settings)) {
+        let mut settings = self.settings();
+        edit(&mut settings);
+        let name = format!("jihwi-settings-{:?}", std::thread::current().id());
+        let folder = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let file = folder.join("settings.json");
+        settings.save(&file).unwrap();
+        self.view.update(&mut self.cx, |v, _| v.load_settings(file));
+    }
+
+    fn on_map(&self, address: &str) -> bool {
+        self.view
+            .read_with(&self.cx, |v, _| v.node(address).is_some())
+    }
+
+    /// 설정의 몇 번째 스위치를 켠다.
+    fn turn_on(&mut self, at: usize) {
+        self.keys("cmd-,");
+        self.keys(&"down ".repeat(at));
+        self.keys("enter escape");
+    }
+}
+
+#[gpui::test]
+async fn snoozed_session_returns_when_due_or_asking(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let key = app.begin("작업", "claude:a");
+    app.keys("escape");
+    app.keys("cmd-shift-l");
+    assert_ne!(
+        app.purpose(),
+        Purpose::Snooze,
+        "일하는 세션은 미루지 않는다"
+    );
+    app.event(key, Update::Idle);
+    app.keys("cmd-shift-l");
+    assert_eq!(app.purpose(), Purpose::Snooze);
+    app.keys("down enter");
+    assert!(!app.on_map("claude:a"));
+    let due = app.settings().snoozed["claude:a"];
+    let hours = (due - jiff::Timestamp::now().as_millisecond()) as f64 / 3.6e6;
+    assert!((2.9..3.1).contains(&hours), "{hours}");
+    assert!(
+        app.calls().iter().all(|c| !c.contains("close")),
+        "끝내지 않는다"
+    );
+
+    app.event(key, Update::Working);
+    assert!(app.on_map("claude:a"), "다시 일하면 나타난다");
+    assert!(app.settings().snoozed.is_empty());
+
+    app.event(key, Update::Idle);
+    app.click("세션 지도");
+    app.edit_settings(|s| {
+        let past = jiff::Timestamp::now().as_millisecond() - 1;
+        s.snoozed.insert("claude:a".into(), past);
+    });
+    app.see(Vec::new());
+    assert!(app.on_map("claude:a"), "때가 되면 나타난다");
+}
+
+#[gpui::test]
+async fn cut_session_goes_on_by_itself_only_when_asked(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.turn_on(16);
+    assert!(app.settings().go_on);
+    let mut old = kept("claude:old", None, false);
+    old.cut = true;
+    let list = vec![
+        kept("claude:a", None, true),
+        kept("claude:b", None, false),
+        kept("claude:taken", None, true),
+        old,
+    ];
+    app.restart_with(list, |_| Found::Gone);
+    let specs = |app: &App| app.log.lock().unwrap().specs.clone();
+    assert!(
+        specs(&app).is_empty(),
+        "밖의 세션을 읽기 전에는 띄우지 않는다"
+    );
+    app.see(vec![external("claude:taken", 9)]);
+    let specs = specs(&app);
+    assert_eq!(specs.len(), 1, "일하던 것만, 다른 곳에서 잇지 않은 것만");
+    assert_eq!(specs[0].resume.as_deref(), Some("a"));
+    assert_eq!(specs[0].grant, Grant::Edits, "권한은 그대로다");
+    assert!(specs[0].prompt.contains("멈춘 곳부터"));
+}
+
+#[gpui::test]
+async fn mac_stays_awake_only_while_sessions_work(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let wants = |app: &App| app.view.read_with(&app.cx, |v, _| v.wants_awake());
+    let key = app.begin("작업", "claude:a");
+    app.event(key, Update::Working);
+    assert!(!wants(&app), "켜야만 한다");
+    app.keys("escape escape");
+    app.turn_on(15);
+    assert!(wants(&app));
+    app.event(
+        key,
+        Update::Ask(Ask {
+            id: "1".into(),
+            title: "Bash".into(),
+            detail: "ls".into(),
+            risk: None,
+            wants: Wants::Command,
+        }),
+    );
+    assert!(!wants(&app), "사람을 기다리는 동안은 잠들어도 된다");
+    app.event(key, Update::Idle);
+    assert!(!wants(&app));
+}
+
+#[gpui::test]
+async fn new_work_starts_in_its_own_worktree_and_sweep_keeps_it(cx: &mut TestAppContext) {
+    let repo = Repo::new("apart");
+    let mut app = App::open(cx).await;
+    app.load_runs(&repo);
+    app.turn_on(5);
+    app.edit_settings(|s| s.recent_folders = vec![repo.top().display().to_string()]);
+    app.see(Vec::new());
+    app.keys("cmd-n");
+    app.text("따로 하기");
+    app.keys("enter");
+    app.wait(100);
+    app.keys("enter");
+    app.wait(200);
+    let cwd = app.log.lock().unwrap().specs[0].cwd.clone();
+    assert!(cwd.to_string_lossy().contains("sessions"), "{cwd:?}");
+    app.keys("escape escape cmd-,");
+    app.keys(&"down ".repeat(14));
+    app.keys("right left");
+    assert!(
+        !app.warning().contains("워크트리"),
+        "화살표로는 지우지 않는다"
+    );
+    app.keys("enter");
+    app.wait(200);
+    assert!(app.warning().contains("1개는 남김"), "{}", app.warning());
+    assert!(cwd.exists(), "쓰는 폴더는 남긴다");
+}
+
+#[gpui::test]
+async fn spent_default_model_gives_way(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let choice = |provider, model: &str| Choice {
+        provider,
+        model: model.into(),
+        name: model.into(),
+        efforts: vec!["medium".into()],
+    };
+    app.view.update(&mut app.cx, |v, cx| {
+        let models = vec![
+            choice(Provider::Claude, "opus"),
+            choice(Provider::Codex, "gpt-6.2-sol"),
+        ];
+        v.set_models(models, cx);
+    });
+    app.keys("cmd-, right escape");
+    let first = app.settings().model.unwrap();
+    app.view.update(&mut app.cx, |v, cx| {
+        let line = |name: &str, state| jihwi_app::view::BudgetLine {
+            name: name.into(),
+            state,
+            note: None,
+        };
+        use jihwi_core::budget::BudgetState::{Ample, Exhausted};
+        v.set_budgets(vec![line("claude", Exhausted), line("codex", Ample)], cx);
+    });
+    app.begin("가", "claude:a");
+    app.keys("escape escape");
+    app.turn_on(2);
+    assert!(app.settings().spare);
+    app.begin("나", "codex:b");
+    let log = app.log.lock().unwrap();
+    assert_eq!(
+        log.specs[0].model.as_ref(),
+        Some(&first),
+        "꺼 두면 그대로다"
+    );
+    assert_eq!(log.specs[1].provider, Provider::Codex);
 }

@@ -245,6 +245,18 @@ fn works(
     };
     press(cx, Box::new(OpenSettings))?;
     shot(cx, "settings")?;
+    for (down, file) in [(13, "settings-worktree"), (2, "settings-keep")] {
+        for _ in 0..down {
+            press(cx, Box::new(command::MoveDown))?;
+        }
+        shot(cx, file)?;
+    }
+    press(cx, Box::new(Dismiss))?;
+    window.update(cx, |view, window, cx| {
+        view.type_text("로그 수집기", window, cx)
+    })?;
+    press(cx, Box::new(command::Snooze))?;
+    shot(cx, "snooze")?;
     press(cx, Box::new(Dismiss))?;
     press(cx, Box::new(NewWork))?;
     window.update(cx, |view, window, cx| {
