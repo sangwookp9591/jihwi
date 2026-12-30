@@ -5,6 +5,7 @@ use gpui::{AppContext as _, Context, TaskExt, Window};
 use jihwi_core::{
     connect,
     edit::Field,
+    plan::Kind,
     session::Provider,
     workflow::{Bot, Workflow},
 };
@@ -101,7 +102,7 @@ impl Jihwi {
         Ok(made)
     }
 
-    fn pick_step(&mut self, at: usize) {
+    pub(crate) fn pick_step(&mut self, at: usize) {
         let spots = self.spots();
         self.flows.spot = spots.iter().position(|s| *s == Spot::Node(at));
         self.reveal_spot();
@@ -167,15 +168,6 @@ impl Jihwi {
             .update(cx, |input, cx| input.set_text(&text, window, cx));
     }
 
-    pub(crate) fn add_step(&mut self, text: &str, root: bool) -> Result<()> {
-        let after = self.picked_step().filter(|_| !root);
-        let at = self.edit_steps(|f| f.add(after, text))?;
-        self.flows.want = Want::Edit;
-        self.flows.field = None;
-        self.pick_step(at);
-        Ok(())
-    }
-
     /// 빈 곳을 두 번 누르면 앞 단계가 없는 단계를 더한다.
     pub(crate) fn start_step(&mut self, root: bool, window: &Window, cx: &mut Context<Self>) {
         if self.flows.flow().is_none() || self.flows.history || self.flows.thinking.is_some() {
@@ -183,32 +175,12 @@ impl Jihwi {
         }
         self.flows.field = None;
         self.flows.linking = None;
-        self.flows.want = Want::Step { root };
+        self.flows.want = Want::Step {
+            root,
+            kind: Kind::Agent,
+        };
         self.clear_input(window, cx);
         cx.notify();
-    }
-
-    /// 모델 없이 이름과 첫 단계만으로 만든다.
-    pub(crate) fn add_blank(&mut self, text: &str) -> Result<()> {
-        let (name, first) = text
-            .split_once(':')
-            .context("`<이름>: <첫 단계가 할 일>`로 적으세요. 예: `링크 점검: 깨진 링크를 찾아`")?;
-        anyhow::ensure!(!name.trim().is_empty(), "이름이 없음");
-        let taken = |id: &String| self.flows.list.iter().any(|f| f.id == *id);
-        let id = (1..).map(|n| format!("flow-{n}")).find(|id| !taken(id));
-        let id = id.unwrap_or_default();
-        let mut flow = Workflow {
-            name: name.trim().into(),
-            ..Workflow::blank(&id, self.flow_folder())
-        };
-        flow.add(None, first)?;
-        self.flows.library()?.save(&flow)?;
-        self.flows.want = Want::Edit;
-        self.reload_flows();
-        self.flows.select_flow(&id);
-        self.load_entries();
-        self.pick_step(0);
-        Ok(())
     }
 
     pub(crate) fn can_link(&self) -> bool {

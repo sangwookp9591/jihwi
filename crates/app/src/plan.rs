@@ -16,7 +16,7 @@ use jihwi_core::{
     plan::{Assigned, Pattern, Plan},
     planner::Request,
     routing::Duty,
-    session::{Choice, Spec},
+    session::{Choice, Grant, Spec},
 };
 
 use crate::{
@@ -36,7 +36,7 @@ pub(crate) enum Field {
 pub(crate) struct Planned {
     pub plan: Plan,
     /// 취소하면 돌아갈 새 작업 화면
-    draft: Draft,
+    pub draft: Draft,
     pub cwd: PathBuf,
     /// 0은 패턴, 그 뒤는 단계
     row: usize,
@@ -123,10 +123,14 @@ impl Jihwi {
         }
         if let Mode::Draft(draft) = &self.works.mode
             && self.works.saved_plan.as_ref().is_some_and(|saved| {
-                saved.draft.prompt == draft.prompt && saved.draft.cwd() == draft.cwd()
+                saved.draft.prompt == draft.prompt
+                    && saved.draft.cwd() == draft.cwd()
+                    && saved.draft.method == draft.method
             })
-            && let Some(saved) = self.works.saved_plan.take()
+            && let Some(mut saved) = self.works.saved_plan.take()
         {
+            // 그사이 바꾼 권한은 따른다.
+            saved.draft = draft.clone();
             self.works.calm();
             self.works.mode = Mode::Plan(saved);
             self.clear_input(window, cx);
@@ -144,6 +148,18 @@ impl Jihwi {
         };
         // 보안 작업처럼 특정 모델이 막히는 주제면 나누는 일도 다른 모델에 맡긴다.
         let mut need = self.works.rules.guess(&draft.prompt);
+        let method = draft.method.filter(|m| *m != Pattern::Alone);
+        if method == Some(Pattern::Debate) {
+            match Plan::debate(&draft.prompt, &need) {
+                Ok(plan) => {
+                    let draft = draft.clone();
+                    self.show_plan(plan, draft, cwd);
+                    self.clear_input(window, cx);
+                }
+                Err(e) => self.works.warning = Some(format!("{e:#}")),
+            }
+            return;
+        }
         need.duty = Duty::T1Judge;
         let task = draft.prompt.clone();
         let Some(choice) = self.choose_by_rule(&need) else {
@@ -189,19 +205,16 @@ impl Jihwi {
                 };
                 match plan {
                     Ok(mut plan) => {
-                        plan.assign(
-                            &this.works.rules,
-                            &this.usable_models(),
-                            &this.budget_states(),
-                        );
-                        this.works.mode = Mode::Plan(Planned {
-                            plan,
-                            draft,
-                            cwd,
-                            row: 0,
-                            editing: None,
-                            scroll: ScrollHandle::new(),
-                        });
+                        if let Some(method) = method
+                            && !plan.prefer(method)
+                        {
+                            this.works.warning = Some(format!(
+                                "나눈 단계가 {}에 맞지 않아 {}로 정함",
+                                method.name(),
+                                plan.pattern.name()
+                            ));
+                        }
+                        this.show_plan(plan, draft, cwd);
                     }
                     Err(e) => {
                         this.works.mode = Mode::Draft(draft);
@@ -214,6 +227,22 @@ impl Jihwi {
             .ok();
         })
         .detach();
+    }
+
+    fn show_plan(&mut self, mut plan: Plan, draft: Draft, cwd: PathBuf) {
+        plan.assign(
+            &self.works.rules,
+            &self.usable_models(),
+            &self.budget_states(),
+        );
+        self.works.mode = Mode::Plan(Planned {
+            plan,
+            draft,
+            cwd,
+            row: 0,
+            editing: None,
+            scroll: ScrollHandle::new(),
+        });
     }
 
     pub(crate) fn stop_planning(&mut self) {
@@ -378,6 +407,8 @@ impl Jihwi {
             resume: None,
             prompt: plan.prompt(),
             read_only: false,
+            grant: planned.draft.grant,
+            wide: self.works.settings.wide,
         };
         if self.launch(spec, false, window, cx).is_some()
             && let (Some(check), Some(address)) = (check, self.selected.clone())
@@ -569,6 +600,25 @@ impl Jihwi {
                                 .truncate()
                                 .text_color(muted)
                                 .child(shorten(&planned.cwd.display().to_string())),
+                        ),
+                )
+                .child(
+                    row(theme, false)
+                        .text_color(muted)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(plan.pattern.about()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .when(planned.draft.grant == Grant::Full, |el| {
+                                    el.text_color(color(theme.attention))
+                                })
+                                .child(format!("권한: {}", planned.draft.grant.name())),
                         ),
                 )
                 .child(

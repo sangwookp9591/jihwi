@@ -8,7 +8,11 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::{model::Fact, session::Provider};
+use crate::{
+    model::Fact,
+    plan::Pattern,
+    session::{Grant, Provider},
+};
 
 const MAX_RECENT_FOLDERS: usize = 20;
 
@@ -28,6 +32,12 @@ pub struct Settings {
     /// 비어 있으면 할 일과 남은 사용량을 보고 고른다.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// 새 세션에 줄 권한
+    pub grant: Grant,
+    /// 새 작업의 처리 방식. 비어 있으면 단계를 나눈 뒤 맞는 것을 고른다.
+    pub method: Option<Pattern>,
+    /// 새 claude 세션이 1M 토큰까지 압축하지 않고 쓰게 할지
+    pub wide: bool,
     pub when_full: WhenFull,
     pub full_percent: u64,
     /// 나눈 작업을 모두 합쳐 동시에 도는 세션 수의 상한
@@ -46,6 +56,9 @@ impl Default for Settings {
         Self {
             model: None,
             effort: None,
+            grant: Grant::Ask,
+            method: Some(Pattern::Alone),
+            wide: false,
             when_full: WhenFull::NewSession,
             full_percent: 80,
             sessions: 6,

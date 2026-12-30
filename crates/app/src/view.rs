@@ -2041,6 +2041,8 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::pick_folder))
             .on_action(cx.listener(Self::pick_model_panel))
             .on_action(cx.listener(Self::pick_branch_panel))
+            .on_action(cx.listener(Self::pick_method_panel))
+            .on_action(cx.listener(Self::pick_grant_panel))
             .on_action(cx.listener(Self::toggle_chat_wide))
             .on_action(cx.listener(Self::history_prev))
             .on_action(cx.listener(Self::history_next))

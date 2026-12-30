@@ -244,7 +244,7 @@ impl Jihwi {
             return None;
         }
         let width = f32::from(window.viewport_size().width) - SIDE - DETAIL;
-        let new = self.flows.thinking.as_ref().is_some_and(|t| t.new);
+        let new = self.flows.making() || self.flows.thinking.as_ref().is_some_and(|t| t.new);
         Some(
             div()
                 .flex_1()
@@ -260,6 +260,7 @@ impl Jihwi {
                         .flex()
                         .flex_col()
                         .children(self.render_thinking(theme, cx))
+                        .children(self.render_choices(theme, cx))
                         .when(!new, |el| el.child(self.render_middle(theme, width, cx))),
                 )
                 .child(self.render_spot(theme, cx))
@@ -420,7 +421,8 @@ impl Jihwi {
                 );
             }
             for (at, item) in self.flows.items().into_iter().enumerate() {
-                let on = at == self.flows.side && self.flows.proposal.is_none();
+                let on =
+                    at == self.flows.side && self.flows.proposal.is_none() && !self.flows.making();
                 let element = match item {
                     Item::Offer(i) => {
                         let name = self.flows.offers[i].1.flow.name.clone();
@@ -595,6 +597,7 @@ impl Jihwi {
         } else if let Some(flow) = self.flows.flow() {
             let proposal = self.flows.proposal.is_some();
             let state = match (proposal, flow.enabled) {
+                _ if self.flows.bare() => "첫 단계를 더하면 저장됨",
                 (true, _) => "저장하지 않은 제안",
                 (_, true) => "켜짐",
                 _ => "꺼짐. ⌘T로 켜야 저절로 시작함",
@@ -644,12 +647,6 @@ impl Jihwi {
                 rows.push(setting(i + 2, Spot::Trigger(i), name, value, ink));
             }
             shapes = self.drawn(flow, theme);
-        } else {
-            rows.push(head(
-                "되풀이하는 일을 워크플로우로 만드세요".into(),
-                "⌘N을 누르고 할 일을 적으면 모델이 그리고, tab을 한 번 더 누르면 직접 조립합니다. ↩는 에러 대응 예시".into(),
-                theme.muted,
-            ));
         }
         if !shapes.is_empty() {
             rows.push(self.render_shapes(&shapes, theme, width, cx));
@@ -866,6 +863,11 @@ impl Jihwi {
     /// 고른 것의 제목과 내용. 내용은 이름과 글의 짝이다.
     pub(crate) fn spot_text(&self) -> (String, Vec<(&'static str, String)>) {
         let mut more: Vec<(&'static str, String)> = Vec::new();
+        if self.flows.making() {
+            let way = self.flows.way;
+            more.push(("순서", way.guide().into()));
+            return (way.name().into(), more);
+        }
         if self.flows.history {
             let Some(run) = self.shown_flow_run() else {
                 return (String::new(), more);
@@ -1123,24 +1125,36 @@ impl Jihwi {
             return vec![hint("esc", "멈추기", Some(|| Box::new(Dismiss)))];
         }
         match self.flows.want {
-            Want::New => {
-                return vec![
-                    hint("↩", "그리기", open),
-                    hint("tab", "직접 그리기", turn),
-                    back,
+            _ if self.flows.making() => {
+                let mut hints = vec![
+                    hint("↑↓", "방법 고르기", None),
+                    hint("↩", self.flows.way.enter(), open),
                 ];
+                if self.flows.want == Want::New {
+                    hints.push(back);
+                } else {
+                    hints.push(hint("⌘⇧S", "CLI에 연결", Some(|| Box::new(Agents))));
+                    hints.push(close);
+                }
+                return hints;
             }
+            Want::New => {}
             Want::Input | Want::Again(_) => return vec![hint("↩", "시작", open), back],
             Want::Secret => return vec![hint("↩", "저장", open), back],
-            Want::Bot => return vec![hint("↩", "봇 만들기", open), back],
-            Want::Blank => {
+            Want::Bot => {
                 return vec![
-                    hint("↩", "만들기", open),
-                    hint("tab", "모델이 그리기", turn),
+                    hint("↩", "봇 만들기", open),
+                    hint("tab", "워크플로우 만들기", turn),
                     back,
                 ];
             }
-            Want::Step { .. } => return vec![hint("↩", "단계 더하기", open), back],
+            Want::Step { .. } => {
+                return vec![
+                    hint("↑↓", "종류 고르기", None),
+                    hint("↩", "단계 더하기", open),
+                    back,
+                ];
+            }
             Want::Field(_) => return vec![hint("↩", "저장", open), back],
             Want::Edit if self.flows.linking.is_some() => {
                 return vec![
@@ -1249,10 +1263,6 @@ impl Jihwi {
             }
             hints.push(hint("⌘O", "파일", Some(|| Box::new(PickFolder))));
             hints.push(hint("⌘⌫", "지우기", delete));
-        } else {
-            hints.push(hint("↩", "예시 보기", open));
-            hints.push(hint("⌘N", "새로", add));
-            hints.push(wire);
         }
         hints.push(close);
         hints

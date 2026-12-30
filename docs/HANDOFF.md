@@ -10,8 +10,9 @@
   - 사용자가 정한 것: 웹훅으로 시작한 실행의 명령은 사람이 승인하고, 하루 20번과 끝맺지 않은 실행 5개 상한을 유지한다. Orca 연동은 아직 쓰고 있어 그대로 둔다.
   - 실제 CLI로 확인한 것(2026-12-30): Claude Code와 Codex가 MCP로 워크플로우를 읽고 제안을 남겼고 원본은 바뀌지 않았다. 세 CLI의 연결·해제 명령은 임시 HOME에서 확인했다. `flow` 예제가 `curl` 웹훅 → 세 봇 조사(claude, agy) → 판정 → 수정 → QA → 자동 합치기를 74초, 5세션으로 끝냈다. 명령 하나는 사람 승인이 필요했다. 우리말로 그리기는 claude와 codex에서 한 번씩 성공했다.
   - 처음 실행에서 읽기 전용 agy 봇이 `git log`와 앞 결과 패킷을 읽지 못해 판정이 `사람`으로 끝났다. 읽기 명령 허용(`Ask::only_reads`)과 지시 원문 전달로 고쳤다.
-- 워크플로우는 로컬 `main`에 커밋했고 아직 푸시하지 않았다. 그 앞의 일은 모두 `main`에 올렸다(`f608e57` 이후 실전 검증 중 고친 `provider/command.rs` 고아 프로세스 수정, 멀티라인 한글 IME 단위 테스트, 이 문서 갱신 포함).
-- 테스트 **273개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
+- 워크플로우와 진행 표시는 `f92f1c1`까지 `main`에 푸시했다. 그 앞의 일도 모두 `main`에 올렸다(`f608e57` 이후 실전 검증 중 고친 `provider/command.rs` 고아 프로세스 수정, 멀티라인 한글 IME 단위 테스트, 이 문서 갱신 포함).
+- **마지막에 더한 것(2026-12-30):** 워크플로우 직접 조립 고르기(`flow_make.rs`), 새 작업의 처리 방식·권한과 설정의 기본값(`manner.rs`), claude 자동 압축 설정, agy 파일 수정 요청 알아보기. 권한 단계는 세 CLI로 실제 확인했다.
+- 테스트 **283개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
 - 실제 CLI 및 로컬 검증(2026-12-30)으로 확인한 것:
   - 분담(claude, codex, agy, `mixed`), 토론(세 구독) — 이전 확인
   - 작업판(codex 이전 확인 + **claude 43초/3세션, agy 49초/4세션 통과**; 두 쪽 모두 `packets/step-*.md` 파일 패킷 읽기 확인)
@@ -19,7 +20,7 @@
   - `probe`(48.1초, 활성 세션 9개·`Antigravity.app` 포함·관계 84개/전체 2092개·3개 구독 예산 수집)
   - `preview` 릴리스 측정(CPU 프레임 시간 중앙값 10.28ms, 99% 80.64ms, 최대 812.99ms — 활성 세션 9개 동시 실행 환경 기준; 한가할 때 이전 기준은 4.86ms)
   - 실제 `/Applications/Jihwi.app` 종료(`osascript -e 'tell application "Jihwi" to quit'`, 2.06초 종료) 중 `claude -p /usage`가 PPID 1로 남는 버그를 발견해 `crates/core/src/provider/command.rs`를 수정했다.
-- `/Applications/Jihwi.app`은 워크플로우 편집과 MCP까지 든 버전으로 2026-12-30에 다시 설치했다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
+- `/Applications/Jihwi.app`은 새 작업의 권한·처리 방식까지 든 버전으로 2026-12-30에 다시 설치했다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
 - GitHub Actions(`.github/workflows/test.yml`): 최근 push(`ad406ff`, `f608e57`)는 코드 오류가 아니라 `macos-26` hosted runner 용량 부족 대기 타임아웃으로 실패했다(`The job was not acquired by Runner of type hosted even after multiple attempts`).
 - 정해진 다음 단계는 없다. 아래 "남은 일"에서 사용자가 고른다.
 
@@ -65,6 +66,7 @@
 | CLI별 규격 | `crates/core/src/session/protocol.rs`의 `Driver` |
 | 모델 배치 규칙 | `crates/core/routing.toml`, `routing.rs` |
 | 세션 만들기, 지시, 끝내기, 확인창 | `crates/app/src/work.rs` |
+| 새 작업의 처리 방식과 권한 | `crates/app/src/manner.rs`. 권한이 CLI 옵션이 되는 곳은 `crates/core/src/session/mod.rs`의 `Grant` |
 | 노드에 보이는 상태 | `crates/app/src/progress.rs` |
 | 그래프, 상세 패널, 키 안내 | `crates/app/src/view.rs`. 명령과 키는 `command.rs` |
 | 워크플로우 정의, 봇, 우리말로 그리기, 스킬 글 | `crates/core/src/workflow.rs`. 일정은 `cron.rs`, 웹훅 서버는 `hook.rs`, 실행 기록은 `flowlog.rs` |
@@ -103,6 +105,7 @@ CLI를 부르는 부분을 바꿨으면 실제 CLI로 돌린다. 구독 사용�
 cargo run -p jihwi-app --example run -- <claude|codex|agy|mixed|all> <빈 폴더> [split|board|debate]
 cargo run -p jihwi-app --example pair -- <빈 폴더>
 cargo run -p jihwi-app --example flow -- <빈 폴더>
+cargo run -p jihwi-core --example grant -- <claude|codex|agy> <ask|edits|commands|full> <빈 폴더>
 cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴더>
 ```
 
@@ -156,7 +159,7 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 ### 1. 아직 확인하지 못한 것
 
 - **워크플로우를 실제 앱 창에서 쓰기.** 화면은 `preview` 그림과 키 입력 테스트로만 봤다. 마우스로 끌어 잇기와 `⌘⇧S` 연결도 앱 창에서 해 보지 않았다. agy가 MCP 도구를 실제로 부르는 것도 확인하지 못했다. 터널을 거친 진짜 Sentry·GitHub 웹훅, `⌘S`로 만든 스킬을 Claude Code에서 부르기, 하루 넘게 켜 둔 일정도 확인하지 못했다.
-- **agy가 파일을 고칠 때의 자동 허용.** agy의 수정 요청은 형식을 확인하지 못해 `자동 허용`을 켜도 사람에게 묻는다.
+- **codex의 `untrusted` 폐지.** 문서에서는 폐지됐고 app-server 0.180.0은 아직 받는다. codex를 올리면 `grant` 예제로 확인한다. 이유는 [ARCHITECTURE.md](ARCHITECTURE.md)에 있다.
 - **사용자가 직접 띄운 작업 세션이 있는 상태에서 Dock `종료` 확인.** 빈 세션 상태에서 `tell application "Jihwi" to quit` 종료(2.06초)와 경고창 단위 테스트(`quitting_warns_about_running_work`), 그리고 `provider/command.rs` 고아 프로세스 수정·`/Applications/Jihwi.app` 재설치까지는 끝났다. 실제 도는 세션이 있을 때 경고·정리까지 한 번 직접 확인하면 된다.
 - **충돌 풀기의 교차 검토 실전 확인.** 모의 테스트는 통과했다. 2026-12-30 `pair` 실행에서도 `검토를 맡길 다른 구독이 없음`으로 건너뛰었다(충돌 풀기와 재합치기는 정상 통과).
 - **Orca의 답 없는 질문(`question_status`가 `pending`).** 2026-12-30 `orca orchestration inbox --limit 500 --full --json` 기준 500건 중 `question` 6건이 모두 `answered`이고 `pending`은 0건이었다.

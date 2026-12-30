@@ -267,10 +267,21 @@ enum Sent {
     Interrupt,
 }
 
+/// ACP의 도구 요청이 고치려는 파일. 하나라도 어디인지 모르면 없다고 본다.
+fn edited(call: &Value) -> Option<Vec<String>> {
+    let places = call["locations"]
+        .as_array()
+        .filter(|_| call["kind"] == "edit")?;
+    places.iter().map(|p| text(p, "path")).collect()
+}
+
 impl Driver for Codex {
     fn open(&mut self) -> Vec<Value> {
         let (approval, sandbox) = match self.spec.read_only {
             true => ("never", "read-only"),
+            false if self.spec.unchecked() => ("never", "danger-full-access"),
+            // 문서는 `untrusted`를 폐지했다고 하지만 app-server 0.180.0은 받는다.
+            // `on-request`는 물을지를 모델이 정해서 묻지 않고 넘어가기도 한다.
             false => ("untrusted", "workspace-write"),
         };
         let mut params = json!({
@@ -643,7 +654,7 @@ impl Driver for Agy {
                     detail: clip(&detail),
                     wants: match command {
                         Some(_) => Wants::Command,
-                        None => Wants::Other,
+                        None => edited(call).map_or(Wants::Other, Wants::Edit),
                     },
                 }));
             }

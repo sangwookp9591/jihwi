@@ -256,6 +256,15 @@ fn works(
     })?;
     press(cx, Box::new(Open))?;
     shot(cx, "draft")?;
+    press(cx, Box::new(command::PickMethod))?;
+    shot(cx, "draft-method")?;
+    press(cx, Box::new(command::PickGrant))?;
+    for _ in 0..3 {
+        press(cx, Box::new(MoveDown))?;
+    }
+    shot(cx, "draft-grant")?;
+    press(cx, Box::new(Open))?;
+    shot(cx, "draft-full")?;
     press(cx, Box::new(PlanWork))?;
     shot(cx, "plan")?;
     for _ in 0..3 {
@@ -610,6 +619,37 @@ fn flows(
         journal.save_flow(&run, false, Some(at))?;
     }
     drop(journal);
+
+    // 아무것도 없는 화면에서 이름을 적고 단계를 더한다.
+    let window = show(cx, &sample(), theme)?;
+    let any = window.into();
+    window.update(cx, |view, _, cx| {
+        view.load_flows(root.join("empty"), None, cx)
+    })?;
+    let steps: [(&str, &str); 4] = [
+        ("", "flow-new"),
+        ("문서 링크 점검", "flow-first"),
+        ("깨진 링크를 찾아 고쳐", "flow-made"),
+        ("+", "flow-next"),
+    ];
+    for (text, file) in steps {
+        cx.update_window(any, |_, window, cx| match text {
+            "" => window.dispatch_action(Box::new(command::Flows), cx),
+            "+" => {
+                window.dispatch_action(Box::new(command::NewWork), cx);
+                window.dispatch_action(Box::new(MoveDown), cx);
+            }
+            _ => {}
+        })?;
+        if !matches!(text, "" | "+") {
+            window.update(cx, |view, window, cx| {
+                view.enter_flow_text(text, window, cx)
+            })?;
+        }
+        cx.run_until_parked();
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+    }
 
     let window = show(cx, &sample(), theme)?;
     let any = window.into();

@@ -20,12 +20,14 @@ use jihwi_core::{
     ledger::{self, HandoffSpec, Packet},
     metrics::{format_bytes, format_cpu, format_since},
     model::{Certainty, Fact, LinkKind},
-    plan::{Assigned, Piece},
+    plan::{Assigned, Pattern, Piece},
     planner,
     review::{self, Verdict},
     routing::Rules,
     run::Proof,
-    session::{self, Agent, Ask, Choice, Line, Provider, Record, Session, Spec, State, Update},
+    session::{
+        self, Agent, Ask, Choice, Grant, Line, Provider, Record, Session, Spec, State, Update,
+    },
     settings::{Settings, WhenFull},
     transcript::{self, Usage},
     verify,
@@ -35,10 +37,11 @@ use jihwi_core::{
 use crate::{
     command::{
         Approve, CleanUp, Connect, Delete, Deny, Dismiss, Finish, Interrupt, NewWork,
-        NextAttention, Open, PickBranch, PickFolder, PickModel, PlanWork, Quit, SwitchSession,
-        ToggleChatWide, Verify,
+        NextAttention, Open, PickBranch, PickFolder, PickGrant, PickMethod, PickModel, PlanWork,
+        Quit, SwitchSession, ToggleChatWide, Verify,
     },
     flow_edit::Act,
+    manner::method_name,
     plan::Planned,
     progress::{CheckState, Progress, RunCheck, usage_text},
     run::{End, Place, last_answer},
@@ -79,7 +82,7 @@ pub(crate) struct Work {
     /// 처음 맡은 일. 넘겨받은 세션도 그대로 물려받는다.
     task: String,
     /// 여러 세션의 작업에서 맡은 자리. 세션이 스스로 끝나면 비운다.
-    seat: Option<Place>,
+    pub(crate) seat: Option<Place>,
     /// 속한 작업의 번호. 자리를 비운 뒤에도 남아 작업을 끝맺을 때 함께 치운다.
     member: Option<String>,
     /// CLI가 마지막으로 무언가 알린 시각
@@ -143,6 +146,8 @@ pub(crate) enum DraftPanel {
     Folders,
     Models,
     Branches,
+    Methods,
+    Grants,
 }
 
 #[derive(Clone)]
@@ -153,13 +158,18 @@ pub(crate) struct Draft {
     folder: usize,
     /// 입력한 경로가 아직 없을 때 "+ 새 폴더 만들기"로 제안하는 경로
     create_path: Option<PathBuf>,
-    panel: DraftPanel,
+    pub panel: DraftPanel,
     model_pick: usize,
     /// true면 지정한 브랜치 기준 새 워크트리를 만들어 시작한다.
     use_worktree: bool,
     branches: Vec<Branch>,
     base_branch: Option<String>,
     branch_pick: usize,
+    /// 처리 방식이나 권한을 고르는 목록의 자리
+    pub option_pick: usize,
+    /// 비어 있으면 단계를 나눈 뒤 맞는 방식을 고른다.
+    pub method: Option<Pattern>,
+    pub grant: Grant,
     fetching_branches: bool,
     branches_for: Option<PathBuf>,
     /// 모델을 앱이 골랐으면 그 이유. 사람이 바꾸면 비운다.
@@ -169,6 +179,10 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
+    pub fn alone(&self) -> bool {
+        self.method == Some(Pattern::Alone)
+    }
+
     pub fn cwd(&self) -> Option<&PathBuf> {
         let index = if self.create_path.is_some() {
             self.folder.checked_sub(1)?
@@ -992,6 +1006,9 @@ impl Jihwi {
                 Mode::Draft(d) if d.panel == DraftPanel::Models => {
                     "모델·프로바이더 검색 (예: claude, opus, codex, gemini)".into()
                 }
+                Mode::Draft(d) if matches!(d.panel, DraftPanel::Methods | DraftPanel::Grants) => {
+                    "↑↓로 고르고 ↩".into()
+                }
                 Mode::Draft(d) if d.panel == DraftPanel::Branches => {
                     "로컬·원격 브랜치 검색 (예: main, origin/)".into()
                 }
@@ -1139,6 +1156,9 @@ impl Jihwi {
             branches: Vec::new(),
             base_branch: None,
             branch_pick: 0,
+            option_pick: 0,
+            method: self.works.settings.method,
+            grant: self.works.settings.grant,
             fetching_branches: false,
             branches_for: None,
             reason: None,
@@ -1166,8 +1186,13 @@ impl Jihwi {
                 ("⌘O".into(), "Finder", Some(|| Box::new(PickFolder))),
                 ("⌘M".into(), "모델", Some(|| Box::new(PickModel))),
                 ("⌘G".into(), "브랜치", Some(|| Box::new(PickBranch))),
-                ("⌘P".into(), "단계", Some(|| Box::new(PlanWork))),
-                enter("시작"),
+                ("⌘⇧M".into(), "처리 방식", Some(|| Box::new(PickMethod))),
+                ("⌘⇧P".into(), "권한", Some(|| Box::new(PickGrant))),
+                enter(match &self.works.mode {
+                    Mode::Draft(d) if d.method == Some(Pattern::Debate) => "계획 보기",
+                    Mode::Draft(d) if !d.alone() => "단계 나누기",
+                    _ => "시작",
+                }),
                 close,
             ],
             DraftPanel::Models => vec![
@@ -1186,6 +1211,9 @@ impl Jihwi {
                 enter("선택"),
                 back,
             ],
+            DraftPanel::Methods | DraftPanel::Grants => {
+                vec![arrows("↑↓", "이동"), enter("선택"), back]
+            }
         }
     }
 
@@ -1520,6 +1548,7 @@ impl Jihwi {
                 }
                 DraftPanel::Models => draft.model_pick = 0,
                 DraftPanel::Branches => draft.branch_pick = 0,
+                DraftPanel::Methods | DraftPanel::Grants => {}
             }
         }
     }
@@ -1570,6 +1599,7 @@ impl Jihwi {
                     draft.branch_pick = draft.branch_pick.saturating_add_signed(down).min(last);
                 }
             }
+            DraftPanel::Methods | DraftPanel::Grants => self.step_manner(down),
         }
     }
 
@@ -1595,6 +1625,10 @@ impl Jihwi {
             Mode::Draft(draft) => draft.panel,
             _ => return,
         };
+        if matches!(panel, DraftPanel::Methods | DraftPanel::Grants) {
+            self.choose_manner(window, cx);
+            return;
+        }
         if panel == DraftPanel::Models {
             let picked = {
                 let Mode::Draft(draft) = &self.works.mode else {
@@ -1631,6 +1665,10 @@ impl Jihwi {
             self.create_draft_folder(path, window, cx);
             return;
         }
+        if matches!(&self.works.mode, Mode::Draft(draft) if !draft.alone()) {
+            self.plan_work(&PlanWork, window, cx);
+            return;
+        }
         let (spec, auto, use_worktree, base_ref) = {
             let works = &mut self.works;
             let Mode::Draft(draft) = &works.mode else {
@@ -1652,6 +1690,8 @@ impl Jihwi {
                 resume: None,
                 prompt: draft.prompt.clone(),
                 read_only: false,
+                grant: draft.grant,
+                wide: works.settings.wide,
             };
             let auto = draft.reason.is_some() && works.settings.model.is_none();
             let base_ref = draft
@@ -1925,9 +1965,21 @@ impl Jihwi {
     /// 사람 대신 앱이 정할 수 있는 요청이면 그 답과 이유. 없으면 사람이 정한다.
     fn own_answer(&self, key: usize, ask: &Ask) -> Option<(bool, &'static str)> {
         const FITS: &str = "워크플로우에서 정한 범위라 앱이 허용함";
+        const GRANTED: &str = "고른 권한 안이라 앱이 허용함";
         let work = self.works.by_key(key)?;
-        let (seat, cwd) = (work.seat.as_ref()?, &work.record.spec.cwd);
+        let spec = &work.record.spec;
+        let cwd = &spec.cwd;
+        let granted = || {
+            let fits = ask.harmless(spec.grant.auto(), cwd);
+            fits.then_some((true, GRANTED))
+        };
+        let Some(seat) = work.seat.as_ref() else {
+            return granted();
+        };
         if !self.may_not_act(seat) {
+            if self.run_of(seat).is_some_and(|r| r.origin.is_none()) {
+                return granted();
+            }
             self.may_allow(seat, ask, cwd).then_some((true, FITS))
         } else if self.may_look(seat, ask, cwd) {
             Some((true, FITS))
@@ -2131,6 +2183,7 @@ impl Jihwi {
         let address = node.address.clone();
         let full = full_percent(self.vital(node).usage, &self.works.settings);
         let handoff = full.map(|percent| (percent, text.clone()));
+        let grant = self.works.settings.grant;
         let spec = Spec {
             provider,
             model: None,
@@ -2139,10 +2192,12 @@ impl Jihwi {
             resume: Some(id.to_owned()),
             prompt: full.map_or(text, |_| HANDOFF.to_owned()),
             read_only: false,
+            grant,
+            wide: self.works.settings.wide,
         };
         let mut detail = vec![
             "원래 터미널의 세션을 끝내고 같은 대화를 여기서 이어 갑니다.".to_owned(),
-            "이제부터 명령을 실행하기 전에 여기서 허락을 받습니다.".into(),
+            format!("권한은 설정의 ‘{}’입니다. {}.", grant.name(), grant.about()),
         ];
         if let Some(percent) = full {
             detail.push(format!(
@@ -3003,7 +3058,9 @@ impl Jihwi {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "폴더 선택".into());
-        let has_git = !draft.branches.is_empty();
+        // 여러 세션으로 나누면 단계마다 워크트리와 모델을 따로 쓴다.
+        let alone = draft.alone();
+        let has_git = alone && !draft.branches.is_empty();
         let branch_label = draft
             .base_branch
             .as_deref()
@@ -3011,6 +3068,7 @@ impl Jihwi {
             .unwrap_or("HEAD")
             .to_owned();
         let model_chip_text = match draft.unfit {
+            _ if !alone => "모델은 단계마다".to_owned(),
             true => "모델 선택 필요 ⌘M".to_owned(),
             false => {
                 let eff = effort
@@ -3102,12 +3160,29 @@ impl Jihwi {
                                 div()
                                     .max_w(px(220.0))
                                     .truncate()
-                                    .when(draft.unfit, |d| d.text_color(attention))
+                                    .when(draft.unfit && alone, |d| d.text_color(attention))
                                     .child(model_chip_text),
                             ),
+                    )
+                    .child(
+                        chip("draft-chip-method", draft.panel == DraftPanel::Methods)
+                            .aria_label("처리 방식 고르기")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_method_panel(&PickMethod, window, cx);
+                            }))
+                            .child(format!("처리: {} ⌘⇧M", method_name(draft.method))),
+                    )
+                    .child(
+                        chip("draft-chip-grant", draft.panel == DraftPanel::Grants)
+                            .aria_label("세션 권한 고르기")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_grant_panel(&PickGrant, window, cx);
+                            }))
+                            .when(draft.grant == Grant::Full, |el| el.text_color(attention))
+                            .child(format!("권한: {} ⌘⇧P", draft.grant.name())),
                     ),
             )
-            .children(draft.reason.clone().map(|reason| {
+            .children(draft.reason.clone().filter(|_| alone).map(|reason| {
                 div()
                     .flex_none()
                     .px(px(10.0))
@@ -3117,7 +3192,7 @@ impl Jihwi {
                     .truncate()
                     .child(reason)
             }))
-            .when(draft.unfit, |el| {
+            .when(draft.unfit && alone, |el| {
                 el.child(
                     div()
                         .flex_none()
@@ -3140,6 +3215,9 @@ impl Jihwi {
             .pt(px(4.0));
 
         match draft.panel {
+            DraftPanel::Methods | DraftPanel::Grants => {
+                list = list.children(self.manner_rows(draft, theme, cx));
+            }
             DraftPanel::Folders => {
                 let offset = usize::from(draft.create_path.is_some());
                 if let Some(path) = draft.create_path.clone() {
@@ -3369,18 +3447,23 @@ impl Jihwi {
         }
 
         Some(
-            popup("draft", "새 작업의 폴더와 모델", 560.0, theme)
-                .role(Role::ListBox)
-                .flex()
-                .flex_col()
-                .max_h(px(460.0))
-                .child(header)
-                .child(list)
-                .with_animation(
-                    "draft-enter",
-                    Animation::new(LEAVE).with_easing(ease_out_quint()),
-                    |el, t| el.opacity(t),
-                ),
+            popup(
+                "draft",
+                "새 작업의 폴더, 모델, 처리 방식, 권한",
+                560.0,
+                theme,
+            )
+            .role(Role::ListBox)
+            .flex()
+            .flex_col()
+            .max_h(px(460.0))
+            .child(header)
+            .child(list)
+            .with_animation(
+                "draft-enter",
+                Animation::new(LEAVE).with_easing(ease_out_quint()),
+                |el, t| el.opacity(t),
+            ),
         )
     }
 
@@ -3718,6 +3801,11 @@ impl Jihwi {
                             .child("컨텍스트")
                             .children(usage.percent().map(|p| gauge(p, 80.0, theme)))
                             .child(usage_text(usage))
+                            // 모델의 컨텍스트는 1M이지만 Claude Code가 먼저 압축한다.
+                            .when(
+                                node.agent == "claude" && usage.size == Some(400_000),
+                                |el| el.child("약 367k에서 자동 압축, 모델 한도는 1M"),
+                            )
                     }))
                     .children(self.metrics.sessions.get(&node.address).map(|m| {
                         let extra = if m.process_count > 1 {
@@ -3747,6 +3835,14 @@ impl Jihwi {
                             .as_deref()
                             .map(|cwd| small().child(div().truncate().child(shorten(cwd)))),
                     )
+                    .children(work.map(|work| {
+                        let spec = &work.record.spec;
+                        small()
+                            .child(self.manner_of(work))
+                            .when(spec.grant == Grant::Full, |el| {
+                                el.text_color(color(theme.attention))
+                            })
+                    }))
                     .children(other.map(|asked| {
                         small()
                             .text_color(color(theme.attention))

@@ -344,13 +344,13 @@ impl Workflow {
         })
     }
 
-    /// 단계를 더하고 자리를 돌려준다. `$`로 시작하면 명령, `?`로 시작하면 사람의 승인이다.
-    pub fn add(&mut self, after: Option<usize>, text: &str) -> Result<usize> {
+    /// 단계를 더하고 자리를 돌려준다. 종류를 고르지 않아도 `$`로 시작하면 명령, `?`로 시작하면 승인이다.
+    pub fn add(&mut self, after: Option<usize>, kind: Kind, text: &str) -> Result<usize> {
         let text = text.trim();
         let (kind, body) = match (text.strip_prefix('$'), text.strip_prefix('?')) {
-            (Some(command), _) => (Kind::Command, command.trim()),
-            (_, Some(ask)) => (Kind::Approval, ask.trim()),
-            _ => (Kind::Agent, text),
+            (Some(command), _) if kind != Kind::Approval => (Kind::Command, command.trim()),
+            (_, Some(ask)) if kind != Kind::Command => (Kind::Approval, ask.trim()),
+            _ => (kind, text),
         };
         ensure!(!body.is_empty(), "단계가 할 일이 없음");
         let line = body.lines().next().unwrap_or_default();

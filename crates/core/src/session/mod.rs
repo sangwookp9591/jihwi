@@ -21,6 +21,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use models::{Choice, claude_models, models};
@@ -70,6 +71,52 @@ impl Provider {
     }
 }
 
+/// 세션이 묻지 않고 할 수 있는 일의 범위
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Grant {
+    #[default]
+    Ask,
+    /// 작업 폴더 안의 파일 수정만
+    Edits,
+    /// 위험한 낱말이 없는 명령까지
+    Commands,
+    /// CLI의 승인과 샌드박스를 모두 끈다.
+    Full,
+}
+
+impl Grant {
+    pub const ALL: [Self; 4] = [Self::Ask, Self::Edits, Self::Commands, Self::Full];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "모두 묻기",
+            Self::Edits => "수정 허용",
+            Self::Commands => "명령까지 허용",
+            Self::Full => "모두 허용",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Ask => "파일 수정과 명령을 하나씩 허락합니다",
+            Self::Edits => "작업 폴더 안의 파일 수정은 묻지 않습니다",
+            Self::Commands => "위험한 낱말이 없는 명령도 묻지 않습니다",
+            Self::Full => "승인과 샌드박스를 끕니다. 삭제와 푸시도 묻지 않습니다",
+        }
+    }
+
+    /// 앱이 대신 받아 줄 범위. `Full`에서도 CLI가 굳이 묻는 것은 위험한 낱말이 있으면 사람에게 넘긴다.
+    pub fn auto(self) -> crate::run::Auto {
+        use crate::run::Auto;
+        match self {
+            Self::Ask => Auto::Ask,
+            Self::Edits => Auto::Edits,
+            Self::Commands | Self::Full => Auto::Commands,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub provider: Provider,
@@ -84,9 +131,17 @@ pub struct Spec {
     /// 파일을 읽기만 하는 세션인지. Codex는 셸로 읽으므로 승인을 묻는 대신 샌드박스로 쓰기를 막는다.
     /// claude와 agy는 읽기를 묻지 않아 그대로 두고, 쓰려는 요청은 화면이 거부한다.
     pub read_only: bool,
+    pub grant: Grant,
+    /// claude가 40만이 아니라 1M 토큰까지 압축하지 않고 쓰게 할지
+    pub wide: bool,
 }
 
 impl Spec {
+    /// 승인을 모두 끄고 띄울지. 읽기만 하는 세션은 늘 막아 둔다.
+    pub(crate) fn unchecked(&self) -> bool {
+        self.grant == Grant::Full && !self.read_only
+    }
+
     pub fn label(&self) -> String {
         let line = self.prompt.trim().lines().next().unwrap_or_default();
         line.chars().take(60).collect()
@@ -101,14 +156,21 @@ impl Spec {
                 // `stdio`를 지정해야 승인 요청이 거부되지 않고 이쪽으로 온다.
                 command.args(["--permission-prompts", "host"]);
                 command.args(["--permission-prompt-tool", "stdio"]);
-                // 사용자의 기본값이 무승인이어도 여기서는 묻게 한다.
-                command.args(["--permission-mode", "manual"]);
+                if self.unchecked() {
+                    command.arg("--dangerously-skip-permissions");
+                } else {
+                    // 사용자의 기본값이 무승인이어도 여기서는 묻게 한다.
+                    command.args(["--permission-mode", "manual"]);
+                }
                 // 선택지 질문은 아직 그릴 수 없으므로 글로 묻게 한다.
                 command.args(["--disallowedTools", "AskUserQuestion"]);
                 match &self.resume {
                     Some(id) => command.args(["--resume", id]),
                     None => command.args(["--name", &self.label()]),
                 };
+                if self.wide {
+                    command.args(["--autocompact", "1M"]);
+                }
                 if let Some(model) = &self.model {
                     command.args(["--model", model]);
                 }
@@ -121,6 +183,9 @@ impl Spec {
             }
             Provider::Agy => {
                 command.arg("acp");
+                if self.unchecked() {
+                    command.arg("--dangerously-skip-permissions");
+                }
             }
         }
         command.current_dir(&self.cwd);
@@ -651,4 +716,38 @@ pub fn folders(query: &str, known: &[PathBuf], home: &Path) -> Vec<PathBuf> {
     children.sort();
     found.extend(children);
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_full_grant_turns_the_checks_off() {
+        let skips = |provider, grant, read_only| {
+            let spec = Spec {
+                provider,
+                model: None,
+                effort: None,
+                cwd: std::env::temp_dir(),
+                resume: None,
+                prompt: String::new(),
+                read_only,
+                grant,
+                wide: false,
+            };
+            let command = spec.command();
+            let mut args = command.get_args();
+            args.any(|a| a == "--dangerously-skip-permissions")
+        };
+        for provider in [Provider::Claude, Provider::Agy] {
+            for grant in Grant::ALL {
+                assert_eq!(skips(provider, grant, false), grant == Grant::Full);
+                assert!(
+                    !skips(provider, grant, true),
+                    "읽기만 하는 세션은 막아 둔다"
+                );
+            }
+        }
+    }
 }

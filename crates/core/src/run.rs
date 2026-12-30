@@ -19,7 +19,7 @@ use crate::{
     plan::{Assigned, DEBATERS, Flow, Kind, Pattern, Plan, Step},
     review::{self, Verdict},
     routing::{BUSY_PROVIDER_THRESHOLD, Duty, Need, ResourceContext, Rules, Topic},
-    session::{Choice, Provider, answers_as},
+    session::{Choice, Grant, Provider, answers_as},
     verify::Outcome,
     worktree::{Clash, Ground, Repo, Sealed},
 };
@@ -353,6 +353,9 @@ pub struct Run {
     pub clash: Option<Clash>,
     #[serde(default)]
     pub origin: Option<Origin>,
+    /// 세션에 줄 권한. 워크플로우는 `origin`의 범위를 따른다.
+    #[serde(default)]
+    pub grant: Grant,
     #[serde(skip)]
     proofs: Vec<Proof>,
 }
@@ -377,6 +380,7 @@ impl Run {
             accepted: Vec::new(),
             clash: None,
             origin: None,
+            grant: Grant::default(),
             proofs: Vec::new(),
         }
     }

@@ -30,6 +30,7 @@ use jihwi_core::{
 use crate::{
     command::{Flows as OpenFlows, Skill},
     flow_edit::Act,
+    flow_make::{Way, kind_placeholder},
     notify::Told,
     plan::{turn_effort, turn_model},
     progress::short_model,
@@ -79,7 +80,7 @@ pub(crate) enum Want {
     /// 고른 것을 고칠 말
     #[default]
     Edit,
-    /// 새 워크플로우의 설명
+    /// 새 워크플로우의 이름이나 설명
     New,
     /// 시작할 때 넘길 글
     Input,
@@ -89,12 +90,19 @@ pub(crate) enum Want {
     Bot,
     /// 지난 실행을 이 단계부터 다시
     Again(usize),
-    /// 모델 없이 만들 워크플로우의 이름과 첫 단계
-    Blank,
     /// 더할 단계. `root`면 앞 단계 없이 둔다.
-    Step { root: bool },
+    Step { root: bool, kind: Kind },
     /// 고른 단계의 칸에 넣을 글
     Field(Field),
+}
+
+impl Want {
+    pub fn first_step() -> Self {
+        Self::Step {
+            root: true,
+            kind: Kind::Agent,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +148,7 @@ pub(crate) struct Flows {
     pub ready: bool,
     draft: DraftTask,
     pub want: Want,
+    pub way: Way,
     pub history: bool,
     pub side: usize,
     pub spot: Option<usize>,
@@ -180,6 +189,7 @@ impl Default for Flows {
             ready: false,
             draft: Arc::new(workflow::draft),
             want: Want::Edit,
+            way: Way::default(),
             history: false,
             side: 0,
             spot: None,
@@ -871,7 +881,12 @@ impl Jihwi {
         }
         self.detail = Detail::Closed;
         self.works.mode = Mode::Flows;
-        self.flows.want = Want::Edit;
+        self.flows.want = if self.flows.bare() {
+            Want::first_step()
+        } else {
+            Want::Edit
+        };
+        self.flows.way = Way::default();
         self.reload_flows();
         self.load_entries();
         self.clear_input(window, cx);
@@ -925,10 +940,11 @@ impl Jihwi {
     }
 
     pub(crate) fn step_flows(&mut self, down: isize, right: isize, cx: &mut Context<Self>) {
-        if matches!(
-            self.flows.want,
-            Want::Field(_) | Want::Step { .. } | Want::Blank
-        ) {
+        if self.flows.turn_choice(down, false) {
+            cx.notify();
+            return;
+        }
+        if matches!(self.flows.want, Want::Field(_)) {
             return;
         }
         if self.flows.field.is_some() {
@@ -985,13 +1001,16 @@ impl Jihwi {
         self.flows.linking = None;
         if matches!(
             self.flows.want,
-            Want::Field(_) | Want::Step { .. } | Want::Blank
+            Want::Field(_) | Want::Step { .. } | Want::New
         ) {
             self.flows.want = Want::Edit;
         }
     }
 
     pub(crate) fn pick_spot(&mut self, spot: Spot, cx: &mut Context<Self>) {
+        if self.flows.bare() {
+            return;
+        }
         // 이을 곳을 고르는 중이면 누른 단계에 잇는다.
         let linking = self.flows.linking.is_some() && matches!(spot, Spot::Node(_));
         if !linking {
@@ -1005,12 +1024,13 @@ impl Jihwi {
     }
 
     pub(crate) fn turn_history(&mut self, window: &Window, cx: &mut Context<Self>) {
-        // 새로 만들 때는 모델이 그리는 것과 직접 그리는 것을 오간다.
-        if let Want::New | Want::Blank = self.flows.want {
-            self.flows.want = match self.flows.want {
-                Want::New => Want::Blank,
-                _ => Want::New,
-            };
+        if self.flows.turn_choice(1, true) {
+            cx.notify();
+            return;
+        }
+        // 봇만 남았을 때도 워크플로우를 만들 수 있게 한다.
+        if self.flows.want == Want::Bot {
+            self.flows.want = Want::New;
             cx.notify();
             return;
         }
@@ -1042,6 +1062,10 @@ impl Jihwi {
         }
         if self.flows.thinking.is_some() {
             self.stop_drafting();
+        } else if self.flows.bare() {
+            // 첫 단계를 더하기 전에는 이름을 다시 짓는다.
+            self.flows.proposal = None;
+            self.flows.want = Want::New;
         } else if self.flows.want != Want::Edit {
             self.flows.want = Want::Edit;
         } else if self.flows.linking.take().is_some() || self.flows.field.take().is_some() {
@@ -1083,8 +1107,8 @@ impl Jihwi {
             "모델이 그리는 중. esc로 멈출 수 있음"
         );
         match self.flows.want {
-            Want::New if text.is_empty() => {}
-            Want::New => self.draft_flow(text, true, cx)?,
+            _ if self.flows.making() => self.make_flow(text, cx)?,
+            Want::New => {}
             Want::Input => {
                 let id = self.flows.flow_id()?;
                 anyhow::ensure!(!self.flow_busy(&id), "앞의 실행이 아직 도는 중");
@@ -1116,10 +1140,8 @@ impl Jihwi {
                 self.run_again(part, cx)?;
                 self.show_newest();
             }
-            Want::Blank if text.is_empty() => {}
-            Want::Blank => self.add_blank(text)?,
             Want::Step { .. } if text.is_empty() => {}
-            Want::Step { root } => self.add_step(text, root)?,
+            Want::Step { root, kind } => self.add_step(kind, text, root)?,
             Want::Field(field) => self.write_field(field, text)?,
             Want::Edit if self.flows.linking.is_some() => {
                 anyhow::ensure!(
@@ -1209,8 +1231,6 @@ impl Jihwi {
             Some(Spot::Node(_)) | None => {
                 if self.flows.flow().is_some() {
                     self.flows.want = Want::Input;
-                } else if self.flows.list.is_empty() {
-                    self.offer_example()?;
                 }
                 Ok(())
             }
@@ -1360,18 +1380,12 @@ impl Jihwi {
         folder.or_else(std::env::home_dir).unwrap_or_default()
     }
 
-    fn offer_example(&mut self) -> Result<()> {
-        let folder = self.flow_folder();
-        let key = folder.to_string_lossy().into_owned();
-        let check = self.works.settings.folder_checks.get(&key);
-        let mut made = workflow::example(folder, check.map(String::as_str).unwrap_or_default());
-        made.bots
-            .retain(|b| !self.flows.bots.iter().any(|old| old.id == b.id));
-        self.flows.proposal = Some(made);
-        Ok(())
-    }
-
-    fn draft_flow(&mut self, text: &str, new: bool, cx: &mut Context<Self>) -> Result<()> {
+    pub(crate) fn draft_flow(
+        &mut self,
+        text: &str,
+        new: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let need = Need {
             duty: Duty::T2Judge,
             topics: Default::default(),
@@ -1494,7 +1508,7 @@ impl Jihwi {
         cx.notify();
     }
 
-    fn keep_proposal(&mut self) -> Result<()> {
+    pub(crate) fn keep_proposal(&mut self) -> Result<()> {
         let Some(made) = &self.flows.proposal else {
             return Ok(());
         };
@@ -1550,6 +1564,7 @@ impl Jihwi {
             Some(Item::Bot(_)) => Want::Bot,
             _ => Want::New,
         };
+        self.flows.way = Way::default();
         self.flows.history = false;
         self.clear_input(window, cx);
         cx.notify();
@@ -1742,15 +1757,13 @@ impl Jihwi {
             return "모델이 그리는 동안에는 적을 수 없음".into();
         }
         match self.flows.want {
-            Want::New => "되풀이할 일을 적으면 모델이 그립니다. tab을 누르면 직접 그리기".into(),
+            _ if self.flows.making() => self.flows.way.placeholder().into(),
+            Want::New => String::new(),
             Want::Input => match self.flows.flow().map(|f| f.input.trim()) {
                 Some(input) if !input.is_empty() => format!("{input}. 비워도 ↩로 시작"),
                 _ => "시작할 때 넘길 글. 비워도 ↩로 시작".into(),
             },
-            Want::Blank => "`<이름>: <첫 단계가 할 일>`. tab을 누르면 모델이 그립니다".into(),
-            Want::Step { .. } => {
-                "할 일을 적으세요. `$ cargo test`는 명령, `? 배포할까요`는 사람의 승인".into()
-            }
+            Want::Step { kind, .. } => kind_placeholder(kind).into(),
             Want::Field(field) => {
                 format!("{}. 비우고 ↩를 누르면 지움", field.name(self.picked_kind()))
             }
@@ -1785,9 +1798,6 @@ impl Jihwi {
             }
             Want::Edit if self.flows.history => "실행 기록. tab으로 흐름 보기".into(),
             Want::Edit if self.flows.bot().is_some() => "새 역할을 적고 ↩".into(),
-            Want::Edit if self.flows.flow().is_none() => {
-                "되풀이할 일을 적으세요. 비우고 ↩를 누르면 에러 대응 예시".into()
-            }
             Want::Edit => "고칠 것을 적으세요. 발동은 `+매주 월 9:00`, `+웹훅 sentry`처럼".into(),
         }
     }

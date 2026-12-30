@@ -522,6 +522,7 @@ impl Jihwi {
             return;
         };
         let (mut plan, root) = (planned.plan.clone(), planned.cwd.clone());
+        let grant = planned.draft.grant;
         plan.assign_others(
             &self.works.rules,
             &self.usable_models(),
@@ -554,6 +555,7 @@ impl Jihwi {
                         .any(|r| r.repo.as_ref().is_some_and(|old| old.top == new.top))
                 });
                 let mut run = Run::new(id.clone(), plan, root, repo);
+                run.grant = grant;
                 if shared {
                     let note = "같은 저장소의 다른 작업이 바꾼 것은 합칠 때까지 보이지 않음";
                     run.note = Some(match run.note.take() {
@@ -708,6 +710,7 @@ impl Jihwi {
             run.root.clone(),
             run.plan.task.clone(),
         );
+        let grant = run.grant;
         let place = |seat, who| Place {
             run: id.clone(),
             seat,
@@ -800,6 +803,8 @@ impl Jihwi {
                     resume: None,
                     prompt,
                     read_only: self.may_not_act(&place(seat, who)),
+                    grant,
+                    wide: self.works.settings.wide,
                 };
                 if let Some((key, _)) = self.open_session(spec, false, cx) {
                     self.works.seat(key, place(seat, who));

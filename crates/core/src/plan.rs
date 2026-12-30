@@ -150,6 +150,16 @@ impl Pattern {
             Self::Debate => "토론",
         }
     }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Alone => "세션 하나가 처음부터 끝까지 합니다",
+            Self::Sequence => "단계를 나눠 앞이 끝나면 다음을 합니다",
+            Self::Split => "서로 독립인 단계를 여러 세션이 동시에 합니다",
+            Self::Board => "독립인 단계가 많을 때 몇 세션이 하나씩 가져갑니다",
+            Self::Debate => "세 세션이 따로 답하고 서로 검토합니다. 파일은 고치지 않습니다",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +335,32 @@ impl Plan {
             options.extend([Pattern::Split, Pattern::Board]);
         }
         options
+    }
+
+    /// 사람이 먼저 고른 방식을 쓴다. 나눈 단계에 맞지 않으면 그대로 두고 false
+    pub fn prefer(&mut self, pattern: Pattern) -> bool {
+        if !self.options().contains(&pattern) {
+            return false;
+        }
+        self.chosen = true;
+        self.apply(pattern, "직접 고름".into());
+        true
+    }
+
+    /// 나누지 않고 세 세션에 같은 일을 묻는 계획
+    pub fn debate(task: &str, need: &Need) -> Result<Self> {
+        let line = task.lines().next().unwrap_or_default();
+        Self::new(
+            task,
+            vec![Piece {
+                title: line.chars().take(40).collect(),
+                task: task.to_owned(),
+                duty: Some(need.duty),
+                topics: need.topics.clone(),
+                compare: true,
+                ..Piece::default()
+            }],
+        )
     }
 
     pub fn turn_pattern(&mut self, by: isize) {

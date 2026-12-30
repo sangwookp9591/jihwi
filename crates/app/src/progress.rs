@@ -298,7 +298,7 @@ pub fn usage_text(usage: Usage) -> String {
     match usage.size {
         Some(size) => {
             let note = if usage.assumed {
-                ", 한도는 기본값"
+                ", 기본값으로 추정"
             } else {
                 ""
             };

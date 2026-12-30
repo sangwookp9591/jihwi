@@ -1,10 +1,12 @@
 mod bot;
 pub mod command;
 mod flow_edit;
+mod flow_make;
 mod flow_view;
 pub mod flows;
 pub mod icons;
 pub mod input;
+mod manner;
 mod notify;
 pub mod plan;
 mod processes;

@@ -36,6 +36,8 @@ fn quitting_leaves_nothing_behind() {
         resume: None,
         prompt: "가".into(),
         read_only: false,
+        grant: Default::default(),
+        wide: false,
     };
     let mut command = Command::new("/bin/sh");
     command.args(["-c", &stubborn("session")]);

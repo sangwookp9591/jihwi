@@ -6,7 +6,7 @@ use std::{
 };
 
 use jihwi_core::session::{
-    Agent, Ask, Line, Provider, Record, Session, Spec, State, Update, Wants, folders,
+    Agent, Ask, Grant, Line, Provider, Record, Session, Spec, State, Update, Wants, folders,
     protocol::{Driver, driver},
     risk,
 };
@@ -21,6 +21,8 @@ fn spec(provider: Provider) -> Spec {
         cwd: std::env::temp_dir(),
         prompt: "파일을 만들어줘".into(),
         read_only: false,
+        grant: Grant::Ask,
+        wide: false,
     }
 }
 
@@ -233,6 +235,27 @@ fn agy_does_not_run_with_another_model() {
     assert!(
         d.prompt("그래도 해줘").is_empty(),
         "기본 모델로 보내지 않는다"
+    );
+}
+
+#[test]
+fn agy_edits_name_their_files() {
+    let wants = |call: Value| {
+        let request = json!({"id": "1", "method": "session/request_permission", "params": {
+            "toolCall": call, "options": []}});
+        only_ask(updates(&mut *agy(), request)).wants
+    };
+    let edit = |locations: Value| {
+        json!({"name": "write_file", "kind": "edit", "title": "File a.txt",
+            "locations": locations, "rawInput": {"Path": "/w/a.txt"}})
+    };
+    let files = json!([{"path": "/w/a.txt"}]);
+    assert_eq!(wants(edit(files)), Wants::Edit(vec!["/w/a.txt".into()]));
+    // 어느 파일인지 모르면 사람이 정한다.
+    assert_eq!(wants(edit(json!([{}]))), Wants::Other);
+    assert_eq!(
+        wants(json!({"name": "write_file", "kind": "edit"})),
+        Wants::Other
     );
 }
 
@@ -532,4 +555,27 @@ fn read_only_codex_reads_without_asking() {
     let start = driver(&reader).open().pop().unwrap();
     assert_eq!(start["params"]["sandbox"], "read-only");
     assert_eq!(start["params"]["approvalPolicy"], "never");
+}
+
+#[test]
+fn codex_drops_its_sandbox_only_for_a_full_grant() {
+    let opened = |grant, read_only| {
+        let spec = Spec {
+            grant,
+            read_only,
+            ..spec(Provider::Codex)
+        };
+        let start = driver(&spec).open().pop().unwrap();
+        let word = |key: &str| start["params"][key].as_str().unwrap().to_owned();
+        (word("approvalPolicy"), word("sandbox"))
+    };
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    for grant in [Grant::Ask, Grant::Edits, Grant::Commands] {
+        assert_eq!(opened(grant, false), pair("untrusted", "workspace-write"));
+    }
+    assert_eq!(
+        opened(Grant::Full, false),
+        pair("never", "danger-full-access")
+    );
+    assert_eq!(opened(Grant::Full, true), pair("never", "read-only"));
 }

@@ -16,11 +16,11 @@ use jihwi_core::{
     control::Job,
     hook::Delivery,
     model::{Certainty, Fact, LinkKind},
-    plan::{Pattern, Piece, Plan},
+    plan::{Kind, Pattern, Piece, Plan},
     review::Verdict,
     routing::Duty,
     run::{Phase, Run},
-    session::{Agent, Ask, Choice, Line, Provider, Spec, Update, Wants},
+    session::{Agent, Ask, Choice, Grant, Line, Provider, Spec, Update, Wants},
     transcript::{Usage, Vital},
     verify::Outcome,
     workflow::{Bot, Library, Workflow, example},
@@ -253,6 +253,54 @@ async fn unmatched_text_becomes_new_work(cx: &mut TestAppContext) {
         },
     );
     assert_eq!(app.selected(), "claude:new");
+}
+
+#[gpui::test]
+async fn new_work_takes_a_grant_and_the_app_answers_within_it(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.keys("cmd-n");
+    app.text("가");
+    // 권한 목록에서 두 칸 아래는 "명령까지 허용"이다.
+    app.keys("enter cmd-shift-p down down enter enter");
+    let spec = app.log.lock().unwrap().specs[0].clone();
+    assert_eq!(spec.grant, Grant::Commands);
+    let ask = |id: &str, wants, risk: Option<&str>| {
+        Update::Ask(Ask {
+            id: id.into(),
+            title: "Bash".into(),
+            detail: "cargo test".into(),
+            risk: risk.map(Into::into),
+            wants,
+        })
+    };
+    app.event(0, ask("run", Wants::Command, None));
+    app.event(0, ask("push", Wants::Command, Some("push")));
+    let outside = Wants::Edit(vec!["/etc/hosts".into()]);
+    app.event(0, ask("outside", outside, None));
+    assert_eq!(app.calls(), ["0 answer run true"]);
+}
+
+#[gpui::test]
+async fn settings_decide_how_new_work_starts(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    // 모델, effort, 처리 방식, 권한 순서다. 권한은 왼쪽으로 한 번이면 "모두 허용"이다.
+    app.keys("cmd-, down down left down left escape");
+    let chosen = app
+        .view
+        .read_with(&app.cx, |v, _| (v.settings().method, v.settings().grant));
+    assert_eq!(chosen, (Some(Pattern::Debate), Grant::Full));
+    app.keys("cmd-n");
+    app.text("어느 쪽이 나을까");
+    app.keys("enter enter");
+    assert_eq!(app.purpose(), Purpose::Plan);
+    assert_eq!(app.plan().pattern, Pattern::Debate);
+    assert!(
+        app.log.lock().unwrap().splits.is_empty(),
+        "토론은 나누지 않는다"
+    );
+    app.keys("escape cmd-shift-m up up up up up enter enter");
+    let spec = app.log.lock().unwrap().specs[0].clone();
+    assert_eq!(spec.grant, Grant::Full);
 }
 
 #[gpui::test]
@@ -683,7 +731,7 @@ async fn settings_can_keep_the_full_session(cx: &mut TestAppContext) {
     let mut app = App::open(cx).await;
     app.keys("cmd-,");
     assert_eq!(app.purpose(), Purpose::Settings);
-    app.keys("down down right escape");
+    app.keys("down down down down right escape");
     let old = app.begin("작업", "claude:old");
     app.event(old, usage(95));
     app.event(old, Update::Idle);
@@ -707,7 +755,7 @@ async fn default_model_and_disconnect_apply_to_new_work(cx: &mut TestAppContext)
     app.view.read_with(&app.cx, |v, _| {
         assert!(v.node("codex:ext").is_some());
     });
-    app.keys("escape escape cmd-, down down down down down down right");
+    app.keys("escape escape cmd-, down down down down down down down down down right");
     app.view.read_with(&app.cx, |v, _| {
         assert!(v.node("codex:ext").is_none(), "해제한 구독의 세션은 숨긴다");
     });
@@ -932,7 +980,7 @@ async fn cleanup_hides_sessions_inside_another_app(cx: &mut TestAppContext) {
     assert_eq!(app.jobs(), [end]);
     // 설정에서 다시 보이게 한다.
     app.keys("cmd-,");
-    app.keys("down down down down down down down down right");
+    app.keys("down down down down down down down down down down down right");
     assert!(app.hidden().is_empty());
 }
 
@@ -1367,7 +1415,7 @@ async fn broken_settings_file_is_kept(cx: &mut TestAppContext) {
             .update(&mut app.cx, |v, _| v.load_settings(file.clone()));
         assert!(app.warning().contains("기본값"));
         assert_eq!(read("settings.json"), broken, "바꾸기 전에는 그대로다");
-        app.keys("cmd-, down down right");
+        app.keys("cmd-, down down down down right");
         assert_eq!(read(kept), broken);
         assert!(app.warning().contains(kept), "{}", app.warning());
         assert!(read("settings.json").contains("full_percent"));
@@ -1488,7 +1536,7 @@ impl App {
 
     /// 설정 화면에서 동시 세션 상한을 바꾼다.
     fn turn_sessions(&mut self, keys: &str) {
-        self.keys("cmd-, down down down down");
+        self.keys("cmd-, down down down down down down down");
         self.keys(keys);
         self.keys("escape");
     }
@@ -2876,7 +2924,7 @@ async fn a_flow_is_made_changed_and_removed_in_the_app(cx: &mut TestAppContext) 
     let flows = |app: &App| app.view.read_with(&app.cx, |v, _| v.workflows().to_vec());
     app.keys("cmd-r");
     assert_eq!(app.purpose(), Purpose::Flows);
-    app.keys("enter");
+    app.keys("down down enter");
     assert!(flows(&app).is_empty(), "저장하기 전에는 제안이다");
     app.keys("enter");
     assert_eq!(flows(&app).len(), 1);
@@ -2925,12 +2973,12 @@ async fn a_described_flow_is_drawn_and_kept_only_after_enter(cx: &mut TestAppCon
             Ok(made)
         }));
     });
-    app.keys("cmd-r cmd-n");
+    app.keys("cmd-r cmd-n down");
     app.text("링크 고치기");
     app.keys("enter");
     app.keys("escape");
     assert!(app.view.read_with(&app.cx, |v, _| v.workflows().is_empty()));
-    app.keys("cmd-n");
+    app.keys("cmd-n tab");
     app.text("링크 고치기");
     app.keys("enter");
     app.keys("enter");
@@ -2955,11 +3003,11 @@ async fn drawing_is_told_when_the_person_is_elsewhere(cx: &mut TestAppContext) {
         }));
     });
     app.cx.update(|window, _| window.activate_window());
-    app.keys("cmd-r cmd-n");
+    app.keys("cmd-r cmd-n down");
     app.text("링크 고치기");
     app.keys("enter");
     assert!(app.cx.shown_system_notifications().is_empty(), "보고 있음");
-    app.keys("escape cmd-n");
+    app.keys("escape cmd-n down");
     app.text("실패");
     app.cx.deactivate_window();
     app.keys("enter");
@@ -3010,17 +3058,28 @@ async fn a_flow_is_drawn_by_hand_without_a_model(cx: &mut TestAppContext) {
     let mut app = App::open(cx).await;
     app.load_flows(&repo, &[]);
     let flow = |app: &App| app.view.read_with(&app.cx, |v, _| v.workflows()[0].clone());
-    app.keys("cmd-r cmd-n tab");
-    app.text("링크 점검: 깨진 링크를 찾아");
+    let none = |app: &App| app.view.read_with(&app.cx, |v, _| v.workflows().is_empty());
+    // 빈 화면에서 이름만 적으면 조립을 시작한다.
+    app.keys("cmd-r enter");
+    assert!(app.warning().contains("이름"), "{}", app.warning());
+    app.text("링크 점금");
+    app.keys("enter escape");
+    app.text("링크 점검");
+    app.keys("enter");
+    assert!(none(&app), "단계가 없으면 저장하지 않는다");
+    app.text("깨진 링크를 찾아");
     app.keys("enter");
     assert_eq!(
         (flow(&app).name.as_str(), flow(&app).enabled),
         ("링크 점검", false)
     );
-    // 고른 단계 다음에 명령을 더한다.
+    app.keys("cmd-z");
+    assert_eq!(flow(&app).steps.len(), 1, "첫 단계는 되돌리지 않는다");
+    // 고른 단계 다음에 명령을 더한다. 글을 적은 뒤에도 종류를 바꿀 수 있다.
     app.keys("cmd-n");
-    app.text("$ cargo test");
-    app.keys("enter");
+    app.text("cargo test");
+    app.keys("down enter");
+    assert_eq!(flow(&app).steps[1].kind, Kind::Command);
     assert_eq!(flow(&app).steps[1].command, "cargo test");
     assert_eq!(flow(&app).steps[1].after, ["step-1"]);
     // 명령을 고친다. 칸은 제목, 종류, 명령 순서다.
@@ -3048,6 +3107,31 @@ async fn a_flow_is_drawn_by_hand_without_a_model(cx: &mut TestAppContext) {
     assert!(app.warning().contains("서로를"), "{}", app.warning());
     app.keys("escape");
     assert_eq!(app.started(), 0);
+}
+
+#[gpui::test]
+async fn an_example_can_be_opened_again_beside_the_first(cx: &mut TestAppContext) {
+    let repo = Repo::new("flow-examples");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    app.keys("cmd-r down down enter enter");
+    app.keys("cmd-n down down enter enter");
+    let ids: Vec<String> = app.view.read_with(&app.cx, |v, _| {
+        v.workflows().iter().map(|f| f.id.clone()).collect()
+    });
+    assert_eq!(ids.len(), 2, "{}", app.warning());
+    assert_ne!(ids[0], ids[1]);
+    // 승인 단계를 고르고 앞 단계 없이 더한다.
+    app.keys("cmd-n");
+    app.text("새 일");
+    app.keys("enter down down");
+    app.text("시작할까요?");
+    app.keys("enter");
+    let kinds: Vec<Kind> = app.view.read_with(&app.cx, |v, _| {
+        let made = v.workflows().iter().find(|f| f.name == "새 일").unwrap();
+        made.steps.iter().map(|s| s.kind).collect()
+    });
+    assert_eq!(kinds, [Kind::Approval]);
 }
 
 #[gpui::test]

@@ -35,6 +35,8 @@ commands! {
     PickFolder "cmd-o" "폴더·파일 열기" Jihwi::can_pick_path;
     PickModel "cmd-m" "모델 검색" Jihwi::in_draft;
     PickBranch "cmd-g" "브랜치·워크트리" Jihwi::in_draft;
+    PickMethod "cmd-shift-m" "처리 방식" Jihwi::in_draft;
+    PickGrant "cmd-shift-p" "세션 권한" Jihwi::in_draft;
     ToggleChatWide "cmd-shift-f" "채팅 넓게 보기" Jihwi::can_toggle_chat_wide;
     HistoryPrev "alt-up" "이전 보낸 메시지" Jihwi::can_browse_history;
     HistoryNext "alt-down" "다음 보낸 메시지" Jihwi::can_browse_history;

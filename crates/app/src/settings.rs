@@ -9,12 +9,13 @@ use gpui::{
 use jihwi_core::{
     budget::BudgetState,
     routing::{Need, ResourceContext, Route, Rules},
-    session::{Choice, Provider},
+    session::{Choice, Grant, Provider},
     settings::{Settings, WhenFull},
 };
 
 use crate::{
     command::OpenSettings,
+    manner::{METHODS, method_about, method_name},
     theme::{Theme, Tone, color, tone},
     view::{Jihwi, LEAVE, popup, row},
     work::Mode,
@@ -27,18 +28,24 @@ const MAX_SESSIONS: usize = 12;
 enum Item {
     Model,
     Effort,
+    Method,
+    Grant,
     WhenFull,
     Limit,
+    Wide,
     Sessions,
     Provider(Provider),
     Hidden,
 }
 
-const ITEMS: [Item; 9] = [
+const ITEMS: [Item; 12] = [
     Item::Model,
     Item::Effort,
+    Item::Method,
+    Item::Grant,
     Item::WhenFull,
     Item::Limit,
+    Item::Wide,
     Item::Sessions,
     Item::Provider(Provider::Claude),
     Item::Provider(Provider::Codex),
@@ -225,6 +232,14 @@ impl Jihwi {
                 let next = turn(now, by, choice.efforts.len());
                 settings.effort = choice.efforts.get(next).cloned();
             }
+            Item::Method => {
+                let at = METHODS.iter().position(|m| *m == settings.method);
+                settings.method = METHODS[turn(at.unwrap_or(0), by, METHODS.len())];
+            }
+            Item::Grant => {
+                let at = Grant::ALL.iter().position(|g| *g == settings.grant);
+                settings.grant = Grant::ALL[turn(at.unwrap_or(0), by, Grant::ALL.len())];
+            }
             Item::WhenFull => {
                 settings.when_full = match settings.when_full {
                     WhenFull::NewSession => WhenFull::KeepGoing,
@@ -235,6 +250,7 @@ impl Jihwi {
                 let at = LIMITS.iter().position(|l| *l == settings.full_percent);
                 settings.full_percent = LIMITS[turn(at.unwrap_or(3), by, LIMITS.len())];
             }
+            Item::Wide => settings.wide = !settings.wide,
             Item::Sessions => {
                 let now = settings.sessions.clamp(1, MAX_SESSIONS);
                 settings.sessions = turn(now - 1, by, MAX_SESSIONS) + 1;
@@ -309,6 +325,18 @@ impl Jihwi {
                         None => "자동".into(),
                     },
                 ),
+                Item::Method => (
+                    "기본 처리 방식".into(),
+                    format!(
+                        "{}. {}",
+                        method_name(settings.method),
+                        method_about(settings.method)
+                    ),
+                ),
+                Item::Grant => (
+                    "기본 권한".into(),
+                    format!("{}. {}", settings.grant.name(), settings.grant.about()),
+                ),
                 Item::WhenFull => (
                     "컨텍스트가 차면".into(),
                     match settings.when_full {
@@ -320,6 +348,14 @@ impl Jihwi {
                 Item::Limit => (
                     "찼다고 보는 기준".into(),
                     format!("{}%", settings.full_percent),
+                ),
+                Item::Wide => (
+                    "claude 자동 압축".into(),
+                    match settings.wide {
+                        true => "약 967k에서. 긴 대화를 그대로 두고 한도를 더 빨리 씀",
+                        false => "Claude Code 기본값. 1M 모델은 약 367k에서",
+                    }
+                    .into(),
                 ),
                 Item::Sessions => (
                     "동시 세션 상한".into(),
@@ -351,12 +387,27 @@ impl Jihwi {
                     this.step_settings(0, 1, cx);
                 }))
                 .child(div().w(px(130.0)).flex_none().text_color(muted).child(name))
-                .child(div().flex_1().min_w_0().truncate().child(value))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(
+                            *item == Item::Grant && settings.grant == Grant::Full,
+                            |el| el.text_color(color(theme.attention)),
+                        )
+                        .child(value),
+                )
         });
         let note = match ITEMS[at] {
             Item::Model | Item::Effort => "새 작업을 시작할 때 바꿀 수 있습니다.",
+            Item::Method => "새 작업마다 ⌘⇧M으로 바꿀 수 있습니다.",
+            Item::Grant => "새로 띄우는 세션부터 씁니다. 새 작업마다 ⌘⇧P로 바꿀 수 있습니다.",
             Item::WhenFull => "다음 메시지를 보낼 때 넘깁니다. 옛 대화 기록은 남습니다.",
             Item::Limit => "컨텍스트가 이만큼 차면 위의 방법을 씁니다.",
+            Item::Wide => {
+                "여기서 새로 띄우는 claude 세션부터 씁니다. 밖에서 띄운 세션은 그대로입니다."
+            }
             Item::Sessions => "나눈 작업을 모두 합친 수입니다. 하나씩 띄운 세션은 세지 않습니다.",
             Item::Provider(_) => {
                 "해제하면 Jihwi가 이 구독을 읽거나 쓰지 않습니다. CLI 로그인은 그대로입니다."
@@ -364,7 +415,7 @@ impl Jihwi {
             Item::Hidden => "다시 일을 시작한 세션은 저절로 나타납니다.",
         };
         Some(
-            popup("settings", "설정", 520.0, theme)
+            popup("settings", "설정", 600.0, theme)
                 .role(Role::ListBox)
                 .child(
                     row(theme, false)

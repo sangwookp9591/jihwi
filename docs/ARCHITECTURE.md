@@ -39,12 +39,16 @@ crate는 둘이다. `jihwi-core`는 GPUI를 모르므로 화면 없이 테스트
 | 남은 한도 | `claude -p "/usage"` (모델 호출 없음) | `app-server`의 `account/rateLimits/read` | `agy usage --json` |
 | 모델 목록 | 별칭과 정식 ID | `app-server`의 `model/list` | `agy models` |
 | 실행과 지시 | `claude -p`, 입출력 모두 `stream-json` | `app-server`의 `thread/start`, `turn/start`, `turn/steer` | `agy acp`의 `session/new`, `session/prompt` |
-| 승인 요청 받기 | `--permission-prompts host --permission-prompt-tool stdio` | `approvalPolicy: untrusted`와 `item/*/requestApproval` | `session/request_permission` |
+| 승인 요청 받기 | `--permission-prompts host --permission-prompt-tool stdio` | `approvalPolicy: untrusted`(아래 주의)와 `item/*/requestApproval` | `session/request_permission` |
 | 중단 | control 요청 `interrupt` | `turn/interrupt` | `session/cancel` |
 | 컨텍스트 | 차례가 끝나면 `get_context_usage`(`detail: summary`) | `thread/tokenUsage/updated` | `usage_update` |
 | 기록에서 읽는 값 | 세션 JSONL의 `usage`, `model`, `effort` | rollout의 `token_count`, `turn_context`와 `state_5.sqlite` | `brain/<ID>`의 `transcript.jsonl` |
 | 이어받기 | `--resume <ID>` | `thread/resume` | `session/resume` |
 | 기록 지우기 | 명령이 없어 기록 파일을 휴지통으로 이동 | `codex delete --force <ID>` | `agy conversations clean --yes <ID>`. 산출물 폴더는 남음 |
+
+주의: Codex 공식 문서는 `untrusted`를 폐지했다고 적지만 app-server 0.180.0은 받고 매번 묻는다. 대신 권하는 `on-request`와 `read-only`는 물을지를 모델이 정해, 실제로 묻지 않고 끝난 적이 있다. codex를 올린 뒤에는 `grant` 예제로 다시 확인한다.
+
+Claude의 1M 모델은 Claude Code 기본값에서 40만 토큰 창(약 367k에서 압축)을 쓴다. 설정의 `wide`를 켜면 `--autocompact 1M`을 넘긴다.
 
 표의 내용은 모두 실제로 시험했다. `--permission-prompt-tool`의 `stdio` 값은 공식 문서에 설명이 없지만, 빼면 승인 요청이 오지 않고 바로 거부된다. CLI를 업데이트하면 `live` 예제로 다시 확인한다.
 

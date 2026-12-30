@@ -34,19 +34,25 @@ fn keys(flow: &Workflow) -> Vec<&str> {
 
 fn flow() -> Workflow {
     let mut flow = Workflow::blank("check", "/tmp".into());
-    flow.add(None, "고장을 찾아").unwrap();
-    flow.add(Some(0), "$ cargo test").unwrap();
-    flow.add(Some(1), "? 배포할까요").unwrap();
+    flow.add(None, Kind::Agent, "고장을 찾아").unwrap();
+    flow.add(Some(0), Kind::Agent, "$ cargo test").unwrap();
+    flow.add(Some(1), Kind::Agent, "? 배포할까요").unwrap();
     flow
 }
 
 #[test]
 fn steps_are_added_linked_and_kept_in_order() {
     let mut flow = flow();
+    // 고른 종류의 표시를 또 적어도 한 번만 뗀다.
+    let mut chosen = flow.clone();
+    let at = chosen.add(None, Kind::Command, "$ ls").unwrap();
+    assert_eq!(chosen.steps[at].command, "ls");
+    let at = chosen.add(None, Kind::Approval, "끝낼까요").unwrap();
+    assert_eq!(chosen.steps[at].kind, Kind::Approval);
     let kinds: Vec<Kind> = flow.steps.iter().map(|n| n.kind).collect();
     assert_eq!(kinds, [Kind::Agent, Kind::Command, Kind::Approval]);
     assert_eq!(flow.steps[1].command, "cargo test");
-    let late = flow.add(None, "기록을 읽어").unwrap();
+    let late = flow.add(None, Kind::Agent, "기록을 읽어").unwrap();
     assert_eq!((late, keys(&flow)[3]), (3, "step-4"));
     assert!(flow.link(3, 0).unwrap());
     assert_eq!(keys(&flow), ["step-4", "step-1", "step-2", "step-3"]);
