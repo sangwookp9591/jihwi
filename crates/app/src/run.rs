@@ -435,7 +435,12 @@ impl Jihwi {
         if !notes.is_empty() {
             self.works.warning = Some(notes.join(". "));
         }
-        self.runs.list = runs.into_iter().map(Live::new).collect();
+        // 세션이 남아 있을 수 있으면 `load_sessions`가 확인한 뒤에 정한다.
+        let runs = runs.into_iter();
+        self.runs.list = match self.stay {
+            Some(_) => runs.map(Live::new).collect(),
+            None => runs.map(|r| Live::new(r.restore())).collect(),
+        };
         self.runs.shown = None;
         self.runs.refresh_ledger_file();
     }
@@ -1058,6 +1063,27 @@ impl Jihwi {
             self.halt(&id);
             self.start_waiting(cx);
         }
+    }
+
+    /// 다시 붙은 세션의 자리를 보고 작업을 하던 곳부터 잇는다. 이을 수 없는 작업은 사람을 기다린다.
+    pub(crate) fn recover_runs(&mut self) -> Vec<(String, Vec<Action>)> {
+        let mut found = Vec::new();
+        for live in std::mem::take(&mut self.runs.list) {
+            let id = live.run.id.clone();
+            let alive = |seat, who| {
+                let run = id.clone();
+                self.works.seated(&Place { run, seat, who }).is_some()
+            };
+            let (run, actions) = live.run.recover(alive);
+            let halted = run.halted;
+            self.runs.list.push(Live::new(run));
+            if halted {
+                self.close_seats(&id);
+            }
+            self.save_run(&id);
+            found.push((id, actions));
+        }
+        found
     }
 
     pub(crate) fn halt_all(&mut self) {

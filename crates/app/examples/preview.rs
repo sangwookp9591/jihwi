@@ -135,7 +135,7 @@ fn show(
     facts: &[Fact],
     theme: Theme,
 ) -> anyhow::Result<WindowHandle<Jihwi>> {
-    let window = cx.open_window(size(px(1180.0), px(720.0)), |window, cx| {
+    let window = cx.open_window(size(px(1320.0), px(820.0)), |window, cx| {
         cx.new(|cx| {
             let mut view = Jihwi::new(window, cx);
             view.theme = Some(theme);
@@ -353,6 +353,9 @@ fn works(
         sink(Update::Idle);
     }
     shot(cx, "answered")?;
+    press(cx, Box::new(command::PickGrant))?;
+    shot(cx, "tune")?;
+    press(cx, Box::new(Dismiss))?;
     press(cx, Box::new(Verify))?;
     window.update(cx, |view, window, cx| {
         view.type_text("cargo test -p refund", window, cx)
@@ -807,35 +810,57 @@ fn main() -> anyhow::Result<()> {
         cx.set_reduce_motion(true);
     });
 
-    // `preview <폴더> flows`는 워크플로우 화면만 찍는다.
-    let only_flows = std::env::args().nth(2).as_deref() == Some("flows");
+    // `preview <폴더> <부분> [dark|light]`은 그 부분만 찍는다. 부분끼리 동시에 돌릴 수 있다.
+    let part = std::env::args().nth(2);
+    let only = std::env::args().nth(3);
+    let wants = |name: &str| part.as_deref().is_none_or(|p| p == name);
     for (name, theme) in [("dark", DARK), ("light", LIGHT)] {
-        if only_flows {
-            flows(&mut cx, theme, &out, name)?;
+        if only.as_deref().is_some_and(|o| o != name) {
             continue;
         }
-        let window = show(&mut cx, &sample(), theme)?.into();
-        cx.capture_screenshot(window)?
-            .save(out.join(format!("{name}-graph.png")))?;
-        cx.update_window(window, |_, window, cx| {
-            window.dispatch_action(Box::new(MoveRight), cx);
-            window.dispatch_action(Box::new(MoveRight), cx);
-            window.dispatch_action(Box::new(Open), cx);
-        })?;
-        cx.run_until_parked();
-        cx.capture_screenshot(window)?
-            .save(out.join(format!("{name}-detail.png")))?;
-        cx.update_window(window, |_, window, cx| {
-            window.dispatch_action(Box::new(ShowCommands), cx)
-        })?;
-        cx.run_until_parked();
-        cx.capture_screenshot(window)?
-            .save(out.join(format!("{name}-commands.png")))?;
-        works(&mut cx, theme, &out, name)?;
-        trust(&mut cx, theme, &out, name)?;
-        flows(&mut cx, theme, &out, name)?;
+        if wants("graph") {
+            // 세션이 하나도 없는 첫 화면과 구독 설정
+            let window = show(&mut cx, &[], theme)?.into();
+            cx.capture_screenshot(window)?
+                .save(out.join(format!("{name}-empty.png")))?;
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_action(Box::new(command::OpenSettings), cx);
+                for _ in 0..8 {
+                    window.dispatch_action(Box::new(command::MoveDown), cx);
+                }
+            })?;
+            cx.run_until_parked();
+            cx.capture_screenshot(window)?
+                .save(out.join(format!("{name}-providers.png")))?;
+            let window = show(&mut cx, &sample(), theme)?.into();
+            cx.capture_screenshot(window)?
+                .save(out.join(format!("{name}-graph.png")))?;
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_action(Box::new(MoveRight), cx);
+                window.dispatch_action(Box::new(MoveRight), cx);
+                window.dispatch_action(Box::new(Open), cx);
+            })?;
+            cx.run_until_parked();
+            cx.capture_screenshot(window)?
+                .save(out.join(format!("{name}-detail.png")))?;
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_action(Box::new(ShowCommands), cx)
+            })?;
+            cx.run_until_parked();
+            cx.capture_screenshot(window)?
+                .save(out.join(format!("{name}-commands.png")))?;
+        }
+        if wants("works") {
+            works(&mut cx, theme, &out, name)?;
+        }
+        if wants("trust") {
+            trust(&mut cx, theme, &out, name)?;
+        }
+        if wants("flows") {
+            flows(&mut cx, theme, &out, name)?;
+        }
     }
-    if only_flows {
+    if !wants("frames") {
         return Ok(());
     }
 

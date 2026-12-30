@@ -1513,8 +1513,65 @@ impl Run {
         changed
     }
 
+    /// 앱이 꺼진 동안에도 세션이 살아 있었으면 하던 곳부터 잇는다. 앱이 뒤에서 하던 일은 다시 한다.
+    /// 일하던 세션이 하나라도 없으면 `restore`처럼 사람을 기다린다.
+    pub fn recover(mut self, alive: impl Fn(usize, usize) -> bool) -> (Self, Vec<Action>) {
+        let lost = |p: &Part| {
+            let seat = p.seat.unwrap_or_default();
+            p.phase == Phase::Running
+                && match &p.talk {
+                    None => !alive(seat, 0),
+                    Some(talk) if talk.round > ROUNDS => !alive(seat, 0),
+                    Some(talk) => (0..DEBATERS).any(|who| {
+                        !talk.left[who] && talk.said[who].is_none() && !alive(seat, who)
+                    }),
+                }
+        };
+        if self.halted || self.parts.iter().any(lost) {
+            return (self.restore(), Vec::new());
+        }
+        for (at, seat) in self.seats.iter_mut().enumerate() {
+            if !alive(at, 0) {
+                seat.live = None;
+            }
+        }
+        let mut actions = Vec::new();
+        for part in 0..self.parts.len() {
+            match self.parts[part].phase {
+                Phase::Preparing => {
+                    self.parts[part].phase = Phase::Waiting;
+                    self.parts[part].turn += 1;
+                    if let Some(seat) = self.parts[part].seat {
+                        self.seats[seat].busy = None;
+                    }
+                }
+                // 배포처럼 두 번 하면 안 되는 명령일 수 있다.
+                Phase::Checking if self.plan.steps[part].flow.kind == Kind::Command => {
+                    let reason = "명령을 실행하는 중에 앱이 꺼져 끝났는지 알 수 없음";
+                    actions.extend(self.hold(part, reason.into()));
+                }
+                Phase::Checking => {
+                    let command = self.plan.steps[part].check.clone();
+                    actions.extend(command.map(|command| Action::Check {
+                        part,
+                        seat: self.parts[part].seat.unwrap_or_default(),
+                        command,
+                        cwd: self.parts[part].cwd.clone(),
+                    }));
+                }
+                // 이미 커밋했으면 같은 커밋이 나온다.
+                Phase::Sealing | Phase::Reviewing => {
+                    self.parts[part].turn += 1;
+                    actions.extend(self.seal(part));
+                }
+                _ => {}
+            }
+        }
+        (self, actions)
+    }
+
     /// 앱이 꺼졌다 켜지면 돌던 세션은 없다. 사람이 이어 하기를 고를 때까지 기다린다.
-    fn restore(mut self) -> Self {
+    pub fn restore(mut self) -> Self {
         if self.active() {
             self.halt();
         }
@@ -1903,13 +1960,14 @@ impl Journal {
     }
 
     /// 끝맺지 않은 작업. 먼저 시작한 것부터이고, 해석하지 못한 것은 수만 센다.
+    /// 저장된 그대로다. 쓰기 전에 `recover`나 `restore`를 거친다.
     pub fn open_runs(&self) -> Result<(Vec<Run>, usize)> {
         let mut query = self.db.prepare("SELECT state FROM runs ORDER BY rowid")?;
         let states = query.query_map([], |r| r.get::<_, String>(0))?;
         let (mut runs, mut broken) = (Vec::new(), 0);
         for state in states {
             match serde_json::from_str::<Run>(&state?) {
-                Ok(run) => runs.push(run.restore()),
+                Ok(run) => runs.push(run),
                 Err(_) => broken += 1,
             }
         }

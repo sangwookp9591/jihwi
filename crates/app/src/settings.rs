@@ -14,10 +14,11 @@ use jihwi_core::{
 };
 
 use crate::{
-    command::OpenSettings,
+    command::{Dismiss, OpenSettings},
+    frame::{COLUMN, Icon, card, entry},
     manner::{METHODS, method_about, method_name},
     theme::{Theme, Tone, color, tone},
-    view::{Jihwi, LEAVE, popup, row},
+    view::{Jihwi, LEAVE},
     work::Mode,
 };
 
@@ -52,6 +53,52 @@ const ITEMS: [Item; 12] = [
     Item::Provider(Provider::Agy),
     Item::Hidden,
 ];
+
+/// 왼쪽 메뉴의 묶음과 그 첫 항목
+const PARTS: [(&str, &str, Icon, usize); 5] = [
+    (
+        "새 작업",
+        "새 작업을 열었을 때 골라져 있는 값입니다.",
+        Icon::New,
+        0,
+    ),
+    (
+        "대화 길이",
+        "대화가 길어졌을 때 어떻게 할지 정합니다.",
+        Icon::Chat,
+        4,
+    ),
+    (
+        "동시 실행",
+        "나눈 작업이 한꺼번에 쓰는 세션 수입니다.",
+        Icon::Layers,
+        7,
+    ),
+    (
+        "구독",
+        "읽고 쓸 CLI를 고릅니다. 로그인은 각 CLI가 맡습니다.",
+        Icon::Plug,
+        8,
+    ),
+    ("화면", "보이는 세션을 정합니다.", Icon::Eye, 11),
+];
+
+fn part_of(at: usize) -> usize {
+    PARTS.iter().rposition(|p| p.3 <= at).unwrap_or(0)
+}
+
+fn switch(on: bool, theme: Theme) -> impl IntoElement {
+    div()
+        .flex_none()
+        .w(px(34.0))
+        .h(px(20.0))
+        .p(px(2.0))
+        .rounded_full()
+        .flex()
+        .bg(color(if on { theme.accent } else { theme.line }))
+        .when(on, |el| el.justify_end())
+        .child(div().size(px(16.0)).rounded_full().bg(gpui::white()))
+}
 
 fn turn(at: usize, by: isize, count: usize) -> usize {
     (at as isize + by).rem_euclid(count.max(1) as isize) as usize
@@ -302,7 +349,11 @@ impl Jihwi {
         };
         let settings = &self.works.settings;
         let muted = color(theme.muted);
-        let rows = ITEMS.iter().enumerate().map(|(i, item)| {
+        let part = part_of(at);
+        let (title, about, _, first) = PARTS[part];
+        let end = PARTS.get(part + 1).map_or(ITEMS.len(), |p| p.3);
+        let rows = ITEMS[first..end].iter().enumerate().map(|(i, item)| {
+            let i = first + i;
             let (name, value) = match item {
                 Item::Model => (
                     "기본 모델".to_owned(),
@@ -378,57 +429,218 @@ impl Jihwi {
                     },
                 ),
             };
-            row(theme, i == at)
+            let on = match item {
+                Item::Wide => Some(settings.wide),
+                Item::Provider(provider) => Some(settings.connected(*provider)),
+                _ => None,
+            };
+            let turns = !matches!(item, Item::Hidden) && on.is_none();
+            let brand = match item {
+                Item::Provider(provider) => Some(self.render_icon(provider.name(), 24.0, theme)),
+                _ => None,
+            };
+            let note = note_of(*item);
+            let step = |id: &'static str, label: &'static str, sign: &'static str, by: isize| {
+                div()
+                    .id((id, i))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .flex_none()
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .text_color(muted)
+                    .hover(|el| el.bg(color(theme.selection)).text_color(color(theme.text)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.works.mode = Mode::Settings(i);
+                        this.step_settings(0, by, cx);
+                    }))
+                    .child(sign)
+            };
+            let control = match on {
+                Some(on) => switch(on, theme).into_any_element(),
+                None if turns => div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .max_w(px(330.0))
+                    .h(px(30.0))
+                    .px(px(3.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(color(theme.border))
+                    .bg(color(theme.background))
+                    .child(step("setting-back", "이전 값", "‹", -1))
+                    .child(
+                        div()
+                            .min_w(px(60.0))
+                            .px(px(4.0))
+                            .truncate()
+                            .text_center()
+                            .when(
+                                *item == Item::Grant && settings.grant == Grant::Full,
+                                |el| el.text_color(color(theme.attention)),
+                            )
+                            .child(value.split(". ").next().unwrap_or_default().to_owned()),
+                    )
+                    .child(step("setting-next", "다음 값", "›", 1))
+                    .into_any_element(),
+                None => div()
+                    .text_color(muted)
+                    .child(value.clone())
+                    .into_any_element(),
+            };
+            let more = value.split_once(". ").map(|(_, more)| more.to_owned());
+            let more = more.or_else(|| on.is_some().then(|| value.clone()));
+            div()
                 .id(("setting", i))
+                .debug_selector(|| format!("setting-{i}"))
                 .role(Role::ListBoxOption)
                 .aria_label(gpui::SharedString::from(format!("{name}, {value}")))
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .px(px(18.0))
+                .py(px(14.0))
+                .when(i == first, |el| el.rounded_t(px(11.0)))
+                .when(i + 1 == end, |el| el.rounded_b(px(11.0)))
+                .when(i > first, |el| {
+                    el.border_t_1().border_color(color(theme.border))
+                })
+                .when(i == at, |el| el.bg(color(theme.selection).opacity(0.55)))
+                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.works.mode = Mode::Settings(i);
-                    this.step_settings(0, 1, cx);
+                    // 스위치는 줄 어디를 눌러도 바뀐다.
+                    this.step_settings(0, isize::from(!turns), cx);
                 }))
-                .child(div().w(px(130.0)).flex_none().text_color(muted).child(name))
+                .children(brand)
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .when(
-                            *item == Item::Grant && settings.grant == Grant::Full,
-                            |el| el.text_color(color(theme.attention)),
-                        )
-                        .child(value),
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                        .children(more.into_iter().chain([note.to_owned()]).map(|text| {
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .text_color(muted)
+                                .child(text)
+                        })),
                 )
+                .child(control)
         });
-        let note = match ITEMS[at] {
-            Item::Model | Item::Effort => "새 작업을 시작할 때 바꿀 수 있습니다.",
-            Item::Method => "새 작업마다 ⌘⇧M으로 바꿀 수 있습니다.",
-            Item::Grant => "새로 띄우는 세션부터 씁니다. 새 작업마다 ⌘⇧P로 바꿀 수 있습니다.",
-            Item::WhenFull => "다음 메시지를 보낼 때 넘깁니다. 옛 대화 기록은 남습니다.",
-            Item::Limit => "컨텍스트가 이만큼 차면 위의 방법을 씁니다.",
-            Item::Wide => {
-                "여기서 새로 띄우는 claude 세션부터 씁니다. 밖에서 띄운 세션은 그대로입니다."
-            }
-            Item::Sessions => "나눈 작업을 모두 합친 수입니다. 하나씩 띄운 세션은 세지 않습니다.",
-            Item::Provider(_) => {
-                "해제하면 Jihwi가 이 구독을 읽거나 쓰지 않습니다. CLI 로그인은 그대로입니다."
-            }
-            Item::Hidden => "다시 일을 시작한 세션은 저절로 나타납니다.",
-        };
         Some(
-            popup("settings", "설정", 600.0, theme)
+            div()
+                .id("settings")
                 .role(Role::ListBox)
+                .aria_label("설정")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(32.0))
+                .py(px(32.0))
+                .text_size(px(13.0))
+                .line_height(px(19.0))
                 .child(
-                    row(theme, false)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("설정"),
+                    div()
+                        .w_full()
+                        .max_w(px(COLUMN))
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(18.0))
+                                .line_height(px(26.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(title),
+                        )
+                        .child(div().mt(px(2.0)).text_color(muted).child(about))
+                        .child(card(theme).mt(px(18.0)).overflow_hidden().children(rows))
+                        .children(self.works.warning.clone().map(|text| {
+                            div()
+                                .mt(px(12.0))
+                                .text_color(color(theme.attention))
+                                .child(text)
+                        }))
+                        .child(
+                            div()
+                                .mt(px(14.0))
+                                .text_size(px(12.0))
+                                .text_color(muted)
+                                .child("↑↓ 항목   ←→ 바꾸기   esc 닫기. 바꾸면 바로 저장됩니다."),
+                        ),
                 )
-                .children(rows)
-                .child(row(theme, false).text_color(muted).child(note))
                 .with_animation(
                     "settings-enter",
                     Animation::new(LEAVE).with_easing(ease_out_quint()),
                     |el, t| el.opacity(t),
                 ),
         )
+    }
+
+    pub(crate) fn settings_place(&self, at: usize) -> &'static str {
+        PARTS[part_of(at)].0
+    }
+
+    pub(crate) fn render_settings_menu(
+        &self,
+        at: usize,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let back = entry("settings-back", Icon::Close, "설정 닫기", false, theme)
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(Dismiss), cx))
+            .child(div().flex_1().child("설정 닫기"))
+            .child(div().text_size(px(11.0)).child("esc"));
+        div()
+            .px(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .child(back)
+            .child(
+                div()
+                    .px(px(10.0))
+                    .pt(px(16.0))
+                    .pb(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(color(theme.muted))
+                    .child("설정"),
+            )
+            .children(
+                PARTS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, _, shape, first))| {
+                        entry(("settings-part", i), *shape, name, part_of(at) == i, theme)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.works.mode = Mode::Settings(*first);
+                                cx.notify();
+                            }))
+                            .child(*name)
+                    }),
+            )
+    }
+}
+
+fn note_of(item: Item) -> &'static str {
+    match item {
+        Item::Model | Item::Effort => "새 작업을 시작할 때 바꿀 수 있습니다.",
+        Item::Method => "새 작업마다 ⌘⇧M으로 바꿀 수 있습니다.",
+        Item::Grant => "새로 띄우는 세션부터 씁니다. 새 작업마다 ⌘⇧P로 바꿀 수 있습니다.",
+        Item::WhenFull => "다음 메시지를 보낼 때 넘깁니다. 옛 대화 기록은 남습니다.",
+        Item::Limit => "컨텍스트가 이만큼 차면 위의 방법을 씁니다.",
+        Item::Wide => "여기서 새로 띄우는 claude 세션부터 씁니다. 밖에서 띄운 세션은 그대로입니다.",
+        Item::Sessions => "나눈 작업을 모두 합친 수입니다. 하나씩 띄운 세션은 세지 않습니다.",
+        Item::Provider(_) => {
+            "해제하면 Jihwi가 이 구독을 읽거나 쓰지 않습니다. CLI 로그인은 그대로입니다."
+        }
+        Item::Hidden => "다시 일을 시작한 세션은 저절로 나타납니다.",
     }
 }

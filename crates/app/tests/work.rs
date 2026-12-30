@@ -9,18 +9,20 @@ use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use jihwi_app::{
     command,
     progress::Progress,
+    stay::Stay,
     view::Jihwi,
     work::{Purpose, Sink},
 };
 use jihwi_core::{
     control::Job,
     hook::Delivery,
+    host::{Found, Kept},
     model::{Certainty, Fact, LinkKind},
     plan::{Kind, Pattern, Piece, Plan},
     review::Verdict,
     routing::Duty,
     run::{Phase, Run},
-    session::{Agent, Ask, Choice, Grant, Line, Provider, Spec, Update, Wants},
+    session::{Agent, Ask, Choice, Grant, Line, Provider, Record, Spec, State, Update, Wants},
     transcript::{Usage, Vital},
     verify::Outcome,
     workflow::{Bot, Library, Workflow, example},
@@ -148,6 +150,14 @@ impl App {
 
     fn keys(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
+        self.cx.run_until_parked();
+    }
+
+    /// 화면에 그려진 자리를 찾아 누른다.
+    fn click(&mut self, name: &'static str) {
+        let bounds = self.cx.debug_bounds(name).expect(name);
+        self.cx
+            .simulate_click(bounds.center(), Modifiers::default());
         self.cx.run_until_parked();
     }
 
@@ -488,15 +498,18 @@ async fn quitting_warns_about_running_work(cx: &mut TestAppContext) {
 async fn mouse_reaches_every_command(cx: &mut TestAppContext) {
     let mut app = App::open(cx).await;
     // 첫 노드 위를 오른쪽 클릭하면 그 세션의 명령 목록이 뜬다.
-    let node = gpui::point(gpui::px(60.0), gpui::px(84.0));
+    let node = gpui::point(gpui::px(316.0), gpui::px(90.0));
     app.cx
         .simulate_mouse_down(node, MouseButton::Right, Modifiers::default());
     app.cx.run_until_parked();
     assert_eq!(app.purpose(), Purpose::Command);
     app.text("세션 끝내기");
     let size = app.cx.update(|window, _| window.viewport_size());
-    // 목록은 입력줄 바로 위에 있다.
-    let row = gpui::point(gpui::px(60.0), size.height - gpui::px(100.0));
+    // 목록은 입력 카드 바로 위 가운데에 있다.
+    let row = gpui::point(
+        size.width / 2.0 + gpui::px(100.0),
+        size.height - gpui::px(130.0),
+    );
     app.cx.simulate_click(row, Modifiers::default());
     app.cx.run_until_parked();
     assert_eq!(app.purpose(), Purpose::Confirm);
@@ -3171,4 +3184,255 @@ async fn a_proposal_from_outside_waits_for_a_person(cx: &mut TestAppContext) {
     app.keys("up up cmd-backspace");
     assert!(library.proposals().0.is_empty());
     assert_eq!(library.flows().0.len(), 1);
+}
+
+/// 앱이 꺼지기 전에 적어 둔 세션
+fn kept(address: &str, host: Option<&str>, working: bool) -> Kept {
+    let spec = Spec {
+        provider: Provider::Claude,
+        model: Some("sonnet".into()),
+        effort: Some("medium".into()),
+        cwd: std::env::temp_dir(),
+        resume: None,
+        prompt: "처음 할 일".into(),
+        read_only: false,
+        grant: Grant::Edits,
+        wide: false,
+    };
+    Kept {
+        host: host.map(Into::into),
+        address: address.into(),
+        task: spec.prompt.clone(),
+        spec,
+        model: None,
+        auto: false,
+        working,
+        cut: false,
+        interrupted: false,
+        waiting: Vec::new(),
+        handoff: None,
+        seat: None,
+        member: None,
+        links: Vec::new(),
+    }
+}
+
+type Saved = Arc<Mutex<Vec<Kept>>>;
+
+impl App {
+    fn restart_with(&mut self, kept: Vec<Kept>, found: impl Fn(&str) -> Found + 'static) -> Saved {
+        let saved = Saved::default();
+        let save = saved.clone();
+        self.view.update(&mut self.cx, |view, cx| {
+            view.use_stay(Stay::new(
+                kept,
+                Box::new(move |id, _| found(id)),
+                Box::new(move |kept| {
+                    *save.lock().unwrap() = kept.to_vec();
+                    Ok(())
+                }),
+            ));
+            view.load_sessions(cx);
+        });
+        self.cx.run_until_parked();
+        saved
+    }
+
+    fn select(&mut self, text: &str) {
+        self.text(text);
+        self.keys("enter");
+    }
+}
+
+#[gpui::test]
+async fn a_cut_session_comes_back_and_goes_on(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let list = vec![kept("claude:a", None, true), kept("claude:b", None, false)];
+    let saved = app.restart_with(list, |_| Found::Gone);
+    assert!(app.warning().contains("1개"), "{}", app.warning());
+    assert_eq!(saved.lock().unwrap().len(), 2, "한 번 더 꺼져도 남는다");
+    app.select("처음");
+    assert_eq!(app.selected(), "claude:a");
+    assert_eq!(app.chat(), [Line::You("claude:a의 지난 질문".into())]);
+    assert!(
+        app.log.lock().unwrap().specs.is_empty(),
+        "사람이 고르기 전에는 띄우지 않는다"
+    );
+    app.keys("enter");
+    let spec = app.log.lock().unwrap().specs[0].clone();
+    assert_eq!(spec.resume.as_deref(), Some("a"));
+    assert_eq!(
+        (spec.model.as_deref(), spec.grant),
+        (Some("sonnet"), Grant::Edits)
+    );
+    assert!(spec.prompt.contains("멈춘 곳부터"));
+    assert_eq!(app.progress("claude:a"), Progress::Working);
+}
+
+#[gpui::test]
+async fn a_living_session_is_joined_without_asking(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let log = app.log.clone();
+    let old = kept("claude:a", Some("h"), true);
+    let spec = old.spec.clone();
+    app.restart_with(vec![old], move |id| {
+        assert_eq!(id, "h");
+        let mut base = Record::new(spec.clone(), "claude:a".into());
+        base.state = State::Working;
+        let missed = [Update::Text("그사이 끝냄".into()), Update::Idle];
+        let back = serde_json::json!({"base": base, "missed": missed});
+        Found::Live(
+            Box::new(Mock(0, log.clone())),
+            serde_json::from_value(back).unwrap(),
+        )
+    });
+    assert_eq!(app.progress("claude:a"), Progress::Answered);
+    app.select("처음");
+    assert!(app.chat().contains(&Line::Agent("그사이 끝냄".into())));
+    app.text("다음");
+    app.keys("enter");
+    assert_eq!(app.calls(), ["0 send 다음"], "같은 프로세스에 이어 보낸다");
+}
+
+#[gpui::test]
+async fn grant_and_model_change_in_an_open_session(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let session = app.begin("가", "claude:a");
+    let ask = |id: &str| {
+        Update::Ask(Ask {
+            id: id.into(),
+            title: "Bash".into(),
+            detail: "cargo test".into(),
+            risk: None,
+            wants: Wants::Command,
+        })
+    };
+    app.event(session, ask("one"));
+    // 모두 묻기에서 두 칸 옆은 명령까지 허용이다. 기다리던 요청도 그 권한으로 답한다.
+    app.keys("cmd-shift-p right right enter");
+    assert_eq!(app.calls(), ["0 answer one true"]);
+    app.event(session, ask("two"));
+    assert_eq!(app.calls(), ["0 answer two true"]);
+
+    // 일하는 동안 바꾼 모델은 차례가 끝나야 쓴다.
+    app.keys("cmd-m right enter");
+    assert!(app.calls().is_empty() && app.warning().contains("끝나면"));
+    app.event(session, Update::Idle);
+    assert_eq!(app.calls(), ["0 close"]);
+    app.event(session, Update::Exited(None));
+    assert_eq!(
+        app.progress("claude:a"),
+        Progress::Answered,
+        "바꾸느라 끝낸 것은 실패가 아니다"
+    );
+    app.text("계속");
+    app.keys("enter");
+    let log = app.log.lock().unwrap();
+    let (first, next) = (&log.specs[0], &log.specs[1]);
+    assert_eq!(
+        (next.resume.as_deref(), next.prompt.as_str()),
+        (Some("a"), "계속")
+    );
+    assert_ne!(first.model, next.model);
+    assert_eq!(next.grant, Grant::Commands);
+}
+
+#[gpui::test]
+async fn a_run_goes_on_after_a_restart(cx: &mut TestAppContext) {
+    let repo = Repo::new("survive");
+    let mut app = App::open(cx).await;
+    let saved = app.restart_with(Vec::new(), |_| Found::Gone);
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[1], "b")]);
+    let cwd = app.log.lock().unwrap().specs[0].cwd.clone();
+    std::fs::write(cwd.join("a.txt"), "a").unwrap();
+    let mut list = saved.lock().unwrap().clone();
+    assert_eq!(list.len(), 0, "ID를 모르고 앱 밖에도 없으면 이을 수 없다");
+    app.event(
+        0,
+        Update::Started {
+            address: "claude:a".into(),
+            model: None,
+        },
+    );
+    app.event(0, Update::Working);
+    app.view
+        .update(&mut app.cx, |v, cx| v.set_facts(Vec::new(), cx));
+    list.clone_from(&saved.lock().unwrap());
+    list[0].host = Some("h".into());
+    let log = app.log.clone();
+    let spec = list[0].spec.clone();
+    app.view.update(&mut app.cx, |v, _| v.leave_all());
+    app.view.update(&mut app.cx, |v, _| {
+        v.use_stay(Stay::new(
+            Vec::new(),
+            Box::new(|_, _| Found::Gone),
+            Box::new(|_| Ok(())),
+        ))
+    });
+    app.load_runs(&repo);
+    app.restart_with(list, move |_| {
+        let mut base = Record::new(spec.clone(), "claude:a".into());
+        base.state = State::Working;
+        let missed = [Update::Text("다 했음".into()), Update::Idle];
+        let back = serde_json::json!({"base": base, "missed": missed});
+        Found::Live(
+            Box::new(Mock(0, log.clone())),
+            serde_json::from_value(back).unwrap(),
+        )
+    });
+    app.wait(200);
+    assert_eq!(
+        app.phases(),
+        [Phase::Unchecked, Phase::Running],
+        "사람을 기다리지 않는다"
+    );
+}
+
+#[gpui::test]
+async fn sidebar_opens_sessions_and_places(cx: &mut TestAppContext) {
+    let repo = Repo::new("sidebar");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    let open = |app: &App| app.view.read_with(&app.cx, |v, _| v.detail_open());
+    app.click("session-codex:twin");
+    assert_eq!(app.selected(), "codex:twin");
+    assert!(open(&app), "목록에서는 한 번만 눌러도 열린다");
+    app.click("세션 지도");
+    assert!(!open(&app));
+    app.click("워크플로우");
+    assert_eq!(app.purpose(), Purpose::Flows);
+    app.click("승인 요청");
+    assert_ne!(app.purpose(), Purpose::Flows);
+    app.click("새 작업");
+    assert_eq!(app.purpose(), Purpose::Compose);
+}
+
+#[gpui::test]
+async fn unsent_work_survives_looking_at_a_session(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.click("새 작업");
+    app.text("적던 할 일");
+    app.click("session-codex:twin");
+    assert!(app.view.read_with(&app.cx, |v, _| v.detail_open()));
+    app.click("새 작업");
+    app.keys("enter enter");
+    assert_eq!(app.log.lock().unwrap().specs[0].prompt, "적던 할 일");
+}
+
+#[gpui::test]
+async fn settings_change_with_the_mouse(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let codex = |app: &App| {
+        app.view
+            .read_with(&app.cx, |v, _| v.settings().connected(Provider::Codex))
+    };
+    app.click("설정");
+    app.click("구독");
+    let before = codex(&app);
+    app.click("setting-9");
+    assert_ne!(codex(&app), before);
+    app.click("setting-9");
+    assert_eq!(codex(&app), before);
+    app.click("설정 닫기");
+    assert_eq!(app.purpose(), Purpose::Find);
 }

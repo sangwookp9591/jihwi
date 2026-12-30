@@ -27,7 +27,7 @@ const TAIL: u64 = 512 * 1024;
 const LONG_TAIL: u64 = 4 * 1024 * 1024;
 const HISTORY: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
     pub used: u64,
     /// 모르면 비우고 비율을 계산하지 않는다.

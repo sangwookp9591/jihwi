@@ -56,6 +56,9 @@ impl Jihwi {
 
     fn open_manner(&mut self, panel: DraftPanel, window: &mut Window, cx: &mut Context<Self>) {
         let Mode::Draft(draft) = &mut self.works.mode else {
+            if panel == DraftPanel::Grants {
+                self.open_tune(0, window, cx);
+            }
             return;
         };
         if draft.panel == panel {

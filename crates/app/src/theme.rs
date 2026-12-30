@@ -6,6 +6,12 @@ use gpui::{Hsla, WindowAppearance, rgb};
 pub struct Theme {
     pub background: u32,
     pub panel: u32,
+    /// 왼쪽 메뉴의 바탕
+    pub sidebar: u32,
+    /// 카드와 영역의 옅은 경계
+    pub border: u32,
+    /// 켜진 스위치
+    pub accent: u32,
     pub done: u32,
     pub selection: u32,
     pub line: u32,
@@ -17,8 +23,11 @@ pub struct Theme {
 }
 
 pub const DARK: Theme = Theme {
-    background: 0x101113,
-    panel: 0x18191c,
+    background: 0x131416,
+    panel: 0x1b1c1f,
+    sidebar: 0x0e0f10,
+    border: 0x2a2c31,
+    accent: 0x4c74e8,
     done: 0x15221a,
     selection: 0x25282e,
     line: 0x4a4e57,
@@ -30,8 +39,11 @@ pub const DARK: Theme = Theme {
 };
 
 pub const LIGHT: Theme = Theme {
-    background: 0xfafaf9,
+    background: 0xfdfdfd,
     panel: 0xffffff,
+    sidebar: 0xf6f6f7,
+    border: 0xe4e5e8,
+    accent: 0x2a4fd0,
     done: 0xe8f5ec,
     selection: 0xe9ebee,
     line: 0xb4b8bf,
@@ -79,6 +91,7 @@ pub fn state_label(state: &str) -> &str {
         "busy" | "active" | "working" | "running" => "실행 중",
         "active?" => "실행 중으로 추정",
         "idle" => "쉬는 중",
+        "cut" => "멈춤, ↩로 이어 하기",
         "canceling" => "중단하는 중",
         "run" => "작업 묶음",
         "open" | "connected" => "열려 있음",
@@ -110,7 +123,13 @@ mod tests {
     #[test]
     fn text_is_readable_in_both_themes() {
         for theme in [DARK, LIGHT] {
-            for surface in [theme.background, theme.panel, theme.done, theme.selection] {
+            for surface in [
+                theme.background,
+                theme.panel,
+                theme.sidebar,
+                theme.done,
+                theme.selection,
+            ] {
                 for ink in [
                     theme.text,
                     theme.muted,

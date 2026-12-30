@@ -11,7 +11,7 @@ use anyhow::Result;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     Animation, AnimationExt, AnyElement, ClipboardItem, Context, FontWeight, PathPromptOptions,
-    Role, ScrollHandle, SharedString, Window, div, ease_out_quint, prelude::*, px,
+    Role, ScrollHandle, SharedString, Window, div, ease_out_quint, prelude::*, px, relative,
 };
 use jihwi_core::{
     budget::BudgetState,
@@ -41,6 +41,7 @@ use crate::{
         Quit, SwitchSession, ToggleChatWide, Verify,
     },
     flow_edit::Act,
+    frame::{COLUMN, Icon, card, icon},
     manner::method_name,
     plan::Planned,
     progress::{CheckState, Progress, RunCheck, usage_text},
@@ -73,26 +74,39 @@ pub(crate) struct Work {
     pub agent: Box<dyn Agent>,
     pub record: Record,
     /// 세션이 준비되기 전에 받은 지시
-    waiting: Vec<String>,
-    interrupted: bool,
+    pub(crate) waiting: Vec<String>,
+    pub(crate) interrupted: bool,
     /// 인계 메모를 받은 뒤 새 세션에 보낼 메시지
-    handoff: Option<String>,
+    pub(crate) handoff: Option<String>,
     /// 모델을 자동으로 골랐는지
-    auto: bool,
+    pub(crate) auto: bool,
     /// 처음 맡은 일. 넘겨받은 세션도 그대로 물려받는다.
-    task: String,
+    pub(crate) task: String,
     /// 여러 세션의 작업에서 맡은 자리. 세션이 스스로 끝나면 비운다.
     pub(crate) seat: Option<Place>,
     /// 속한 작업의 번호. 자리를 비운 뒤에도 남아 작업을 끝맺을 때 함께 치운다.
-    member: Option<String>,
+    pub(crate) member: Option<String>,
     /// CLI가 마지막으로 무언가 알린 시각
     pub(crate) touched: Option<Instant>,
+    /// 프로세스 없이 화면에만 있는지. 지시를 받으면 같은 대화를 새 프로세스로 잇는다.
+    pub(crate) asleep: bool,
+    /// 바꾼 모델이나 권한을 쓰려고 이번 차례가 끝나면 프로세스를 새로 띄울지
+    pub(crate) renew: bool,
+    /// 앱을 다시 켤 때 되살린 뒤 아직 깨우지 않았는지
+    pub(crate) restored: bool,
+    /// 몇 번째 프로세스인지. 앞 프로세스가 늦게 알린 끝을 구별한다.
+    pub(crate) life: usize,
+    /// 끝나기를 기다리는 앞 프로세스
+    pub(crate) leaving: Option<Box<dyn Agent>>,
 }
 
 /// 컨텍스트가 찬 세션에 보내는 마지막 부탁
 const HANDOFF: &str = "이 대화의 컨텍스트가 거의 찼습니다. 새 세션이 일을 이어받을 수 있게 인계 메모를 써 주세요. \
      도구를 실행하지 말고 메모만 답하세요. 목표, 지금까지 바꾼 파일과 이유, 확인한 결과와 확인하지 못한 것, \
      사용자가 정한 조건, 남은 일을 적으세요. 확실하지 않은 것은 그렇다고 적으세요.";
+
+/// 하던 중에 끊긴 세션에 빈 글을 보내면 대신 보내는 말
+const GO_ON: &str = "프로세스가 꺼져 하던 일이 멈췄습니다. 바꾸던 파일의 상태를 먼저 확인하고 멈춘 곳부터 이어서 진행해 주세요.";
 
 fn relay_note(percent: u64) -> Line {
     Line::Tool(format!(
@@ -123,12 +137,47 @@ impl Work {
     /// `shown`은 대화에 보이는 글이고 `text`는 실제로 보내는 글이다.
     fn tell(&mut self, shown: &str, text: &str) {
         self.interrupted = false;
-        if self.record.state == State::Starting {
+        if self.asleep || self.record.state == State::Starting {
             self.waiting.push(text.to_owned());
             self.record.push(Line::You(shown.to_owned()));
+            self.record.state = State::Starting;
         } else {
             self.agent.send(text);
             self.record.said(shown);
+        }
+    }
+}
+
+impl Work {
+    pub(crate) fn new(key: usize, agent: Box<dyn Agent>, record: Record, task: String) -> Self {
+        Self {
+            key,
+            agent,
+            record,
+            waiting: Vec::new(),
+            interrupted: false,
+            handoff: None,
+            auto: false,
+            task,
+            seat: None,
+            member: None,
+            touched: None,
+            asleep: false,
+            renew: false,
+            restored: false,
+            life: 0,
+            leaving: None,
+        }
+    }
+
+    /// 대화에 적지 않고 보낸다. 프로세스가 없으면 깨울 때 보낸다.
+    fn post(&mut self, text: &str) {
+        if self.asleep {
+            self.waiting.push(text.to_owned());
+            self.record.state = State::Starting;
+        } else {
+            self.agent.send(text);
+            self.record.state = State::Working;
         }
     }
 }
@@ -246,6 +295,8 @@ pub(crate) enum Mode {
     },
     Confirm(Confirm),
     Settings(usize),
+    /// 고른 세션의 권한과 모델을 바꾼다.
+    Tune(crate::stay::Tune),
     /// 모델이 단계를 나누는 중. 취소하면 새 작업 화면으로 돌아간다.
     Planning {
         draft: Draft,
@@ -293,6 +344,7 @@ pub enum Purpose {
     Confirm,
     Check,
     Settings,
+    Tune,
     Planning,
     Plan,
     EditStep,
@@ -307,9 +359,9 @@ pub enum Purpose {
 }
 
 pub(crate) struct Works {
-    list: Vec<Work>,
+    pub(crate) list: Vec<Work>,
     /// 앞 세션의 결과를 뒤 세션에 넘긴다.
-    links: Vec<(usize, usize)>,
+    pub(crate) links: Vec<(usize, usize)>,
     pub mode: Mode,
     pub warning: Option<String>,
     pub settings: Settings,
@@ -317,13 +369,13 @@ pub(crate) struct Works {
     pub(crate) split: SplitTask,
     pub(crate) review: ReviewTask,
     pub models: Vec<Choice>,
-    launch: Launch,
+    pub(crate) launch: Launch,
     perform: Perform,
-    read: ReadHistory,
+    pub(crate) read: ReadHistory,
     scroll: ScrollHandle,
     model: usize,
     effort: usize,
-    next: usize,
+    pub(crate) next: usize,
     /// 화면에 보이는 승인 요청과 처음 보인 시각
     shown: Option<(String, Instant)>,
     pub(crate) saved_plan: Option<Planned>,
@@ -372,11 +424,11 @@ impl Works {
         own.find(|w| w.record.address == address)?.touched
     }
 
-    fn by_key(&self, key: usize) -> Option<&Work> {
+    pub(crate) fn by_key(&self, key: usize) -> Option<&Work> {
         self.list.iter().find(|w| w.key == key)
     }
 
-    fn by_key_mut(&mut self, key: usize) -> Option<&mut Work> {
+    pub(crate) fn by_key_mut(&mut self, key: usize) -> Option<&mut Work> {
         self.list.iter_mut().find(|w| w.key == key)
     }
 
@@ -706,6 +758,7 @@ impl Jihwi {
             Mode::Confirm(_) => Purpose::Confirm,
             Mode::Check { .. } => Purpose::Check,
             Mode::Settings(_) => Purpose::Settings,
+            Mode::Tune(_) => Purpose::Tune,
             Mode::Planning { .. } => Purpose::Planning,
             Mode::Plan(ref planned) if planned.editing.is_some() => Purpose::EditStep,
             Mode::Plan(_) => Purpose::Plan,
@@ -982,6 +1035,7 @@ impl Jihwi {
     pub(crate) fn accepts_text(&self) -> bool {
         match self.purpose() {
             Purpose::Settings
+            | Purpose::Tune
             | Purpose::Proofs
             | Purpose::Plan
             | Purpose::Run
@@ -1023,10 +1077,17 @@ impl Jihwi {
             Purpose::Instruct if self.selected_work().is_none() => {
                 "메시지 입력. 보내면 이 대화를 이어받습니다".into()
             }
+            Purpose::Instruct
+                if self
+                    .selected_work()
+                    .is_some_and(|w| w.record.state == State::Cut) =>
+            {
+                "↩ 멈춘 곳부터 이어서 진행, 또는 메시지 입력".into()
+            }
             Purpose::Instruct => "메시지 입력".into(),
             Purpose::Check => "완료를 확인할 명령. 예: cargo test".into(),
             Purpose::Connect => "결과를 받을 세션 찾기".into(),
-            Purpose::Settings => "↑↓ 고르기, ←→ 바꾸기".into(),
+            Purpose::Settings | Purpose::Tune => "↑↓ 고르기, ←→ 바꾸기".into(),
             Purpose::Planning => "단계를 나누는 중".into(),
             Purpose::Plan => "시작하기 전에 모두 바꿀 수 있습니다".into(),
             Purpose::EditStep => self.edit_placeholder().into(),
@@ -1070,12 +1131,18 @@ impl Jihwi {
             Purpose::Flows => self.submit_flows(&text, window, cx),
             Purpose::Run => self.enter_run(window, cx),
             Purpose::Runs => self.open_run(cx),
-            Purpose::Instruct if text.is_empty() => {}
+            Purpose::Instruct if text.is_empty() => {
+                let cut = |w: &Work| w.record.state == State::Cut;
+                if self.selected_work().is_some_and(cut) {
+                    self.instruct(GO_ON.into(), window, cx);
+                }
+            }
             Purpose::Instruct => self.instruct(text, window, cx),
             Purpose::Connect => self.toggle_link(window, cx),
             Purpose::Confirm => self.proceed(&text, window, cx),
             Purpose::Check => self.start_check(&text, window, cx),
             Purpose::Settings => self.step_settings(0, 1, cx),
+            Purpose::Tune => self.finish_tune(cx),
             Purpose::Planning => {}
             Purpose::Plan => self.enter_plan(window, cx),
             Purpose::EditStep => self.finish_edit(&text, window, cx),
@@ -1097,7 +1164,8 @@ impl Jihwi {
             self.draft(text, window, cx);
         } else {
             self.works.mode = Mode::Compose;
-            self.clear_input(window, cx);
+            let unsent = std::mem::take(&mut self.unsent);
+            self.type_text(&unsent, window, cx);
         }
         cx.notify();
     }
@@ -1409,6 +1477,7 @@ impl Jihwi {
         cx: &mut Context<Self>,
     ) {
         let Mode::Draft(draft) = &mut self.works.mode else {
+            self.open_tune(1, window, cx);
             return;
         };
         draft.panel = if draft.panel == DraftPanel::Models {
@@ -1764,11 +1833,8 @@ impl Jihwi {
         cx: &mut Context<Self>,
     ) -> Option<(usize, String)> {
         let works = &mut self.works;
-        let (sender, mut updates) = mpsc::unbounded();
-        let sink: Sink = Box::new(move |update| {
-            // 화면이 먼저 닫혔으면 받을 곳이 없다.
-            sender.unbounded_send(update).ok();
-        });
+        let key = works.next;
+        let sink = Self::line(key, 0, cx);
         let agent = match (works.launch)(&spec, sink) {
             Ok(agent) => agent,
             Err(e) => {
@@ -1777,7 +1843,6 @@ impl Jihwi {
                 return None;
             }
         };
-        let key = works.next;
         works.next += 1;
         let address = match &spec.resume {
             Some(id) => format!("{}:{id}", spec.provider.name()),
@@ -1790,31 +1855,32 @@ impl Jihwi {
             lines.append(&mut record.lines);
             record.lines = lines;
         }
-        works.list.push(Work {
-            key,
-            agent,
-            record,
-            waiting: Vec::new(),
-            interrupted: false,
-            handoff: None,
-            auto,
-            task,
-            seat: None,
-            member: None,
-            touched: None,
-        });
+        let mut work = Work::new(key, agent, record, task);
+        work.auto = auto;
+        works.list.push(work);
+        Some((key, address))
+    }
+
+    /// CLI가 알리는 것을 그 세션의 `life`번째 프로세스의 말로 받는다.
+    pub(crate) fn line(key: usize, life: usize, cx: &mut Context<Self>) -> Sink {
+        let (sender, mut updates) = mpsc::unbounded();
         cx.spawn(async move |this, cx| {
             while let Some(update) = updates.next().await {
-                if this
-                    .update(cx, |this, cx| this.apply(key, update, cx))
-                    .is_err()
-                {
+                let heard = this.update(cx, |this, cx| {
+                    if this.works.by_key(key).is_some_and(|w| w.life == life) {
+                        this.apply(key, update, cx);
+                    }
+                });
+                if heard.is_err() {
                     break;
                 }
             }
         })
         .detach();
-        Some((key, address))
+        Box::new(move |update| {
+            // 화면이 먼저 닫혔으면 받을 곳이 없다.
+            sender.unbounded_send(update).ok();
+        })
     }
 
     /// 옛 세션의 메모와 3계층 체크포인트를 새 세션에 넘긴다. 연결, 완료 확인, 지난 대화도 함께 옮긴다.
@@ -1829,8 +1895,7 @@ impl Jihwi {
         let Some(memo) = memo else {
             self.works.warning = Some("인계 메모를 받지 못해 기존 세션에 그대로 보냄".into());
             if let Some(work) = self.works.by_key_mut(key) {
-                work.agent.send(&message);
-                work.record.state = State::Working;
+                work.post(&message);
             }
             return;
         };
@@ -1917,8 +1982,7 @@ impl Jihwi {
         let Some((new, address)) = self.open_session(spec, auto, cx) else {
             // 새 세션을 못 띄웠으면 하던 세션을 남겨 둔다.
             if let Some(work) = self.works.by_key_mut(key) {
-                work.agent.send(&message);
-                work.record.state = State::Working;
+                work.post(&message);
             }
             return;
         };
@@ -1963,7 +2027,7 @@ impl Jihwi {
     }
 
     /// 사람 대신 앱이 정할 수 있는 요청이면 그 답과 이유. 없으면 사람이 정한다.
-    fn own_answer(&self, key: usize, ask: &Ask) -> Option<(bool, &'static str)> {
+    pub(crate) fn own_answer(&self, key: usize, ask: &Ask) -> Option<(bool, &'static str)> {
         const FITS: &str = "워크플로우에서 정한 범위라 앱이 허용함";
         const GRANTED: &str = "고른 권한 안이라 앱이 허용함";
         let work = self.works.by_key(key)?;
@@ -1988,7 +2052,7 @@ impl Jihwi {
         }
     }
 
-    fn apply(&mut self, key: usize, update: Update, cx: &mut Context<Self>) {
+    pub(crate) fn apply(&mut self, key: usize, update: Update, cx: &mut Context<Self>) {
         let ended = update == Update::Idle;
         let answer = match &update {
             Update::Ask(ask) => self
@@ -2037,6 +2101,9 @@ impl Jihwi {
             && let Some(check) = self.checks.remove(&old)
         {
             self.checks.insert(address, check);
+        }
+        if ended && work.renew {
+            work.rest();
         }
         let handoff = if ended { work.handoff.take() } else { None };
         let stopped = work.interrupted && handoff.is_some();
@@ -2130,7 +2197,12 @@ impl Jihwi {
         }
     }
 
-    pub(crate) fn send_to_work(&mut self, address: &str, text: &str) -> bool {
+    pub(crate) fn send_to_work(
+        &mut self,
+        address: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(key) = self
             .works
             .list
@@ -2143,10 +2215,9 @@ impl Jihwi {
         let settings = self.works.settings.clone();
         if let Some(work) = self.works.by_key_mut(key) {
             work.send(text, &settings);
-            true
-        } else {
-            false
         }
+        self.refresh(cx);
+        true
     }
 
     pub(crate) fn take_over_and_send(
@@ -2937,7 +3008,7 @@ impl Jihwi {
             .works
             .list
             .iter()
-            .filter(|w| w.record.working())
+            .filter(|w| w.record.working() && w.agent.host().is_none())
             .count();
         if working == 0 || self.works.quitting {
             return true;
@@ -2956,17 +3027,22 @@ impl Jihwi {
         }
     }
 
-    pub fn close_all(&mut self) {
+    /// 앱이 뒤에서 하던 일을 멈춘다.
+    pub(crate) fn stop_helpers(&mut self) {
         self.stop_planning();
         self.stop_diagnosis();
         self.stop_bot();
         self.stop_drafting();
-        self.halt_all();
         for check in self.checks.values() {
             if let CheckState::Running(stop) = &check.state {
                 stop.store(true, std::sync::atomic::Ordering::Release);
             }
         }
+    }
+
+    pub fn close_all(&mut self) {
+        self.halt_all();
+        self.stop_helpers();
         for work in self.works.list.drain(..) {
             work.agent.close();
         }
@@ -3039,15 +3115,9 @@ impl Jihwi {
                 .items_center()
                 .gap(px(5.0))
                 .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(color(if active { theme.text } else { theme.line }))
-                .bg(color(if active {
-                    theme.selection
-                } else {
-                    theme.background
-                }))
+                .py(px(4.0))
+                .rounded(px(7.0))
+                .when(active, |el| el.bg(color(theme.selection)))
                 .cursor_pointer()
                 .hover(|el| el.bg(color(theme.selection)))
                 .text_size(px(12.0))
@@ -3083,14 +3153,15 @@ impl Jihwi {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .pb(px(4.0))
-            .border_b_1()
-            .border_color(color(theme.selection))
+            .gap(px(6.0))
             .child(
-                row(theme, false)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(div().truncate().child(draft.prompt.replace('\n', " "))),
+                div()
+                    .px(px(10.0))
+                    .pb(px(6.0))
+                    .text_size(px(15.0))
+                    .line_height(px(22.0))
+                    .line_clamp(4)
+                    .child(draft.prompt.clone()),
             )
             .child(
                 div()
@@ -3208,7 +3279,7 @@ impl Jihwi {
             .id("draft-list")
             .flex_1()
             .min_h_0()
-            .max_h(px(260.0))
+            .max_h(px(300.0))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -3447,23 +3518,53 @@ impl Jihwi {
         }
 
         Some(
-            popup(
-                "draft",
-                "새 작업의 폴더, 모델, 처리 방식, 권한",
-                560.0,
-                theme,
-            )
-            .role(Role::ListBox)
-            .flex()
-            .flex_col()
-            .max_h(px(460.0))
-            .child(header)
-            .child(list)
-            .with_animation(
-                "draft-enter",
-                Animation::new(LEAVE).with_easing(ease_out_quint()),
-                |el, t| el.opacity(t),
-            ),
+            div()
+                .id("draft")
+                .role(Role::ListBox)
+                .aria_label("새 작업의 폴더, 모델, 처리 방식, 권한")
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .text_size(px(13.0))
+                .child(
+                    card(theme)
+                        .p(px(10.0))
+                        .flex()
+                        .items_end()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(header))
+                        .child(self.render_send("시작", theme)),
+                )
+                .child(
+                    card(theme)
+                        .p(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .border_b_1()
+                                .border_color(color(theme.border))
+                                .child(icon(Icon::Search, 15.0, theme.muted))
+                                .child(div().flex_1().min_w_0().child(self.input.clone())),
+                        )
+                        .child(list),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .flex()
+                        .child(self.render_hints(theme, cx)),
+                )
+                .with_animation(
+                    "draft-enter",
+                    Animation::new(LEAVE).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t),
+                ),
         )
     }
 
@@ -3514,9 +3615,11 @@ impl Jihwi {
         for (group_idx, group) in fold_tools(lines).into_iter().enumerate() {
             let elem = match group {
                 ChatItem::Single(Line::You(text)) => div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
+                    .ml_auto()
+                    .max_w(relative(0.85))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .rounded(px(14.0))
                     .bg(color(theme.selection))
                     .flex()
                     .flex_col()
@@ -3673,7 +3776,16 @@ impl Jihwi {
                     .child(text.replace('\n', " "))
                     .into_any_element(),
             };
-            rendered_lines.push(div().flex_none().child(elem).into_any_element());
+            // 스크롤 위치를 줄 단위로 기억하므로 줄마다 가운데로 모은다.
+            let line = div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .max_w(px(COLUMN))
+                .mx_auto()
+                .px(px(20.0));
+            rendered_lines.push(line.child(elem).into_any_element());
         }
         let small = || {
             div()
@@ -3742,52 +3854,38 @@ impl Jihwi {
             .child(
                 div()
                     .flex_none()
+                    .w_full()
+                    .max_w(px(COLUMN))
+                    .mx_auto()
                     .px(px(20.0))
-                    .pt(px(20.0))
+                    .pt(px(16.0))
                     .pb(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(self.render_icon(&node.agent, 28.0, theme))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(15.0))
-                                    .line_height(px(21.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(
-                                        node.label.lines().next().unwrap_or_default().to_owned(),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("chat-wide-toggle")
-                                    .role(Role::Button)
-                                    .aria_label("채팅 넓게 보기")
-                                    .flex_none()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(muted)
-                                    .hover(|el| {
-                                        el.text_color(color(theme.text)).bg(color(theme.selection))
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_chat_wide(&ToggleChatWide, window, cx);
-                                    }))
-                                    .child(if self.chat_wide {
-                                        "기본 ⌘⇧F"
-                                    } else {
-                                        "넓게 ⌘⇧F"
-                                    }),
-                            ),
-                    )
+                    // 넓게 볼 때는 머리말에 제목이 있다.
+                    .when(!self.chat_wide, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(self.render_icon(&node.agent, 22.0, theme))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(15.0))
+                                        .line_height(px(21.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(
+                                            node.label
+                                                .lines()
+                                                .next()
+                                                .unwrap_or_default()
+                                                .to_owned(),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(
                         small()
                             .mt(px(6.0))
@@ -3838,7 +3936,13 @@ impl Jihwi {
                     .children(work.map(|work| {
                         let spec = &work.record.spec;
                         small()
+                            .id("tune")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_grant_panel(&PickGrant, window, cx);
+                            }))
                             .child(self.manner_of(work))
+                            .child("⌘⇧P 바꾸기")
                             .when(spec.grant == Grant::Full, |el| {
                                 el.text_color(color(theme.attention))
                             })
@@ -3868,13 +3972,12 @@ impl Jihwi {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.works.scroll)
-                    .px(px(20.0))
                     .pb(px(20.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .text_size(px(13.0))
-                    .line_height(px(20.0))
+                    .gap(px(14.0))
+                    .text_size(px(14.0))
+                    .line_height(px(22.0))
                     .children(rendered_lines)
                     .when(empty, |el| {
                         el.child(div().text_color(muted).child("읽을 수 있는 대화가 없음"))
@@ -3886,10 +3989,12 @@ impl Jihwi {
                 Some(
                     div()
                         .flex_none()
-                        .mx(px(12.0))
+                        .w_full()
+                        .max_w(px(COLUMN - 40.0))
+                        .mx_auto()
                         .mb(px(12.0))
-                        .p(px(12.0))
-                        .rounded(px(8.0))
+                        .p(px(14.0))
+                        .rounded(px(12.0))
                         .border_1()
                         .border_color(color(theme.attention))
                         .flex()

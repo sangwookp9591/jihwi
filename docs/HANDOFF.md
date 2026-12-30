@@ -12,7 +12,8 @@
   - 처음 실행에서 읽기 전용 agy 봇이 `git log`와 앞 결과 패킷을 읽지 못해 판정이 `사람`으로 끝났다. 읽기 명령 허용(`Ask::only_reads`)과 지시 원문 전달로 고쳤다.
 - 워크플로우와 진행 표시는 `f92f1c1`까지 `main`에 푸시했다. 그 앞의 일도 모두 `main`에 올렸다(`f608e57` 이후 실전 검증 중 고친 `provider/command.rs` 고아 프로세스 수정, 멀티라인 한글 IME 단위 테스트, 이 문서 갱신 포함).
 - **마지막에 더한 것(2026-12-30):** 워크플로우 직접 조립 고르기(`flow_make.rs`), 새 작업의 처리 방식·권한과 설정의 기본값(`manner.rs`), claude 자동 압축 설정, agy 파일 수정 요청 알아보기. 권한 단계는 세 CLI로 실제 확인했다.
-- 테스트 **283개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
+- **화면을 새로 그렸다(2026-12-30).** 배치는 [DESIGN.md](DESIGN.md)에 있다. 그림은 `preview <폴더> <graph|works|trust|flows|frames> [dark|light]`로 나눠 동시에 만들 수 있다. 릴리스 빌드의 CPU 프레임 시간은 중앙값 5.8~7.2ms다.
+- 테스트 **294개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
 - 실제 CLI 및 로컬 검증(2026-12-30)으로 확인한 것:
   - 분담(claude, codex, agy, `mixed`), 토론(세 구독) — 이전 확인
   - 작업판(codex 이전 확인 + **claude 43초/3세션, agy 49초/4세션 통과**; 두 쪽 모두 `packets/step-*.md` 파일 패킷 읽기 확인)
@@ -20,7 +21,7 @@
   - `probe`(48.1초, 활성 세션 9개·`Antigravity.app` 포함·관계 84개/전체 2092개·3개 구독 예산 수집)
   - `preview` 릴리스 측정(CPU 프레임 시간 중앙값 10.28ms, 99% 80.64ms, 최대 812.99ms — 활성 세션 9개 동시 실행 환경 기준; 한가할 때 이전 기준은 4.86ms)
   - 실제 `/Applications/Jihwi.app` 종료(`osascript -e 'tell application "Jihwi" to quit'`, 2.06초 종료) 중 `claude -p /usage`가 PPID 1로 남는 버그를 발견해 `crates/core/src/provider/command.rs`를 수정했다.
-- `/Applications/Jihwi.app`은 새 작업의 권한·처리 방식까지 든 버전으로 2026-12-30에 다시 설치했다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
+- `/Applications/Jihwi.app`은 세션 유지와 새 화면까지 든 버전으로 2026-12-30에 다시 설치했다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
 - GitHub Actions(`.github/workflows/test.yml`): 최근 push(`ad406ff`, `f608e57`)는 코드 오류가 아니라 `macos-26` hosted runner 용량 부족 대기 타임아웃으로 실패했다(`The job was not acquired by Runner of type hosted even after multiple attempts`).
 - 정해진 다음 단계는 없다. 아래 "남은 일"에서 사용자가 고른다.
 
@@ -35,7 +36,7 @@
 ## 사용자가 정한 것
 
 - 답변과 문서는 한국어로 쓴다.
-- 버튼은 만들지 않는다. 입력줄, 화살표, `⌘K`, 누를 수 있는 키 안내로 조작한다.
+- 화면은 T3 Code처럼 왼쪽 메뉴, 가운데 입력 카드, 카드와 스위치로 된 설정을 쓴다. 전에는 버튼을 만들지 않기로 했으나 2026-12-30에 바꿨다. 버튼은 흔한 조작 요소로만 두고 모든 동작은 키로도 되게 한다([DECISIONS.md](DECISIONS.md) 30번).
 - 세션과 연결의 생성, 중지, 해제, 삭제는 모두 앱 안에서 할 수 있어야 한다.
 - 라이브러리와 CLI 규격은 작업할 때마다 Context7 MCP로 최신 문서를 확인한다.
 - 화면을 바꿀 때는 `ui-ux-pro-max`, `openui`, `transitions-dev` 스킬을 쓴다.
@@ -67,7 +68,9 @@
 | 모델 배치 규칙 | `crates/core/routing.toml`, `routing.rs` |
 | 세션 만들기, 지시, 끝내기, 확인창 | `crates/app/src/work.rs` |
 | 새 작업의 처리 방식과 권한 | `crates/app/src/manner.rs`. 권한이 CLI 옵션이 되는 곳은 `crates/core/src/session/mod.rs`의 `Grant` |
+| 앱을 꺼도 도는 세션 | `crates/core/src/host.rs`. 다시 붙기, 저장, 세션의 권한·모델 바꾸기는 `crates/app/src/stay.rs` |
 | 노드에 보이는 상태 | `crates/app/src/progress.rs` |
+| 왼쪽 메뉴, 머리말, 입력 카드, 아이콘 | `crates/app/src/frame.rs` |
 | 그래프, 상세 패널, 키 안내 | `crates/app/src/view.rs`. 명령과 키는 `command.rs` |
 | 워크플로우 정의, 봇, 우리말로 그리기, 스킬 글 | `crates/core/src/workflow.rs`. 일정은 `cron.rs`, 웹훅 서버는 `hook.rs`, 실행 기록은 `flowlog.rs` |
 | 발동, 자동 끝맺음, 워크플로우 조작 | `crates/app/src/flows.rs`. 직접 고치기는 `flow_edit.rs`, 그리기는 `flow_view.rs` |
@@ -117,9 +120,10 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 - 앱 테스트에서 합치기는 `enter`를 두 번에 나눠 누른다. 한 번에 보내면 확인창이 뜨기 전에 눌려 가끔 실패한다.
 - 옛 소스와 견줄 때는 `target`을 따로 쓴다. 같은 폴더를 쓰면 옛 코드로 빌드된 결과가 남는다.
 - 앱 테스트에서 시계를 오래 돌릴 때는 `set_reduce_motion(true)`를 켠다. 켜지 않으면 작업 중 불빛의 타이머 때문에 수십 초가 걸린다.
-- 앱을 끄면 앱이 띄운 세션도 끝난다. 다시 켜기 전에 도는 세션이 있는지 본다.
+- 앱을 꺼도 앱이 띄운 세션은 `jihwi host` 프로세스에 남는다. `9c7ae41`까지의 버전은 끄면 세션도 끝나므로, 그 버전을 바꿀 때는 도는 세션이 없는지 먼저 본다.
+- host와 주고받는 말을 바꾸면 `host.rs`의 `VERSION`을 올린다. 버전이 다르면 도는 세션에 붙지 못하므로 되도록 바꾸지 않는다.
 
-앱의 자료는 `~/Library/Application Support/jihwi`에 있다. `events.sqlite`는 관측 기록, `runs.sqlite`는 나눈 작업과 확인 기록, `settings.json`은 설정이다. 작업용 폴더는 `~/.jihwi/worktrees`다.
+앱의 자료는 `~/Library/Application Support/jihwi`에 있다. `events.sqlite`는 관측 기록, `runs.sqlite`는 나눈 작업과 확인 기록, `settings.json`은 설정이다. 도는 세션의 소켓과 목록은 `~/.jihwi/hosts`에 있다. 작업용 폴더는 `~/.jihwi/worktrees`다.
 
 ## 고친 문제
 

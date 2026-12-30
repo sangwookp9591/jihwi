@@ -117,7 +117,7 @@ impl Grant {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Spec {
     pub provider: Provider,
     /// 이어받을 때는 비워 원래 모델을 그대로 쓴다.
@@ -194,7 +194,7 @@ impl Spec {
 }
 
 /// 사람의 허락을 기다리는 요청
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ask {
     pub id: String,
     pub title: String,
@@ -205,7 +205,7 @@ pub struct Ask {
 }
 
 /// 허락을 받아 하려는 일. 앱이 대신 허락해도 되는지 판단할 때만 쓴다.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Wants {
     /// 알 수 없으므로 사람에게 묻는다.
     #[default]
@@ -333,7 +333,7 @@ fn inside(folder: &Path, file: &str) -> bool {
         .is_some_and(|p| p.starts_with(&folder))
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Update {
     Started {
         address: String,
@@ -367,6 +367,12 @@ pub trait Agent {
     fn close(&self);
     /// 프로세스가 완전히 끝났는지
     fn closed(&self) -> bool;
+    /// 앱이 꺼져도 세션을 붙들고 있는 프로세스의 이름
+    fn host(&self) -> Option<&str> {
+        None
+    }
+    /// 꺼진 동안 대신 허락할 범위를 바꾼다.
+    fn grant(&self, _: Grant) {}
 }
 
 struct Wire {
@@ -542,15 +548,17 @@ fn lock(wire: &Mutex<Wire>) -> MutexGuard<'_, Wire> {
     wire.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     Starting,
     Working,
     Idle,
+    /// 하던 중에 프로세스가 사라짐. 메시지를 보내면 같은 대화를 이어 간다.
+    Cut,
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Line {
     You(String),
     Agent(String),
@@ -558,8 +566,8 @@ pub enum Line {
     Error(String),
 }
 
-/// 세션 하나의 지금 상태. 대화 내용은 메모리에만 두고 저장하지 않는다.
-#[derive(Debug, Clone)]
+/// 세션 하나의 지금 상태
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub spec: Spec,
     pub address: String,
@@ -643,6 +651,7 @@ impl Record {
             _ if !self.asks.is_empty() => "waiting",
             State::Starting | State::Working => "busy",
             State::Idle => "idle",
+            State::Cut => "cut",
             State::Failed => "failed",
         };
         Fact::Node {

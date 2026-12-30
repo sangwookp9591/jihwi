@@ -243,7 +243,7 @@ impl Jihwi {
         if !self.in_flows() {
             return None;
         }
-        let width = f32::from(window.viewport_size().width) - SIDE - DETAIL;
+        let width = f32::from(window.viewport_size().width) - self.side_width() - SIDE - DETAIL;
         let new = self.flows.making() || self.flows.thinking.as_ref().is_some_and(|t| t.new);
         Some(
             div()

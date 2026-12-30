@@ -283,7 +283,7 @@ impl Jihwi {
             );
             self.runs.refresh_ledger_file();
         }
-        if is_own && self.send_to_work(&address, &delivered) {
+        if is_own && self.send_to_work(&address, &delivered, cx) {
             if packet.is_none() {
                 self.runs
                     .record_event("mention", "bot", &address, &message, "");
@@ -628,14 +628,13 @@ impl Jihwi {
                 .id("mention-popup")
                 .role(Role::ListBox)
                 .aria_label("세션 선택")
-                .absolute()
-                .left(px(24.0))
-                .bottom(px(84.0))
+                .occlude()
                 .w(px(520.0))
                 .p(px(6.0))
-                .rounded(px(8.0))
+                .rounded(px(12.0))
                 .border_1()
-                .border_color(color(theme.selection))
+                .border_color(color(theme.border))
+                .shadow_lg()
                 .bg(color(theme.panel))
                 .text_size(px(13.0))
                 .flex()

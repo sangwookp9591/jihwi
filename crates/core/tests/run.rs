@@ -601,7 +601,7 @@ fn a_run_survives_a_sudden_exit() {
     Journal::open(&file).unwrap().save(&world.run).unwrap();
 
     let journal = Journal::open(&file).unwrap();
-    let run = journal.open_runs().unwrap().0.remove(0);
+    let run = journal.open_runs().unwrap().0.remove(0).restore();
     assert_eq!(run.parts[0].phase, Phase::Unchecked);
     assert_eq!(run.parts[1].phase, Phase::Stopped);
     let mut again = World::new(run.plan.clone(), &top, |turn| {
@@ -890,6 +890,7 @@ fn every_open_run_is_restored_even_if_one_is_broken() {
         .execute("UPDATE runs SET state = '{' WHERE id = '2'", [])
         .unwrap();
     let (runs, broken) = journal.open_runs().unwrap();
+    let runs: Vec<Run> = runs.into_iter().map(Run::restore).collect();
     let ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
     assert_eq!((ids, broken), (vec!["1", "3"], 1));
     assert!(runs.iter().all(|r| r.halted && !r.active()));

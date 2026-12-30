@@ -17,7 +17,7 @@ use jihwi_core::{
         SystemSnapshot, format_bytes, format_cpu, format_duration, format_memory_pair, format_since,
     },
     model::{Certainty, Fact, LinkKind, age_seconds, ago},
-    session::{Line, Provider},
+    session::Line,
     supervisor::MentionState,
     transcript::Vital,
     watch::{self, Trouble},
@@ -43,8 +43,9 @@ const NODE_HEIGHT: f32 = 60.0;
 const COLUMN: f32 = 332.0;
 const ROW: f32 = 72.0;
 pub(crate) const MARGIN: f32 = 24.0;
-const TOP: f32 = 40.0;
-pub(crate) const BOTTOM: f32 = 76.0;
+const TOP: f32 = 46.0;
+/// 입력 카드와 둘레의 여백
+const BOTTOM: f32 = 106.0;
 const DETAIL: f32 = 340.0;
 /// 대화를 읽을 수 있는 너비
 const CHAT: f32 = 520.0;
@@ -105,7 +106,12 @@ pub struct Jihwi {
     /// 일괄 끝내기·삭제를 위해 다중 선택한 세션 주소
     pub(crate) picked: HashSet<String>,
     pub(crate) detail: Detail,
+    /// 끄면 채팅을 세션 지도와 나란히 본다.
     pub(crate) chat_wide: bool,
+    /// 왼쪽 목록에서 쉬는 세션을 펼쳤는지
+    pub(crate) show_resting: bool,
+    /// 다른 곳으로 가느라 두고 온 새 작업의 글
+    pub(crate) unsent: String,
     /// 세션 주소별 작성 중 초안
     pub(crate) drafts: HashMap<String, String>,
     /// 보낸 메시지 히스토리 (최대 50개)
@@ -114,13 +120,15 @@ pub struct Jihwi {
     pub(crate) file_pick: usize,
     pub(crate) file_cache: Option<(PathBuf, Instant, Vec<String>)>,
     pub(crate) palette: Option<usize>,
-    query: String,
+    pub(crate) query: String,
     pub(crate) budgets: Vec<BudgetLine>,
     pub metrics: SystemSnapshot,
     pub(crate) diagnosis: Diagnosis,
     pub(crate) bot: BotState,
     pub(crate) flows: Flows,
     pub(crate) settings_file: Option<PathBuf>,
+    /// 앱이 꺼져도 세션이 남게 하는 곳. 없으면 앱과 함께 끝난다.
+    pub(crate) stay: Option<crate::stay::Stay>,
     /// 설정 파일을 읽지 못했는지. 처음 저장할 때 그 파일을 따로 남긴다.
     pub(crate) settings_unread: bool,
     scroll: Point<Pixels>,
@@ -176,7 +184,9 @@ impl Jihwi {
             selected: None,
             picked: HashSet::new(),
             detail: Detail::Closed,
-            chat_wide: false,
+            chat_wide: true,
+            show_resting: false,
+            unsent: String::new(),
             drafts: HashMap::new(),
             sent_history: Vec::new(),
             history_cursor: None,
@@ -190,6 +200,7 @@ impl Jihwi {
             bot: BotState::default(),
             flows: Flows::default(),
             settings_file: None,
+            stay: None,
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
             notice: Some("세션을 찾는 중".into()),
@@ -199,6 +210,7 @@ impl Jihwi {
 
     pub fn set_facts(&mut self, facts: Vec<Fact>, cx: &mut Context<Self>) {
         self.observed = facts;
+        self.yield_sessions();
         self.show_working(cx);
         self.refresh(cx);
         self.load_history(cx);
@@ -242,6 +254,8 @@ impl Jihwi {
         self.find_troubles(&graph, cx);
         self.set_layout(layout::layout(&graph), cx);
         self.note_progress(&before, cx);
+        self.wake(cx);
+        self.keep_sessions();
     }
 
     fn find_troubles(&mut self, graph: &graph::Graph, cx: &Context<Self>) {
@@ -442,6 +456,7 @@ impl Jihwi {
             Purpose::Command
             | Purpose::Connect
             | Purpose::Settings
+            | Purpose::Tune
             | Purpose::Run
             | Purpose::Runs
             | Purpose::Inbox
@@ -456,9 +471,13 @@ impl Jihwi {
         self.browsing() && self.layout.nodes.iter().any(|n| self.needs_person(&n.node))
     }
 
-    fn matches(&self, node: &Placed) -> bool {
-        let finding = matches!(self.purpose(), Purpose::Find | Purpose::Connect);
-        if !finding || self.query.is_empty() {
+    /// 입력한 글로 세션을 찾는 중인지
+    pub(crate) fn finding(&self) -> bool {
+        matches!(self.purpose(), Purpose::Find | Purpose::Connect) && !self.query.is_empty()
+    }
+
+    pub(crate) fn matches(&self, node: &Placed) -> bool {
+        if !self.finding() {
             return true;
         }
         let n = &node.node;
@@ -791,6 +810,15 @@ impl Jihwi {
             }
             return;
         }
+        if self.purpose() == Purpose::Tune {
+            match step {
+                Step::Up => self.step_tune(-1, 0, cx),
+                Step::Down => self.step_tune(1, 0, cx),
+                Step::Left => self.step_tune(0, -1, cx),
+                Step::Right => self.step_tune(0, 1, cx),
+            }
+            return;
+        }
         if self.purpose() == Purpose::Settings {
             match step {
                 Step::Up => self.step_settings(-1, 0, cx),
@@ -842,7 +870,7 @@ impl Jihwi {
         }
     }
 
-    fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.palette {
             let action = self.commands().get(index).map(|c| (c.action)());
             self.palette = None;
@@ -854,13 +882,17 @@ impl Jihwi {
             // 입력한 글을 썼으므로 상세를 열지 않는다.
         } else if let Some(index) = self.selected_index() {
             self.detail = Detail::Open;
+            // 찾던 말이 세션에 보낼 메시지로 남지 않게 한다.
+            if self.purpose() != Purpose::Find {
+                self.clear_input(window, cx);
+            }
             self.load_history(cx);
             self.reveal(index, window, cx);
         }
         cx.notify();
     }
 
-    fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         self.works.calm();
         if self.leave_plan(window, cx) {
             return;
@@ -894,6 +926,10 @@ impl Jihwi {
             }
         } else if self.detail == Detail::Open {
             self.detail = Detail::Closing;
+            // 채팅에 가려 있던 지도에서 보던 세션이 보이게 한다.
+            if let Some(index) = self.selected_index() {
+                self.reveal(index, window, cx);
+            }
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(LEAVE).await;
                 this.update(cx, |this, cx| {
@@ -987,14 +1023,14 @@ impl Jihwi {
             0.0
         };
         (
-            f32::from(size.width) - detail,
+            f32::from(size.width) - self.side_width() - detail,
             f32::from(size.height) - TOP - self.bottom_height(cx),
         )
     }
 
     pub(crate) fn detail_width(&self, window: &Window) -> f32 {
         if self.chats() && self.chat_wide {
-            (f32::from(window.viewport_size().width) - 140.0).max(CHAT)
+            f32::from(window.viewport_size().width) - self.side_width()
         } else if self.chats() {
             CHAT
         } else {
@@ -1002,7 +1038,7 @@ impl Jihwi {
         }
     }
 
-    fn bottom_height(&self, cx: &Context<Self>) -> f32 {
+    pub(crate) fn bottom_height(&self, cx: &Context<Self>) -> f32 {
         let lines = self.input.read(cx).line_count().clamp(1, 6);
         BOTTOM + 24.0 * (lines - 1) as f32
     }
@@ -1084,66 +1120,139 @@ impl Jihwi {
                 .child(div().text_color(color(theme.text)).child("PC"))
                 .child(div().text_color(color(ink)).child(text))
         });
-        let bot_active = self.bot_open();
-        let bot_button = div()
-            .id("bot-toggle")
-            .flex_none()
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .when(bot_active, |el| el.bg(color(theme.selection)))
-            .hover(|s| s.bg(color(theme.selection)))
-            .role(Role::Button)
-            .aria_label("감독 봇")
-            .text_color(color(if bot_active { theme.text } else { theme.muted }))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_bot(&command::Bot, window, cx);
-            }))
-            .child("감독 봇");
         div()
             .h(px(TOP))
+            .flex_none()
             .px(px(MARGIN))
             .flex()
             .items_center()
             .gap(px(12.0))
+            .border_b_1()
+            .border_color(color(theme.border))
             .text_size(px(12.0))
+            .child(self.render_path(theme))
+            .when(self.can_toggle_chat_wide(), |el| {
+                el.child(
+                    div()
+                        .id("chat-wide-toggle")
+                        .role(Role::Button)
+                        .aria_label("세션 지도와 나란히 보기")
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .text_color(color(theme.muted))
+                        .when(!self.chat_wide, |el| el.bg(color(theme.selection)))
+                        .hover(|el| el.bg(color(theme.selection)).text_color(color(theme.text)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_chat_wide(&command::ToggleChatWide, window, cx);
+                        }))
+                        .child("지도와 함께 ⌘⇧F"),
+                )
+            })
+            .children(self.render_run_line(theme))
+            .children(host_line)
+    }
+
+    /// 메뉴 오른쪽 전체
+    fn render_main(
+        &mut self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let shell = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(self.render_top(theme, cx));
+        if let Some(settings) = self.render_settings(theme, cx) {
+            // 키를 받는 곳이라 보이지 않아도 그린다.
+            let keys = div().h(px(0.0)).overflow_hidden().child(self.input.clone());
+            return shell.child(settings).child(keys);
+        }
+        if let Some(hero) = self.render_hero(theme, cx) {
+            return shell.child(hero).children(self.over(px(24.0), theme, cx));
+        }
+        let covered = self.detail != Detail::Closed && self.chats() && self.chat_wide;
+        let bottom = self.bottom_height(cx);
+        shell
+            .child(div().flex_1().min_h_0().flex().map(|el| {
+                match self.render_flows(theme, window, cx) {
+                    Some(flows) => el.child(flows),
+                    None => el
+                        .when(!covered, |el| {
+                            el.child(self.render_graph(theme, window, cx))
+                        })
+                        .children(self.render_detail(theme, window, cx))
+                        .children(self.render_bot(theme)),
+                }
+            }))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
+                    .h(px(bottom))
+                    .flex_none()
+                    .px(px(MARGIN))
+                    .pt(px(4.0))
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .gap(px(12.0))
-                    .children(self.render_run_line(theme))
-                    .children(self.budgets.iter().map(|b| {
-                        let connected = Provider::named(&b.name)
-                            .is_none_or(|provider| self.works.settings.connected(provider));
-                        if !connected {
-                            return div()
-                                .flex_none()
-                                .text_color(color(theme.muted))
-                                .child(format!("{} 연결 해제", b.name));
-                        }
-                        let (label, ink) = match b.state {
-                            BudgetState::Ample => ("여유", theme.muted),
-                            BudgetState::Normal => ("보통", theme.muted),
-                            BudgetState::Low => ("부족", theme.attention),
-                            BudgetState::Exhausted => ("소진", theme.attention),
-                            BudgetState::Unknown => ("알 수 없음", theme.muted),
-                        };
-                        let used = b.note.as_ref().map(|n| format!(" {n}")).unwrap_or_default();
+                    .child(
                         div()
-                            .flex_none()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(div().text_color(color(theme.text)).child(b.name.clone()))
-                            .child(div().text_color(color(ink)).child(format!("{label}{used}")))
-                    })),
+                            .w_full()
+                            .max_w(px(crate::frame::COLUMN))
+                            .child(self.render_card(theme, cx)),
+                    ),
             )
-            .child(bot_button)
-            .children(host_line)
+            .children(self.over(px(bottom + 4.0), theme, cx))
+    }
+
+    /// 입력 카드 위에 뜨는 목록과 확인창
+    fn over(&mut self, bottom: Pixels, theme: Theme, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let shown: Vec<AnyElement> = [
+            self.render_file_mention_popup(theme, cx)
+                .map(IntoElement::into_any_element),
+            self.render_mention_popup(theme, cx)
+                .map(IntoElement::into_any_element),
+            self.render_plan(theme, cx)
+                .map(IntoElement::into_any_element),
+            self.render_run(theme, cx)
+                .map(IntoElement::into_any_element),
+            self.render_runs(theme, cx)
+                .map(IntoElement::into_any_element),
+            self.render_inbox(theme, cx)
+                .map(IntoElement::into_any_element),
+            self.render_proofs(theme, cx)
+                .map(IntoElement::into_any_element),
+            self.render_processes(theme, cx)
+                .map(IntoElement::into_any_element),
+            self.render_confirm(theme)
+                .map(IntoElement::into_any_element),
+            self.render_check(theme).map(IntoElement::into_any_element),
+            self.render_tune(theme, cx)
+                .map(IntoElement::into_any_element),
+            self.render_palette(theme, cx)
+                .map(IntoElement::into_any_element),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!shown.is_empty()).then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(bottom)
+                .px(px(MARGIN))
+                .flex()
+                .flex_col()
+                .items_center()
+                .children(shown)
+        })
     }
 
     fn render_graph(
@@ -1248,6 +1357,43 @@ impl Jihwi {
         strokes
     }
 
+    pub(crate) fn press_node(
+        &mut self,
+        index: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 확인하는 동안 다른 세션이 대상처럼 보이지 않게 한다.
+        if index >= self.layout.nodes.len() || self.asking() {
+            return;
+        }
+        let node = &self.layout.nodes[index].node;
+        let (address, run) = (node.address.clone(), node.agent == "orca-run");
+        self.select(index, window, cx);
+        if self.bot_open() && !run {
+            self.insert_session_mention(&address, window, cx);
+        } else if event.modifiers.platform && !run {
+            self.toggle_pick_address(&address, cx);
+        }
+    }
+
+    /// 그 세션에 할 수 있는 일을 모두 보여준다.
+    pub(crate) fn menu_of(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index < self.layout.nodes.len() && self.can_show_commands() {
+            self.select(index, window, cx);
+            self.show_commands(&ShowCommands, window, cx);
+        }
+    }
+
+    /// 멈춘 듯한 세션은 사람을 기다리는 것으로 보인다.
+    pub(crate) fn mark_of(&self, node: &graph::Node) -> Progress {
+        match self.troubles.contains_key(&node.address) {
+            true => Progress::Waiting,
+            false => self.progress(node),
+        }
+    }
+
     fn render_node(
         &self,
         index: usize,
@@ -1266,7 +1412,7 @@ impl Jihwi {
             .and_then(|c| c.rsplit('/').next())
             .unwrap_or("");
         let vital = self.vital(node);
-        let progress = self.progress(node);
+        let progress = self.mark_of(node);
         let model = vital.model.as_deref().map(short_model).unwrap_or_default();
         let model = model.to_owned();
         let effort = vital.effort.clone().unwrap_or_default();
@@ -1280,8 +1426,6 @@ impl Jihwi {
         let percent = vital.usage.and_then(|u| u.percent());
         let proc_metrics = self.metrics.sessions.get(&node.address).copied();
         let status = self.progress_label(node);
-        let stuck = self.troubles.contains_key(&node.address);
-        let progress = if stuck { Progress::Waiting } else { progress };
         let spoken = [
             service(&node.agent).to_owned(),
             model.clone(),
@@ -1324,7 +1468,7 @@ impl Jihwi {
         } else if is_done {
             color(theme.active).opacity(0.45)
         } else {
-            color(theme.panel)
+            color(theme.border)
         };
         let bg_color = if selected {
             color(theme.selection)
@@ -1346,7 +1490,7 @@ impl Jihwi {
             .w(px(NODE_WIDTH))
             .h(px(NODE_HEIGHT))
             .px(px(10.0))
-            .rounded(px(6.0))
+            .rounded(px(10.0))
             .border_1()
             .border_color(border_color)
             .bg(bg_color)
@@ -1356,36 +1500,16 @@ impl Jihwi {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    // 확인하는 동안 다른 세션이 대상처럼 보이지 않게 한다.
-                    if index < this.layout.nodes.len() && !this.asking() {
-                        if this.bot_open() && !run {
-                            let addr = this.layout.nodes[index].node.address.clone();
-                            this.select(index, window, cx);
-                            this.insert_session_mention(&addr, window, cx);
-                            return;
-                        }
-                        if event.modifiers.platform && !run {
-                            let addr = this.layout.nodes[index].node.address.clone();
-                            this.select(index, window, cx);
-                            this.toggle_pick_address(&addr, cx);
-                            return;
-                        }
-                        this.select(index, window, cx);
-                        if event.click_count == 2 {
-                            this.open(&Open, window, cx);
-                        }
+                    this.press_node(index, event, window, cx);
+                    if event.click_count == 2 && !event.modifiers.platform && !this.asking() {
+                        this.open(&Open, window, cx);
                     }
                 }),
             )
             // 오른쪽 클릭은 그 세션에 할 수 있는 일을 모두 보여준다.
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
-                    if index < this.layout.nodes.len() && this.can_show_commands() {
-                        this.select(index, window, cx);
-                        this.show_commands(&ShowCommands, window, cx);
-                    }
-                }),
+                cx.listener(move |this, _, window, cx| this.menu_of(index, window, cx)),
             )
             .child(self.render_icon(&node.agent, 24.0, theme))
             .child(
@@ -1605,7 +1729,9 @@ impl Jihwi {
             .h_full()
             .flex_none()
             .relative()
-            .bg(color(theme.panel))
+            .when(!(self.chats() && self.chat_wide), |el| {
+                el.border_l_1().border_color(color(theme.border))
+            })
             .text_size(px(13.0));
         let body =
             match self.chats() {
@@ -1813,6 +1939,10 @@ impl Jihwi {
                     close,
                 ];
             }
+            Purpose::Tune => {
+                let turn = arrows("←→", "바꾸기");
+                return vec![arrows("↑↓", "항목"), turn, enter("적용"), close];
+            }
             Purpose::Settings => {
                 return vec![arrows("↑↓", "항목"), arrows("←→", "바꾸기"), close];
             }
@@ -1857,7 +1987,13 @@ impl Jihwi {
             hints.push((keys, "이동", None));
         }
         // 지우기와 연결은 ⌘K 목록에만 두어 한 줄에 들어가게 한다.
+        // 왼쪽 메뉴에 늘 보이는 키도 뺀다.
         let mut hidden = vec![
+            "cmd-n",
+            "cmd-k",
+            "cmd-i",
+            "cmd-b",
+            "cmd-,",
             "cmd-r",
             "cmd-q",
             "cmd-l",
@@ -1871,7 +2007,7 @@ impl Jihwi {
             "cmd-backspace",
         ];
         if self.detail == Detail::Open {
-            hidden.extend(["cmd-shift-e", "cmd-,"]);
+            hidden.push("cmd-shift-e");
         }
         if self.purpose() == Purpose::Instruct {
             hints.push(("⇧↩".into(), "줄바꿈", None));
@@ -1885,7 +2021,11 @@ impl Jihwi {
         hints
     }
 
-    fn render_bottom(&self, theme: Theme, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn render_hints(
+        &self,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let warning = self.works.warning.clone();
         let picked_badge = (self.browsing() && !self.picked.is_empty())
             .then(|| format!("선택 {}개", self.picked.len()));
@@ -1914,52 +2054,40 @@ impl Jihwi {
                     })
             });
         div()
-            .h(px(self.bottom_height(cx)))
-            .flex_none()
-            .px(px(MARGIN))
-            .pt(px(10.0))
+            .flex_1()
+            .min_w_0()
+            // 다 들어가지 않는 안내는 다음 줄로 밀려 통째로 숨는다.
+            .h(px(20.0))
+            .line_height(px(20.0))
             .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .border_t_1()
-            .border_color(color(theme.selection))
-            .child(
+            .flex_wrap()
+            .gap_x(px(16.0))
+            .overflow_hidden()
+            .text_size(px(12.0))
+            .text_color(color(theme.muted))
+            .children(picked_badge.map(|text| {
                 div()
-                    .text_size(px(15.0))
-                    .line_height(px(24.0))
-                    .child(self.input.clone()),
-            )
-            .child(
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(theme.attention))
+                    .child(text)
+            }))
+            .children(target_badge.map(|(text, ink)| {
                 div()
-                    .flex()
-                    .gap(px(18.0))
-                    .overflow_hidden()
-                    .text_size(px(12.0))
-                    .text_color(color(theme.muted))
-                    .children(picked_badge.map(|text| {
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(theme.attention))
-                            .child(text)
-                    }))
-                    .children(target_badge.map(|(text, ink)| {
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(ink))
-                            .child(text)
-                    }))
-                    .children(warning.map(|text| {
-                        div()
-                            .flex_none()
-                            .max_w(px(640.0))
-                            .truncate()
-                            .text_color(color(theme.attention))
-                            .child(one_line(&text))
-                    }))
-                    .children(hints),
-            )
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(ink))
+                    .child(text)
+            }))
+            .children(warning.map(|text| {
+                div()
+                    .flex_none()
+                    .max_w(px(640.0))
+                    .truncate()
+                    .text_color(color(theme.attention))
+                    .child(one_line(&text))
+            }))
+            .children(hints)
     }
 }
 
@@ -1976,14 +2104,14 @@ pub(crate) fn popup(
         .id(id)
         .aria_label(label)
         .occlude()
-        .absolute()
-        .left(px(MARGIN - 10.0))
-        .bottom(px(BOTTOM + 4.0))
+        .flex_none()
         .w(px(width))
+        .max_w_full()
         .p(px(6.0))
-        .rounded(px(8.0))
+        .rounded(px(12.0))
         .border_1()
-        .border_color(color(theme.line))
+        .border_color(color(theme.border))
+        .shadow_lg()
         .bg(color(theme.panel))
         .text_size(px(13.0))
 }
@@ -1994,7 +2122,7 @@ pub(crate) fn row(theme: Theme, current: bool) -> gpui::Div {
         .gap(px(10.0))
         .px(px(10.0))
         .line_height(px(28.0))
-        .rounded(px(5.0))
+        .rounded(px(7.0))
         .when(current, |el| el.bg(color(theme.selection)))
 }
 
@@ -2067,37 +2195,13 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::finish))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::quit))
-            .relative()
             .size_full()
             .flex()
-            .flex_col()
             .font_family(".SystemUIFont")
             .bg(color(theme.background))
             .text_color(color(theme.text))
-            .child(self.render_top(theme, cx))
-            .child(div().flex_1().min_h_0().flex().map(|el| {
-                match self.render_flows(theme, window, cx) {
-                    Some(flows) => el.child(flows),
-                    None => el
-                        .child(self.render_graph(theme, window, cx))
-                        .children(self.render_detail(theme, window, cx))
-                        .children(self.render_bot(theme)),
-                }
-            }))
-            .child(self.render_bottom(theme, cx))
-            .children(self.render_file_mention_popup(theme, cx))
-            .children(self.render_mention_popup(theme, cx))
-            .children(self.render_draft(theme, cx))
-            .children(self.render_plan(theme, cx))
-            .children(self.render_run(theme, cx))
-            .children(self.render_runs(theme, cx))
-            .children(self.render_inbox(theme, cx))
-            .children(self.render_proofs(theme, cx))
-            .children(self.render_processes(theme, cx))
-            .children(self.render_confirm(theme))
-            .children(self.render_check(theme))
-            .children(self.render_settings(theme, cx))
-            .children(self.render_palette(theme, cx))
+            .child(self.render_sidebar(theme, cx))
+            .child(self.render_main(theme, window, cx))
     }
 }
 

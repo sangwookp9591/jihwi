@@ -7,6 +7,7 @@ pub mod edit;
 pub mod flowlog;
 pub mod graph;
 pub mod hook;
+pub mod host;
 pub mod layout;
 pub mod ledger;
 pub mod living;

@@ -9,13 +9,14 @@ mod macos;
 use anyhow::{Context as _, Result};
 use gpui::{
     App, AsyncApp, Bounds, QuitMode, TaskExt, TitlebarOptions, WeakEntity, WindowBounds,
-    WindowOptions, prelude::*, px, size,
+    WindowOptions, point, prelude::*, px, size,
 };
 use jihwi_app::{
     command, icons,
     view::{BudgetLine, Jihwi},
 };
 use jihwi_core::{
+    host::Hosts,
     living,
     metrics::{self, Meter},
     model::Fact,
@@ -38,6 +39,13 @@ fn main() -> Result<()> {
         let library = jihwi_core::workflow::Library::new(home.join(".jihwi"));
         return jihwi_core::mcp::serve(&library, std::io::stdin().lock(), std::io::stdout());
     }
+    if std::env::args().nth(1).as_deref() == Some("host") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [folder, id] = &args[..] else {
+            anyhow::bail!("폴더와 이름이 필요함");
+        };
+        return jihwi_core::host::serve(Path::new(folder), id);
+    }
     find_clis(&home);
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -45,13 +53,15 @@ fn main() -> Result<()> {
             command::bind(cx);
             cx.set_app_identity("io.github.sangwookp9591.jihwi", "Jihwi");
             cx.set_reduce_motion(system_reduces_motion());
-            let bounds = Bounds::centered(None, size(px(1180.0), px(780.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1320.0), px(860.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Jihwi".into()),
-                    ..Default::default()
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(16.0), px(16.0))),
                 }),
+                window_min_size: Some(size(px(960.0), px(600.0))),
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| {
@@ -59,10 +69,18 @@ fn main() -> Result<()> {
                     let mut view = Jihwi::new(window, cx);
                     let folder = home.join("Library/Application Support/jihwi");
                     view.load_settings(folder.join("settings.json"));
+                    let hosts = std::env::current_exe()
+                        .context("실행 파일을 찾을 수 없음")
+                        .and_then(|exe| Hosts::new(home.join(".jihwi/hosts"), exe));
+                    let hosted = hosts.map(|hosts| view.use_hosts(hosts));
                     // 공백이 든 경로를 못 다루는 도구가 많아 홈 폴더에 둔다.
                     let grounds = home.join(".jihwi/worktrees");
                     view.load_runs(&folder.join("runs.sqlite"), grounds);
                     view.load_flows(home.join(".jihwi"), Some(jihwi_core::hook::PORT), cx);
+                    match hosted {
+                        Ok(()) => view.load_sessions(cx),
+                        Err(e) => view.set_error(format!("앱을 끄면 세션도 끝남. {e:#}"), cx),
+                    }
                     view
                 });
                 let weak = view.downgrade();
@@ -101,8 +119,8 @@ fn main() -> Result<()> {
                 let quitting = weak.clone();
                 cx.on_app_quit(move |cx| {
                     macos::clear_quit_guard();
-                    // 창이 이미 닫혔으면 세션은 Drop에서 끝난다.
-                    quitting.update(cx, |view, _| view.close_all()).ok();
+                    // 세션은 저마다의 프로세스에 남고, 다시 켜면 붙는다.
+                    quitting.update(cx, |view, _| view.leave_all()).ok();
                     // 여기서 돌려준 일은 0.2초만 기다려 주므로 끝날 때까지 직접 기다린다.
                     living::end_all();
                     async {}
