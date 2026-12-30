@@ -1944,6 +1944,10 @@ impl Jihwi {
                 .map(|(yes, why)| (ask.id.clone(), yes, format!("{why}: {}", ask.title))),
             _ => None,
         };
+        let waits = match &update {
+            Update::Ask(ask) if answer.is_none() => Some(ask.title.clone()),
+            _ => None,
+        };
         let answered_by = match &update {
             Update::Model(model) => Some(model.clone()),
             Update::Started { model, .. } => model.clone(),
@@ -1962,6 +1966,15 @@ impl Jihwi {
             work.record.apply(Update::Settled(id));
             work.record.push(Line::Tool(note));
         }
+        let run = place.as_ref().filter(|_| waits.is_some());
+        let run = run.and_then(|p| self.run_of(p)?.origin.as_ref());
+        if let (Some(origin), Some(what)) = (run, waits) {
+            let title = format!("{} #{}: 허락을 기다림", origin.name, origin.number);
+            self.tell_person(&old, title, what, cx);
+        }
+        let Some(work) = self.works.by_key_mut(key) else {
+            return;
+        };
         if !matches!(work.record.state, State::Starting | State::Failed) {
             for text in std::mem::take(&mut work.waiting) {
                 work.agent.send(&text);

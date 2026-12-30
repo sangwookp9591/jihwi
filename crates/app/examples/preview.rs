@@ -644,7 +644,31 @@ fn flows(
     shot(
         &[tab, || Box::new(MoveRight), down, down, down, down, down],
         "flow-replay",
-    )
+    )?;
+    for (new, file) in [(true, "flow-drawing"), (false, "flow-changing")] {
+        let tab: fn() -> Box<dyn gpui::Action> = || Box::new(command::NextAttention);
+        let keys = if new { vec![] } else { vec![esc, tab] };
+        window.update(cx, |view, _, cx| {
+            let task = "매일 아침 문서의 깨진 링크를 찾아 고치고, 고친 것을 내가 확인하게 해 줘";
+            let stop = view.start_thinking(task.into(), "claude opus-5-6 medium".into(), new, cx);
+            for news in [
+                "생각하는 중",
+                "docs/README.md 살펴보는 중",
+                "`https?://` 찾는 중",
+                "링크 검사 명령이 이미 있어 그것을 쓰겠습니다.",
+                "답을 정한 형식으로 적는 중",
+            ] {
+                view.hear_news(&stop, news.into(), cx);
+            }
+        })?;
+        cx.run_until_parked();
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+        for key in keys {
+            cx.update_window(any, |_, window, cx| window.dispatch_action(key(), cx))?;
+        }
+    }
+    Ok(())
 }
 
 fn models() -> Vec<Choice> {

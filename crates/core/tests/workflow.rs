@@ -507,6 +507,10 @@ fn a_model_can_draw_a_flow_but_not_give_itself_power() {
     assert_eq!((made.flow.version, made.bots.len()), (1, 1));
     let error = accept(answer("git push"), None, folder, &[], &[]).unwrap_err();
     assert!(error.to_string().contains("push"));
+    let mut lonely = answer("cargo test");
+    lonely["steps"][0]["keep"] = true.into();
+    let lonely = accept(lonely, None, folder, &[], &[]).unwrap();
+    assert!(!lonely.flow.steps[0].keep, "이어 쓸 앞 단계가 없음");
 
     let mut now = made.flow.clone();
     now.enabled = true;

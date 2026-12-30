@@ -3,7 +3,7 @@
 //! 폴더를 읽기만 하고 고치지 못하는 상태로 공식 CLI를 한 번 부른다. 답은 정해진 JSON으로 받는다.
 
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -107,11 +107,7 @@ pub fn schema() -> Value {
 
 /// 답이 올 때까지 기다린다. `stop`이 켜지면 CLI를 끝내고 돌아온다.
 pub fn split(request: &Request, rules: &Rules, stop: &AtomicBool) -> Result<Vec<Piece>> {
-    let mut prompt = prompt(&request.task, rules);
-    if request.provider == Provider::Agy {
-        // 물어볼 사람이 없는 실행에서는 명령이 거부되고, 그러면 답 없이 끝난다.
-        prompt += "\n명령은 실행하지 말고 파일을 읽고 찾는 도구만 쓰세요.\n";
-    }
+    let prompt = prompt(&request.task, rules);
     parse(ask(request, &prompt, &schema(), stop)?)
 }
 
@@ -122,16 +118,40 @@ pub(crate) fn ask(
     schema: &Value,
     stop: &AtomicBool,
 ) -> Result<Value> {
+    ask_telling(request, prompt, schema, stop, &|_| {})
+}
+
+/// 모델이 무엇을 하는지 한 줄씩 전하는 곳
+pub type Tell<'a> = &'a (dyn Fn(String) + Sync);
+
+/// `ask`와 같고, 답을 기다리는 동안 하는 일을 `tell`로 전한다.
+pub(crate) fn ask_telling(
+    request: &Request,
+    prompt: &str,
+    schema: &Value,
+    stop: &AtomicBool,
+    tell: Tell,
+) -> Result<Value> {
+    let mut prompt = prompt.to_owned();
+    if request.provider == Provider::Agy {
+        // 물어볼 사람이 없는 실행에서는 명령이 거부되고, 그러면 답 없이 끝난다.
+        prompt += "\n명령은 실행하지 말고 파일을 읽고 찾는 도구만 쓰세요.\n";
+    }
     let folder = Temporary::new()?;
-    let mut command = command(request, prompt, schema, &folder.0)?;
-    let output = run(&mut command, prompt, stop)?;
+    let mut command = command(request, &prompt, schema, &folder.0)?;
+    let hear = |line: &Value| {
+        if let Some(news) = news(request.provider, line, &request.cwd) {
+            tell(news);
+        }
+    };
+    let reply = run(&mut command, &prompt, stop, &hear)?;
     Ok(match request.provider {
         Provider::Codex => {
             let text = std::fs::read(folder.0.join("answer.json")).context("답이 없음")?;
             serde_json::from_slice(&text).context("답을 해석할 수 없음")?
         }
         Provider::Claude | Provider::Agy => {
-            let reply: Value = serde_json::from_str(&output).context("답을 해석할 수 없음")?;
+            ensure!(!reply.is_null(), "답이 없음");
             let denied = reply["denied_actions"]
                 .as_array()
                 .is_some_and(|d| !d.is_empty());
@@ -154,12 +174,102 @@ pub fn parse(answer: Value) -> Result<Vec<Piece>> {
     Ok(answer.steps)
 }
 
+/// CLI가 내보낸 한 줄이 사람에게 알릴 만한 일이면 우리말로 적는다.
+fn news(provider: Provider, line: &Value, cwd: &Path) -> Option<String> {
+    let used = |name: &str, input: &Value| {
+        let find = |keys: &[&str]| keys.iter().find_map(|k| input[*k].as_str());
+        if name == "StructuredOutput" {
+            return "답을 정한 형식으로 적는 중".to_owned();
+        }
+        if let Some(path) = find(&["file_path", "Path", "path", "AbsolutePath"]) {
+            let path = Path::new(path);
+            let short = path
+                .strip_prefix(cwd)
+                .ok()
+                .or(path.file_name().map(Path::new));
+            let short = short.filter(|p| !p.as_os_str().is_empty());
+            let short = short.map_or_else(|| "폴더".into(), |p| p.display().to_string());
+            return format!("{short} 살펴보는 중");
+        }
+        match find(&["pattern", "query", "Query", "Pattern"]) {
+            Some(what) => format!("`{what}` 찾는 중"),
+            None => format!("{name} 쓰는 중"),
+        }
+    };
+    let said = |text: &str| {
+        let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+        // 정한 형식의 답은 사람이 읽을 글이 아니다.
+        Some(match first.starts_with('{') {
+            true => "답을 적음".to_owned(),
+            false => first.chars().take(200).collect(),
+        })
+    };
+    let thinking = || Some("생각하는 중".to_owned());
+    match provider {
+        Provider::Claude => {
+            if line["type"] == "system" && line["subtype"] == "init" {
+                return thinking();
+            }
+            let parts = line["message"]["content"].as_array()?;
+            let parts = parts.iter().filter(|_| line["type"] == "assistant");
+            parts
+                .filter_map(|p| match p["type"].as_str()? {
+                    "tool_use" => Some(used(p["name"].as_str()?, &p["input"])),
+                    "text" => said(p["text"].as_str()?),
+                    "thinking" => thinking(),
+                    _ => None,
+                })
+                .next_back()
+        }
+        Provider::Codex => {
+            let item = &line["item"];
+            match (line["type"].as_str()?, item["type"].as_str()) {
+                ("turn.started", _) => thinking(),
+                ("item.started", Some("command_execution")) => {
+                    said(item["command"].as_str()?).map(|c| format!("$ {c}"))
+                }
+                ("item.completed", Some("agent_message" | "reasoning")) => {
+                    said(item["text"].as_str()?)
+                }
+                _ => None,
+            }
+        }
+        Provider::Agy => {
+            let step = &line["step_update"];
+            if line["event"] == "init" {
+                return thinking();
+            }
+            match (step["state"].as_str()?, step["step_type"].as_str()?) {
+                ("ACTIVE", "tool") => Some(used(
+                    step["tool_name"].as_str()?,
+                    &step["tool_info"]["parameters"],
+                )),
+                ("ACTIVE", "agent_response") => Some("글을 쓰는 중".into()),
+                ("DONE", "tool") => thinking(),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// 마지막 답이거나 실패한 까닭이 든 줄이면 그 내용
+fn last_word(line: &Value) -> Option<Value> {
+    match (line["type"].as_str(), line["event"].as_str()) {
+        (Some("result"), _) => Some(line.clone()),
+        (_, Some("result")) => Some(line["result"].clone()),
+        (Some("turn.failed"), _) => Some(json!({"result": line["error"]["message"]})),
+        (Some("error"), _) => Some(json!({"result": line["message"]})),
+        _ => None,
+    }
+}
+
 fn command(request: &Request, prompt: &str, schema: &Value, folder: &Path) -> Result<Command> {
     let mut command = Command::new(request.provider.name());
     let schema = schema.to_string();
     match request.provider {
         Provider::Claude => {
-            command.args(["-p", "--output-format", "json", "--json-schema", &schema]);
+            command.args(["-p", "--output-format", "stream-json", "--verbose"]);
+            command.args(["--json-schema", &schema]);
             command.args(["--tools", "Read,Grep,Glob", "--no-session-persistence"]);
             // 사용자의 훅, 플러그인, MCP 서버가 함께 돌지 않게 한다.
             command.args(["--safe-mode", "--model", &request.model]);
@@ -167,7 +277,7 @@ fn command(request: &Request, prompt: &str, schema: &Value, folder: &Path) -> Re
         Provider::Codex => {
             let file = folder.join("schema.json");
             std::fs::write(&file, &schema)?;
-            command.args(["exec", "-s", "read-only", "--ephemeral"]);
+            command.args(["exec", "--json", "-s", "read-only", "--ephemeral"]);
             command.args(["--skip-git-repo-check", "--ignore-user-config"]);
             command.args(["--web-search", "disabled", "--no-subagents"]);
             command.arg("--output-schema").arg(file);
@@ -176,7 +286,8 @@ fn command(request: &Request, prompt: &str, schema: &Value, folder: &Path) -> Re
         }
         Provider::Agy => {
             command.args(["--print", prompt, "--mode", "plan", "--sandbox"]);
-            command.args(["--output-format", "json", "--json-schema", &schema]);
+            command.args(["--output-format", "stream-json"]);
+            command.args(["--json-schema", &schema]);
             command.args(["--model", &request.model]);
         }
     }
@@ -190,7 +301,23 @@ fn command(request: &Request, prompt: &str, schema: &Value, folder: &Path) -> Re
     Ok(command)
 }
 
-fn run(command: &mut Command, prompt: &str, stop: &AtomicBool) -> Result<String> {
+/// 한 줄씩 `hear`에 전하고 마지막 답을 돌려준다. 답이 든 줄이 없으면 null이다.
+fn run(
+    command: &mut Command,
+    prompt: &str,
+    stop: &AtomicBool,
+    hear: &(dyn Fn(&Value) + Sync),
+) -> Result<Value> {
+    thread::scope(|scope| run_in(scope, command, prompt, stop, hear))
+}
+
+fn run_in<'s>(
+    scope: &'s thread::Scope<'s, '_>,
+    command: &mut Command,
+    prompt: &str,
+    stop: &AtomicBool,
+    hear: &'s (dyn Fn(&Value) + Sync),
+) -> Result<Value> {
     let program = command.get_program().to_string_lossy().into_owned();
     command
         .stdin(Stdio::piped())
@@ -199,14 +326,21 @@ fn run(command: &mut Command, prompt: &str, stop: &AtomicBool) -> Result<String>
     let (mut child, _living) =
         living::spawn(command).with_context(|| format!("{program} 실행 불가"))?;
     let mut stdin = child.stdin.take().context("stdin 없음")?;
-    let mut stdout = child.stdout.take().context("stdout 없음")?;
+    let stdout = child.stdout.take().context("stdout 없음")?;
     let mut stderr = child.stderr.take().context("stderr 없음")?;
     let prompt = prompt.to_owned();
     thread::spawn(move || stdin.write_all(prompt.as_bytes()).ok());
-    let output = thread::spawn(move || {
-        let mut text = Vec::new();
-        stdout.read_to_end(&mut text).ok();
-        String::from_utf8_lossy(&text).into_owned()
+    let output = scope.spawn(move || {
+        let mut last = Value::Null;
+        let lines = BufReader::new(stdout).split(b'\n');
+        for line in lines.map_while(|l| l.ok()) {
+            let Ok(line) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            hear(&line);
+            last = last_word(&line).unwrap_or(last);
+        }
+        last
     });
     let errors = thread::spawn(move || {
         let mut text = Vec::new();
@@ -232,18 +366,17 @@ fn run(command: &mut Command, prompt: &str, stop: &AtomicBool) -> Result<String>
         }
         thread::sleep(Duration::from_millis(50));
     };
-    let output = output.join().unwrap_or_default();
+    let reply = output.join().unwrap_or_default();
     if !status.success() {
         let errors = errors.join().unwrap_or_default();
         let last = errors.lines().rev().find(|l| !l.trim().is_empty());
-        let reply: Value = serde_json::from_str(&output).unwrap_or_default();
         let reason = reply["result"]
             .as_str()
             .or(last)
             .unwrap_or("이유를 알 수 없음");
         bail!("{program} 실패: {reason}");
     }
-    Ok(output)
+    Ok(reply)
 }
 
 /// 쓰고 나면 지우는 폴더
@@ -263,5 +396,53 @@ impl Temporary {
 impl Drop for Temporary {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heard(provider: Provider, line: &str) -> Option<String> {
+        news(
+            provider,
+            &serde_json::from_str(line).unwrap(),
+            Path::new("/w/shop"),
+        )
+    }
+
+    #[test]
+    fn each_cli_tells_what_it_is_doing() {
+        let claude = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/w/shop/src/a.rs"}}]}}"#;
+        assert_eq!(
+            heard(Provider::Claude, claude).unwrap(),
+            "src/a.rs 살펴보는 중"
+        );
+        // 도구의 결과에는 파일 내용이 들어 있으므로 보이지 않는다.
+        let result = r#"{"type":"user","message":{"content":[{"type":"text","text":"비밀"}]}}"#;
+        assert_eq!(heard(Provider::Claude, result), None);
+        let codex =
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"n\":0}"}}"#;
+        assert_eq!(heard(Provider::Codex, codex).unwrap(), "답을 적음");
+        let agy = r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"/etc/x.md"}}}}"#;
+        assert_eq!(heard(Provider::Agy, agy).unwrap(), "x.md 살펴보는 중");
+    }
+
+    #[test]
+    fn the_answer_is_the_last_result_line() {
+        let run = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            run(&mut command, "", &AtomicBool::new(false), &|_| {})
+        };
+        let agy = r#"echo '{"event":"init"}'; echo 알림; echo '{"event":"result","result":{"structured_output":{"n":1}}}'"#;
+        assert_eq!(run(agy).unwrap()["structured_output"]["n"], 1);
+        let failed = r#"echo '{"type":"turn.failed","error":{"message":"한도를 다 씀"}}'; exit 1"#;
+        assert!(
+            run(failed)
+                .unwrap_err()
+                .to_string()
+                .contains("한도를 다 씀")
+        );
     }
 }

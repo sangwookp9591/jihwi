@@ -43,6 +43,7 @@ fn main() -> Result<()> {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             command::bind(cx);
+            cx.set_app_identity("io.github.sangwookp9591.jihwi", "Jihwi");
             cx.set_reduce_motion(system_reduces_motion());
             let bounds = Bounds::centered(None, size(px(1180.0), px(780.0)), cx);
             let options = WindowOptions {
@@ -65,6 +66,15 @@ fn main() -> Result<()> {
                     view
                 });
                 let weak = view.downgrade();
+                let shown_window = window.window_handle();
+                cx.on_system_notification_response(move |_, cx| {
+                    cx.activate(true);
+                    shown_window
+                        .update(cx, |_, window, cx| {
+                            window.dispatch_action(Box::new(command::Flows), cx);
+                        })
+                        .ok();
+                });
                 let closing = weak.clone();
                 window.on_window_should_close(cx, move |_, cx| {
                     closing

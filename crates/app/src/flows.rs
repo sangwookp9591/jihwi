@@ -7,6 +7,7 @@ use std::{
         Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use anyhow::{Context as _, Result};
@@ -19,7 +20,7 @@ use jihwi_core::{
     flowlog::Entry,
     hook::{self, Auth, Delivery, Hook, Hooks, Server},
     plan::Kind,
-    planner::Request,
+    planner::{Request, Tell},
     routing::{Duty, Need},
     run::{Origin, Phase, Run},
     session::Ask,
@@ -29,7 +30,9 @@ use jihwi_core::{
 use crate::{
     command::{Flows as OpenFlows, Skill},
     flow_edit::Act,
+    notify::Told,
     plan::{turn_effort, turn_model},
+    progress::short_model,
     run::{End, Place},
     view::{Detail, Jihwi},
     work::{Confirm, Mode, Purpose, shorten},
@@ -50,10 +53,25 @@ pub type DraftTask = Arc<
             &[Bot],
             &jihwi_core::routing::Rules,
             &AtomicBool,
+            Tell,
         ) -> Result<Drafted>
         + Send
         + Sync,
 >;
+
+/// 모델이 그리는 중인 일
+pub(crate) struct Thinking {
+    pub stop: Arc<AtomicBool>,
+    /// 새로 그리는지. 아니면 보고 있던 것을 고친다.
+    pub new: bool,
+    pub task: String,
+    pub model: String,
+    pub began: Instant,
+    /// 지금까지 한 일과 그때
+    pub news: Vec<(Instant, String)>,
+}
+
+const MAX_NEWS: usize = 200;
 
 /// 입력줄에 쓰는 글의 쓰임
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -138,7 +156,8 @@ pub(crate) struct Flows {
     pub linking: Option<String>,
     /// 바꾸기 전과 바꾼 뒤
     pub undo: Vec<(Workflow, Workflow)>,
-    pub thinking: Option<Arc<AtomicBool>>,
+    pub thinking: Option<Thinking>,
+    pub told: Told,
     pub scroll: ScrollHandle,
     /// 오른쪽 패널
     pub detail: ScrollHandle,
@@ -174,6 +193,7 @@ impl Default for Flows {
             linking: None,
             undo: Vec::new(),
             thinking: None,
+            told: Told::default(),
             scroll: ScrollHandle::new(),
             detail: ScrollHandle::new(),
         }
@@ -529,6 +549,7 @@ impl Jihwi {
         }
         self.start_flows(cx);
         self.settle_flows(cx);
+        self.tell_runs(cx);
         if matches!(self.works.mode, Mode::Flows) {
             self.load_entries();
             cx.notify();
@@ -732,6 +753,8 @@ impl Jihwi {
         }
         // 바꾼 것을 사람이 버렸으면 성공으로 보지 않는다.
         if run.done() && (merged || !run.changed()) {
+            let title = format!("{} #{}", origin.name, origin.number);
+            self.tell_person(&run.id, title, "모두 끝남".into(), cx);
             self.follow_flow(run, true);
         }
         self.start_flows(cx);
@@ -1017,8 +1040,8 @@ impl Jihwi {
         if typed && !matches!(self.flows.want, Want::Field(_)) {
             return true;
         }
-        if let Some(stop) = self.flows.thinking.take() {
-            stop.store(true, Ordering::Release);
+        if self.flows.thinking.is_some() {
+            self.stop_drafting();
         } else if self.flows.want != Want::Edit {
             self.flows.want = Want::Edit;
         } else if self.flows.linking.take().is_some() || self.flows.field.take().is_some() {
@@ -1036,8 +1059,8 @@ impl Jihwi {
     }
 
     pub(crate) fn stop_drafting(&mut self) {
-        if let Some(stop) = self.flows.thinking.take() {
-            stop.store(true, Ordering::Release);
+        if let Some(thinking) = self.flows.thinking.take() {
+            thinking.stop.store(true, Ordering::Release);
         }
     }
 
@@ -1359,9 +1382,10 @@ impl Jihwi {
             .context("설계를 맡길 모델이 없음")?;
         let now = self.flows.flow().filter(|_| !new).cloned();
         let step = self.picked_step().filter(|_| !new).zip(now.as_ref());
+        let asked = text.to_owned();
         let text = match step.map(|(at, f)| &f.steps[at]) {
             Some(node) => format!("{text}\n\n(고른 단계: `{}` {})", node.key, node.title),
-            None => text.to_owned(),
+            None => asked.clone(),
         };
         let request = Request {
             task: text,
@@ -1372,36 +1396,102 @@ impl Jihwi {
             effort: choice.efforts.get(choice.default_effort()).cloned(),
             model: choice.model,
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        self.flows.thinking = Some(stop.clone());
+        let label = [
+            Some(request.provider.name()),
+            Some(short_model(&request.model)),
+            request.effort.as_deref(),
+        ];
+        let label = label.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let stop = self.start_thinking(asked, label, now.is_none(), cx);
         self.flows.want = Want::Edit;
         let (draft, rules) = (self.flows.draft.clone(), self.works.rules.clone());
         let (flows, bots) = (self.flows.list.clone(), self.flows.bots.clone());
         let flag = stop.clone();
+        let (tell, mut told) = mpsc::unbounded::<String>();
+        let ours = stop.clone();
         cx.spawn(async move |this, cx| {
-            let work = move || draft(&request, now.as_ref(), &flows, &bots, &rules, &flag);
+            while let Some(news) = told.next().await {
+                let heard = this.update(cx, |this, cx| this.hear_news(&ours, news, cx));
+                if heard.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let work = move || {
+                let tell = |news| {
+                    tell.unbounded_send(news).ok();
+                };
+                draft(&request, now.as_ref(), &flows, &bots, &rules, &flag, &tell)
+            };
             let made = cx.background_spawn(async move { work() }).await;
             this.update(cx, |this, cx| {
                 // 멈췄거나 그사이 다른 것을 시켰으면 버린다.
                 let ours = this.flows.thinking.as_ref();
-                if !ours.is_some_and(|s| Arc::ptr_eq(s, &stop)) {
+                if !ours.is_some_and(|t| Arc::ptr_eq(&t.stop, &stop)) {
                     return;
                 }
                 this.flows.thinking = None;
                 match made {
                     Ok(made) => {
+                        let body = "↩로 확인하고 저장해야 쓸 수 있습니다.".to_owned();
+                        let title = format!("워크플로우를 그림: {}", made.flow.name);
+                        this.tell_person("flow-draft", title, body, cx);
                         this.flows.proposal = Some(made);
                         this.flows.history = false;
                         this.stop_editing();
                         this.flows.spot = None;
                     }
-                    Err(e) => this.works.warning = Some(format!("그리지 못함. {e:#}")),
+                    Err(e) => {
+                        let title = "워크플로우를 그리지 못함".to_owned();
+                        this.tell_person("flow-draft", title, format!("{e:#}"), cx);
+                        this.works.warning = Some(format!("그리지 못함. {e:#}"));
+                    }
                 }
                 cx.notify();
             })
         })
         .detach_and_log_err(cx);
         Ok(())
+    }
+
+    /// 모델이 그리기 시작했다고 화면에 보인다. 돌려준 깃발을 세우면 멈춘다.
+    pub fn start_thinking(
+        &mut self,
+        task: String,
+        model: String,
+        new: bool,
+        cx: &mut Context<Self>,
+    ) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.flows.thinking = Some(Thinking {
+            stop: stop.clone(),
+            new,
+            task,
+            model,
+            began: cx.background_executor().now(),
+            news: Vec::new(),
+        });
+        cx.notify();
+        stop
+    }
+
+    /// 같은 일이 이어지면 줄을 늘리지 않는다.
+    pub fn hear_news(&mut self, stop: &Arc<AtomicBool>, news: String, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let ours = self.flows.thinking.as_mut();
+        let Some(thinking) = ours.filter(|t| Arc::ptr_eq(&t.stop, stop)) else {
+            return;
+        };
+        match thinking.news.last_mut() {
+            Some((at, last)) if *last == news => *at = now,
+            _ => thinking.news.push((now, news)),
+        }
+        if thinking.news.len() > MAX_NEWS {
+            thinking.news.remove(0);
+        }
+        cx.notify();
     }
 
     fn keep_proposal(&mut self) -> Result<()> {
@@ -1649,7 +1739,7 @@ impl Jihwi {
 
     pub(crate) fn flows_placeholder(&self) -> String {
         if self.flows.thinking.is_some() {
-            return "모델이 워크플로우를 그리는 중. esc 멈추기".into();
+            return "모델이 그리는 동안에는 적을 수 없음".into();
         }
         match self.flows.want {
             Want::New => "되풀이할 일을 적으면 모델이 그립니다. tab을 누르면 직접 그리기".into(),

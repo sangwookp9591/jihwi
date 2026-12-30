@@ -1222,9 +1222,10 @@ pub fn draft(
     bots: &[Bot],
     rules: &Rules,
     stop: &AtomicBool,
+    tell: planner::Tell,
 ) -> Result<Drafted> {
     let prompt = ask_for(&request.task, now, flows, bots, rules)?;
-    let answer = planner::ask(request, &prompt, &schema(), stop)?;
+    let answer = planner::ask_telling(request, &prompt, &schema(), stop, tell)?;
     accept(answer, now, &request.cwd, flows, bots)
 }
 
@@ -1340,7 +1341,7 @@ pub fn accept(
             ids.find(|id| !taken(id)).unwrap_or_default()
         }
     };
-    let flow = Workflow {
+    let mut flow = Workflow {
         id,
         name: answer.name,
         about: answer.about,
@@ -1354,6 +1355,10 @@ pub fn accept(
         triggers,
         steps,
     };
+    // 이어 쓸 수 없는 대화는 새로 시작해도 흐름이 같으므로 그림 전체를 버리지 않는다.
+    for at in 0..flow.steps.len() {
+        flow.steps[at].keep &= flow.can_keep(at);
+    }
     flow.check()?;
     // 있던 봇의 역할은 모델이 바꾸지 못한다.
     let new: Vec<Bot> = answer

@@ -5,6 +5,7 @@ mod flow_view;
 pub mod flows;
 pub mod icons;
 pub mod input;
+mod notify;
 pub mod plan;
 mod processes;
 pub mod progress;

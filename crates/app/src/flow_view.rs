@@ -1,7 +1,9 @@
 //! 워크플로우 화면. 왼쪽은 목록, 가운데는 위에서 아래로 흐르는 그래프, 오른쪽은 고른 것의 내용이다.
 
+use std::time::Instant;
+
 use gpui::{
-    AnyElement, Context, FontWeight, Pixels, Role, SharedString, Window, canvas, div, point,
+    AnyElement, App, Context, FontWeight, Pixels, Role, SharedString, Window, canvas, div, point,
     prelude::*, px,
 };
 use jiff::{Timestamp, tz::TimeZone};
@@ -18,9 +20,9 @@ use crate::{
         Skill, Undo, Verify,
     },
     flows::{Item, Spot, Want},
-    progress::short_model,
+    progress::{Progress, short_model},
     theme::{Theme, color},
-    view::{ActionOf, Jihwi, MARGIN, Stroke, row},
+    view::{ActionOf, Jihwi, MARGIN, Stroke, mark, row},
     work::shorten,
 };
 
@@ -242,6 +244,7 @@ impl Jihwi {
             return None;
         }
         let width = f32::from(window.viewport_size().width) - SIDE - DETAIL;
+        let new = self.flows.thinking.as_ref().is_some_and(|t| t.new);
         Some(
             div()
                 .flex_1()
@@ -249,8 +252,91 @@ impl Jihwi {
                 .flex()
                 .text_size(px(13.0))
                 .child(self.render_side(theme, cx))
-                .child(self.render_middle(theme, width, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .children(self.render_thinking(theme, cx))
+                        .when(!new, |el| el.child(self.render_middle(theme, width, cx))),
+                )
                 .child(self.render_spot(theme, cx))
+                .into_any_element(),
+        )
+    }
+
+    /// 모델이 그리는 동안 누가, 얼마나, 무엇을 하는지 보인다.
+    fn render_thinking(&self, theme: Theme, cx: &App) -> Option<AnyElement> {
+        let thinking = self.flows.thinking.as_ref()?;
+        let now = cx.background_executor().now();
+        let since = |at: Instant| format_duration(now.saturating_duration_since(at).as_secs());
+        let muted = color(theme.muted);
+        let verb = if thinking.new {
+            "그리는"
+        } else {
+            "고치는"
+        };
+        let title = format!("워크플로우를 {verb} 중 · {}", since(thinking.began));
+        let small = || div().text_size(px(12.0)).text_color(muted);
+        let last = thinking.news.len().saturating_sub(1);
+        let shown = last.saturating_sub(if thinking.new { 11 } else { 2 });
+        let lines = thinking
+            .news
+            .iter()
+            .enumerate()
+            .skip(shown)
+            .map(|(i, news)| {
+                let ink = if i == last { theme.text } else { theme.muted };
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .text_color(color(ink))
+                    .child(small().flex_none().w(px(64.0)).child({
+                        let at = news.0.saturating_duration_since(thinking.began);
+                        format_duration(at.as_secs())
+                    }))
+                    .child(div().flex_1().min_w_0().truncate().child(news.1.clone()))
+            });
+        let quiet = thinking.news.last().map(|(at, _)| *at);
+        let note = match quiet {
+            Some(at) => format!("{} · 마지막 소식 {} 전", thinking.model, since(at)),
+            None => format!("{} · 답을 기다리는 중", thinking.model),
+        };
+        Some(
+            div()
+                .id("flow-thinking")
+                .role(Role::Status)
+                .aria_label(SharedString::from(title.clone()))
+                .flex_none()
+                .px(px(MARGIN))
+                .pt(px(10.0))
+                .pb(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .when(!thinking.new, |el| {
+                    el.border_b_1().border_color(color(theme.line))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(mark(Progress::Working, "busy", self.glow, theme))
+                        .child(title),
+                )
+                .child(small().child(note))
+                .child(div().py(px(6.0)).line_clamp(3).child(thinking.task.clone()))
+                .children(lines)
+                .child(
+                    small().pt(px(6.0)).child(
+                        "다른 앱을 쓰고 있어도 됩니다. 끝나면 macOS 알림으로 알려 드립니다.",
+                    ),
+                )
                 .into_any_element(),
         )
     }
@@ -314,6 +400,25 @@ impl Jihwi {
         } else {
             let mut bots = false;
             rows.push(label("워크플로우").into_any_element());
+            if let Some(thinking) = self.flows.thinking.as_ref().filter(|t| t.new) {
+                let now = cx.background_executor().now();
+                let took = now.saturating_duration_since(thinking.began).as_secs();
+                rows.push(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(color(theme.selection))
+                        .child(div().truncate().child(thinking.task.clone()))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(color(theme.active))
+                                .child(format!("그리는 중 · {}", format_duration(took))),
+                        )
+                        .into_any_element(),
+                );
+            }
             for (at, item) in self.flows.items().into_iter().enumerate() {
                 let on = at == self.flows.side && self.flows.proposal.is_none();
                 let element = match item {
@@ -330,8 +435,14 @@ impl Jihwi {
                                 .iter()
                                 .any(|p| matches!(p.phase, Phase::Doubtful(_) | Phase::Failed(_)))
                         });
+                        let doing = self.runs_of(&flow.id).find_map(|r| {
+                            let at = r.parts.iter().position(|p| p.phase.active())?;
+                            Some(r.plan.steps[at].title.clone())
+                        });
                         let (note, ink) = if waits {
                             ("사람을 기다림".to_owned(), theme.attention)
+                        } else if let Some(step) = doing {
+                            (format!("실행 중: {step}"), theme.active)
                         } else if !flow.enabled {
                             ("꺼짐".into(), theme.muted)
                         } else if let Some(next) = self.next_time(flow) {
@@ -536,7 +647,7 @@ impl Jihwi {
         } else {
             rows.push(head(
                 "되풀이하는 일을 워크플로우로 만드세요".into(),
-                "↩를 누르면 에러 대응 예시를 보여 주고, 아래에 일을 적으면 모델이 그립니다.".into(),
+                "⌘N을 누르고 할 일을 적으면 모델이 그리고, tab을 한 번 더 누르면 직접 조립합니다. ↩는 에러 대응 예시".into(),
                 theme.muted,
             ));
         }
@@ -548,8 +659,7 @@ impl Jihwi {
             .role(Role::List)
             .aria_label("흐름")
             .flex_1()
-            .min_w_0()
-            .h_full()
+            .min_h_0()
             .flex()
             .flex_col()
             .overflow_y_scroll()

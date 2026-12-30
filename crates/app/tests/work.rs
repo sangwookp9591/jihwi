@@ -2918,7 +2918,7 @@ async fn a_described_flow_is_drawn_and_kept_only_after_enter(cx: &mut TestAppCon
     app.load_flows(&repo, &[]);
     let folder = repo.top().to_owned();
     app.view.update(&mut app.cx, |view, _| {
-        view.replace_draft(Arc::new(move |request, now, _, _, _, _| {
+        view.replace_draft(Arc::new(move |request, now, _, _, _, _, _| {
             assert!(now.is_none());
             let mut made = example(folder.clone(), "");
             made.flow.name = request.task.clone();
@@ -2941,6 +2941,35 @@ async fn a_described_flow_is_drawn_and_kept_only_after_enter(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn drawing_is_told_when_the_person_is_elsewhere(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_app_identity("test.jihwi", "Jihwi"));
+    let repo = Repo::new("flow-told");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    let folder = repo.top().to_owned();
+    app.view.update(&mut app.cx, |view, _| {
+        view.replace_draft(Arc::new(move |request, _, _, _, _, _, tell| {
+            tell("생각하는 중".into());
+            anyhow::ensure!(request.task != "실패", "한도를 다 씀");
+            Ok(example(folder.clone(), ""))
+        }));
+    });
+    app.cx.update(|window, _| window.activate_window());
+    app.keys("cmd-r cmd-n");
+    app.text("링크 고치기");
+    app.keys("enter");
+    assert!(app.cx.shown_system_notifications().is_empty(), "보고 있음");
+    app.keys("escape cmd-n");
+    app.text("실패");
+    app.cx.deactivate_window();
+    app.keys("enter");
+    let told = app.cx.shown_system_notifications();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].title.as_ref(), "워크플로우를 그리지 못함");
+    assert_eq!(told[0].body.as_ref(), "한도를 다 씀");
+}
+
+#[gpui::test]
 async fn a_person_decides_inside_the_replay(cx: &mut TestAppContext) {
     let repo = Repo::new("flow-ask");
     let mut app = App::open(cx).await;
@@ -2958,8 +2987,18 @@ task = "알려"
 after = ["ask"]
 "#;
     app.load_flows(&repo, &[("ship", text)]);
+    app.cx
+        .update(|_, cx| cx.set_app_identity("test.jihwi", "Jihwi"));
+    app.tick("2027-01-05T09:00:00+09:00");
     app.keys("cmd-r enter enter");
     assert_eq!(app.started(), 0, "승인 단계는 세션을 띄우지 않는다");
+    // 창을 보고 있지 않으면 한 번만 알린다.
+    app.cx.deactivate_window();
+    app.tick("2027-01-05T09:00:01+09:00");
+    app.tick("2027-01-05T09:00:02+09:00");
+    let told = app.cx.shown_system_notifications();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].body.as_ref(), "배포할지: 사람을 기다림");
     app.keys("right cmd-shift-y");
     assert!(matches!(app.flow_phases()[0][0], Phase::Failed(_)));
     assert_eq!(app.started(), 0);
