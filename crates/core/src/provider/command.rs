@@ -11,6 +11,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
+use crate::living;
+
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 /// 한도 조회는 CLI가 서버에 접속하느라 10초를 넘기기도 한다. 뒤에서 가끔 돌므로 넉넉히 기다린다.
 const BUDGET_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,12 +39,12 @@ pub(crate) fn run_lenient(command: &mut Command) -> Result<String> {
 
 fn execute(command: &mut Command, timeout: Duration) -> Result<(bool, String)> {
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("{program} 실행 불가"))?;
+        .stderr(Stdio::null());
+    let (mut child, _living) =
+        living::spawn(command).with_context(|| format!("{program} 실행 불가"))?;
     let mut stdout = child.stdout.take().context("stdout 없음")?;
     let reader = thread::spawn(move || {
         let mut out = Vec::new();
@@ -72,12 +74,12 @@ fn execute(command: &mut Command, timeout: Duration) -> Result<(bool, String)> {
 /// 줄 단위 JSON을 주고받는 서버에 요청을 보내고 `id`가 맞는 응답을 돌려준다.
 pub(crate) fn json_lines(command: &mut Command, requests: &[Value], id: u64) -> Result<Value> {
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("{program} 실행 불가"))?;
+        .stderr(Stdio::null());
+    let (mut child, _living) =
+        living::spawn(command).with_context(|| format!("{program} 실행 불가"))?;
     let result = (|| {
         let mut stdin = child.stdin.take().context("stdin 없음")?;
         for request in requests {

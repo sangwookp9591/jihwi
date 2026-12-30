@@ -1,14 +1,21 @@
 # 인계 문서
 
-2026-12-29 기준. 새 세션이 이 문서만 읽고 이어서 작업할 수 있게 적었다. 코드와 어긋나면 코드가 맞다.
+2026-12-30 기준. 새 세션이 이 문서만 읽고 이어서 작업할 수 있게 적었다. 코드와 어긋나면 코드가 맞다.
 
 ## 지금 상태
 
-- [PLAN.md](PLAN.md)의 M1~M5, 리뷰 문제 7건, `.app` 묶음, GitHub Actions, 여러 작업 동시 실행, 충돌 풀기를 끝냈다.
-- 모두 `main`에 올렸다. 커밋하지 않고 남긴 변경은 없다.
-- 테스트 198개, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
-- 실제 CLI로 확인한 것: 분담(claude, codex, agy, `mixed`), 작업판(codex), 토론(세 구독), 같은 저장소의 두 작업과 충돌 풀기(claude와 codex)
-- `/Applications/Jihwi.app`은 `.app` 묶음을 만들 때의 버전이다. 여러 작업과 충돌 풀기가 들어 있지 않다. 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
+- [PLAN.md](PLAN.md)의 M1~M5, 리뷰 문제 7건, `.app` 묶음, GitHub Actions, 여러 작업 동시 실행, 충돌 풀기, PC·세션 CPU/메모리/활성 시간 모니터링 및 프로세스 목록(`⌘U`), 감독 봇(`⌘B`) 및 `@세션` 직접 전달, `⌘N` 새 작업 재설계(최근 폴더·Finder·새 폴더·모델 검색·로컬/원격 브랜치·워크트리 `.env` 링크), 파일 패킷화·3계층 체크포인트 인계·SQLite 공유 원장(`ledger.rs`·`⌘⇧H`), 자원 압박 기반 동적 할당, 완료 카드 색상(`Theme::done`) 및 다중 선택 일괄 끝내기/삭제(`⌘D`·`⌘E`·`⌘⌫`), `Antigravity.app` 세션 감지, 채팅 멀티라인·코드블록·복사·명령 펼치기·넓게 보기(`⌘⇧F`)·초안/히스토리(`⌥↑`/`⌥↓`)·`@파일` 자동완성·`⌘O` 파일 첨부까지 끝냈다.
+- 모두 `main`에 올렸다(`f608e57` 이후 실전 검증 중 고친 `provider/command.rs` 고아 프로세스 수정, 멀티라인 한글 IME 단위 테스트, 이 문서 갱신 포함). 커밋하지 않고 남긴 변경은 없다.
+- 테스트 **238개**(`jihwi-core` 145 + `jihwi-app` 93, 멀티라인 한글 IME 테스트 포함), `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
+- 실제 CLI 및 로컬 검증(2026-12-30)으로 확인한 것:
+  - 분담(claude, codex, agy, `mixed`), 토론(세 구독) — 이전 확인
+  - 작업판(codex 이전 확인 + **claude 43초/3세션, agy 49초/4세션 통과**; 두 쪽 모두 `packets/step-*.md` 파일 패킷 읽기 확인)
+  - 같은 저장소의 두 작업과 충돌 풀기(`pair`, **75초+38초 통과**, 동시 3세션 제한 준수, `README.md` 충돌 해결 및 재합치기 확인)
+  - `probe`(48.1초, 활성 세션 9개·`Antigravity.app` 포함·관계 84개/전체 2092개·3개 구독 예산 수집)
+  - `preview` 릴리스 측정(CPU 프레임 시간 중앙값 10.28ms, 99% 80.64ms, 최대 812.99ms — 활성 세션 9개 동시 실행 환경 기준; 한가할 때 이전 기준은 4.86ms)
+  - 실제 `/Applications/Jihwi.app` 종료(`osascript -e 'tell application "Jihwi" to quit'`, 2.06초 종료) 중 `claude -p /usage`가 PPID 1로 남는 버그를 발견해 `crates/core/src/provider/command.rs`를 수정했다.
+- `/Applications/Jihwi.app`은 이번 수정본(`provider/command.rs` 고아 프로세스 수정 포함)까지 재설치되어 있다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
+- GitHub Actions(`.github/workflows/test.yml`): 최근 push(`ad406ff`, `f608e57`)는 코드 오류가 아니라 `macos-26` hosted runner 용량 부족 대기 타임아웃으로 실패했다(`The job was not acquired by Runner of type hosted even after multiple attempts`).
 - 정해진 다음 단계는 없다. 아래 "남은 일"에서 사용자가 고른다.
 
 ## 먼저 읽을 것
@@ -56,6 +63,11 @@
 | 노드에 보이는 상태 | `crates/app/src/progress.rs` |
 | 그래프, 상세 패널, 키 안내 | `crates/app/src/view.rs`. 명령과 키는 `command.rs` |
 | 확인 기록 화면 | `crates/app/src/proofs.rs` |
+| PC·세션 CPU/메모리/활성 시간과 압박도 | `crates/core/src/metrics.rs`, 프로세스 목록 창 `crates/app/src/processes.rs` |
+| 감독 봇과 `@세션` 직접 전달 | `crates/core/src/supervisor.rs`, `crates/app/src/bot.rs` |
+| 파일 패킷·3계층 체크포인트 인계·SQLite 공유 원장 | `crates/core/src/ledger.rs` |
+| Dock 종료 가드 | `crates/app/src/macos.rs` |
+| 멀티라인·IME 입력줄 | `crates/app/src/input.rs` |
 
 상태를 새로 만들면 작업 화면과 그래프 노드를 둘 다 확인한다. M5에서 작업 화면은 `확인 필요`인데 노드는 `완료 확인됨`으로 나온 적이 있다.
 
@@ -127,24 +139,19 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 | 완료되어 할 일이 없는 세션 카드 미구분 및 특정 세션 선택 삭제 부재 | `Theme::done` 배경·은은한 녹색 테두리로 완료 확인 통과(`finished(Scope::Passed)`) 카드를 구분하고, `⌘D` / `⌘+클릭` 다중 선택(`picked`) 후 `⌘E` 일괄 끝내기 · `⌘⌫` 일괄 삭제(`삭제` 확인어 필수) · `esc` 선택 해제를 지원한다 |
 | `Antigravity.app` 데스크톱 세션 미감지 | `process::extract_procs`가 `Antigravity.app`의 공유 `language_server`도 식별해 `agy::sessions`가 `.gemini/antigravity` 대화·요약을 함께 읽고, `pid: None` + `control::in_app`으로 앱 전체 종료를 막는다. `transcript.rs`도 앱 대화 기록 경로를 함께 찾는다 |
 | 채팅 입력·보기·파일 첨부 불편 | `TextInput`을 멀티라인(`⇧↩` 줄바꿈, 여러 줄 붙여넣기, 최대 6줄 자동 확장)으로 고치고, 채팅 내 코드블록 구분·메시지/코드 `복사`·연속 명령 `▸/▾` 펼치기·채팅 넓게 보기(`⌘⇧F`)·세션별 초안 보존·전송 히스토리(`⌥↑`/`⌥↓`)·`@파일` 자동완성·`⌘O` 파일 첨부를 추가했다 |
+| 앱 종료 시 백그라운드 `claude -p /usage` 등 고아 프로세스 잔류 | `crates/core/src/provider/command.rs`의 `execute()`·`json_lines()`가 `living::spawn` 대신 raw `.spawn()`을 쓰던 문제를 발견해 둘 다 `living::spawn`으로 전환하고 `child.wait()` 완료까지 핸들을 유지하도록 고쳤다 |
 
 ## 남은 일
 
-### 1. 코드를 읽다 본 문제
+### 1. 아직 확인하지 못한 것
 
-재현해 보지 않았다.
+- **사용자가 직접 띄운 작업 세션이 있는 상태에서 Dock `종료` 확인.** 빈 세션 상태에서 `tell application "Jihwi" to quit` 종료(2.06초)와 경고창 단위 테스트(`quitting_warns_about_running_work`), 그리고 `provider/command.rs` 고아 프로세스 수정·`/Applications/Jihwi.app` 재설치까지는 끝났다. 실제 도는 세션이 있을 때 경고·정리까지 한 번 직접 확인하면 된다.
+- **충돌 풀기의 교차 검토 실전 확인.** 모의 테스트는 통과했다. 2026-12-30 `pair` 실행에서도 `검토를 맡길 다른 구독이 없음`으로 건너뛰었다(충돌 풀기와 재합치기는 정상 통과).
+- **Orca의 답 없는 질문(`question_status`가 `pending`).** 2026-12-30 `orca orchestration inbox --limit 500 --full --json` 기준 500건 중 `question` 6건이 모두 `answered`이고 `pending`은 0건이었다.
+- **실제 macOS 2벌식 한글 키보드로 멀티라인 조합 입력 체험.** `EntityInputHandler` 기반 멀티라인 한글 IME 단위 테스트(`multiline_korean_ime_composes_and_reports_line_bounds`)는 통과했으나, 물리 키보드로 앱 창에서 직접 조합하는 체감 확인은 남겨 두었다.
+- **GitHub Actions `macos-26` runner 대기 타임아웃.** 코드 오류가 아닌 runner 용량 부족 문제이므로 필요 시 수동 재실행(`gh run rerun`) 또는 runner 설정 검토가 필요하다.
 
-1. **Dock `종료`를 실제 도는 세션이 있을 때 확인하지 않음.** 세션이 없을 때 `NSRunningApplication.terminate()`로 정상 종료되는 것은 확인했다. `may_quit` 경고는 앱 테스트(`quitting_warns_about_running_work`)로 통과했다.
-
-### 2. 아직 확인하지 못한 것
-
-- 도는 세션이 있을 때 실제 앱을 끄기. 띄운 세션이 없을 때는 0.2~0.3초 안에 꺼지고 자식 프로세스를 남기지 않았다. 신호를 무시하는 세션은 가짜 프로세스로만 시험했다.
-- 작업판을 claude와 agy로 돌리기. codex로만 돌렸다.
-- 충돌 풀기의 교차 검토. 모의로는 통과했다. 실제 시험에서는 검토를 맡길 모델이 없어 건너뛰었다.
-- Orca의 답 없는 질문(`question_status`가 `pending`). 실제 기록에서는 2026-12-28까지 0건이었다.
-- macOS 한글 입력기로 직접 조합하며 입력하기
-
-### 3. 정하지 않은 값
+### 2. 정하지 않은 값
 
 써 보고 고칠 시작값이다. 바꾸기 전에 사용자에게 묻는다.
 

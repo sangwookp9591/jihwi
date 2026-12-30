@@ -845,3 +845,77 @@ impl Focusable for TextInput {
         self.focus_handle.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    async fn multiline_korean_ime_composes_and_reports_line_bounds(cx: &mut TestAppContext) {
+        cx.update(bind);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    gpui::AppContext::new(cx, |cx| {
+                        let mut input = TextInput::new(cx);
+                        input.set_multiline(true);
+                        input
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        let entity = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let handle = entity.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        });
+        cx.run_until_parked();
+
+        entity.update_in(&mut cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "ㅎ", None, window, cx);
+            assert_eq!(input.text(), "ㅎ");
+            assert_eq!(input.marked_text_range(window, cx), Some(0..1));
+            input.replace_and_mark_text_in_range(None, "한", None, window, cx);
+            assert_eq!(input.text(), "한");
+            input.replace_text_in_range(None, "한글", window, cx);
+            assert_eq!(input.text(), "한글");
+            assert_eq!(input.marked_text_range(window, cx), None);
+        });
+        cx.run_until_parked();
+
+        entity.update_in(&mut cx, |input, window, cx| {
+            input.replace_text_in_range(None, "\n", window, cx);
+            input.replace_and_mark_text_in_range(None, "테", None, window, cx);
+            assert_eq!(input.text(), "한글\n테");
+            assert_eq!(input.line_count(), 2);
+            assert_eq!(input.marked_text_range(window, cx), Some(3..4));
+        });
+        cx.run_until_parked();
+
+        let (bounds, line1, line2) = entity.update_in(&mut cx, |input, window, cx| {
+            let bounds = input.last_bounds.unwrap();
+            let line1 = input.bounds_for_range(0..2, bounds, window, cx);
+            let line2 = input.bounds_for_range(3..4, bounds, window, cx);
+            (bounds, line1, line2)
+        });
+        assert!(line1.is_some(), "line 1 bounds missing");
+        assert!(line2.is_some(), "line 2 bounds missing");
+        assert!(
+            line2.unwrap().origin.y > line1.unwrap().origin.y,
+            "line 2 IME bounds should sit below line 1: bounds={bounds:?} line1={line1:?} line2={line2:?}"
+        );
+
+        entity.update_in(&mut cx, |input, window, cx| {
+            input.replace_text_in_range(None, "테스트", window, cx);
+            assert_eq!(input.text(), "한글\n테스트");
+            assert_eq!(input.marked_text_range(window, cx), None);
+            input.home(&Home, window, cx);
+            assert_eq!(input.cursor_offset(), "한글\n".len());
+            input.end(&End, window, cx);
+            assert_eq!(input.cursor_offset(), "한글\n테스트".len());
+        });
+    }
+}
