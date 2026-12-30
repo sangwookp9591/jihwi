@@ -204,6 +204,10 @@ pub(crate) struct Confirm {
     pub end: Option<(String, End)>,
     /// 확인 기록을 지우는지
     pub forget: bool,
+    /// 지울 워크플로우나 봇
+    pub gone: Option<crate::flows::Gone>,
+    /// CLI와의 연결을 바꾸는지
+    pub wire: Option<crate::flow_edit::Wire>,
     /// 정리 확인 당시 화면에서 뺄 다른 앱 세션
     pub hide: Vec<String>,
     /// 줄바꿈을 유지해 보여줄 긴 설명(충돌 풀기 세션의 답 등)
@@ -259,6 +263,8 @@ pub(crate) enum Mode {
         address: String,
         cwd: PathBuf,
     },
+    /// 워크플로우와 봇을 만들고, 고치고, 실행 기록을 본다.
+    Flows,
 }
 
 /// 지금 입력줄에 쓰는 글의 쓰임
@@ -284,6 +290,7 @@ pub enum Purpose {
     Proofs,
     Processes,
     Bot,
+    Flows,
 }
 
 pub(crate) struct Works {
@@ -588,6 +595,10 @@ impl Jihwi {
             self.edit_run_check(window, cx);
             return;
         }
+        if self.is_flow_purpose() {
+            self.turn_flow(cx);
+            return;
+        }
         let Some(node) = self.selected_node().filter(|_| self.can_verify()) else {
             return;
         };
@@ -692,6 +703,7 @@ impl Jihwi {
             Mode::Proofs { .. } => Purpose::Proofs,
             Mode::Processes { .. } => Purpose::Processes,
             Mode::Bot { .. } => Purpose::Bot,
+            Mode::Flows => Purpose::Flows,
             Mode::Browse if self.detail != Detail::Open => Purpose::Find,
             Mode::Browse => match self.selected_work() {
                 Some(work) if !work.record.asks.is_empty() => Purpose::Answer,
@@ -820,6 +832,7 @@ impl Jihwi {
         self.purpose() == Purpose::Answer
             || self.purpose() == Purpose::Inbox && self.selected_ask().is_some()
             || self.purpose() == Purpose::Run && self.doubtful_row().is_some()
+            || self.flow_doubt().is_some()
     }
 
     pub(crate) fn can_interrupt(&self) -> bool {
@@ -829,7 +842,7 @@ impl Jihwi {
         let working = self
             .selected_work()
             .is_some_and(|w| w.record.state == State::Working);
-        self.can_halt() || self.browsing() && (checking || working)
+        self.can_halt() || self.flow_running() || self.browsing() && (checking || working)
     }
 
     pub(crate) fn can_connect(&self) -> bool {
@@ -941,6 +954,8 @@ impl Jihwi {
             .position(|m| Some(&m.model) == chosen.as_ref())
             .unwrap_or(0);
         works.models = models;
+        self.flows.ready = true;
+        let works = &mut self.works;
         // 목록이 늦게 와도 자동으로 고른 모델은 다시 맞춘다.
         if let Mode::Draft(draft) = &works.mode
             && (draft.reason.is_some() || draft.unfit)
@@ -960,6 +975,7 @@ impl Jihwi {
             | Purpose::Runs
             | Purpose::Planning
             | Purpose::Inbox => false,
+            Purpose::Flows => self.flows_take_text(),
             Purpose::Confirm => matches!(
                 self.works.mode,
                 Mode::Confirm(Confirm { word: Some(_), .. })
@@ -1000,6 +1016,7 @@ impl Jihwi {
             Purpose::EditStep => self.edit_placeholder().into(),
             Purpose::EditCheck => "완료를 확인할 명령. 비우면 명령을 없앱니다".into(),
             Purpose::Proofs | Purpose::Runs => "↑↓ 고르기".into(),
+            Purpose::Flows => self.flows_placeholder(),
             Purpose::Processes => "프로세스 이름이나 PID로 찾기".into(),
             Purpose::Bot => "감독 봇에게 질문, 또는 @세션명 메시지".into(),
             Purpose::Run if self.doubtful_row().is_some() => {
@@ -1034,6 +1051,7 @@ impl Jihwi {
             Purpose::Answer | Purpose::Inbox | Purpose::Proofs => {}
             Purpose::Processes => self.pick_process(window, cx),
             Purpose::Bot => self.submit_bot(window, cx),
+            Purpose::Flows => self.submit_flows(&text, window, cx),
             Purpose::Run => self.enter_run(window, cx),
             Purpose::Runs => self.open_run(cx),
             Purpose::Instruct if text.is_empty() => {}
@@ -1051,6 +1069,10 @@ impl Jihwi {
     }
 
     pub(crate) fn new_work(&mut self, _: &NewWork, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_flows() {
+            self.new_flow(window, cx);
+            return;
+        }
         if !self.browsing() {
             return;
         }
@@ -1276,6 +1298,10 @@ impl Jihwi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.in_flows() {
+            self.edit_flow_file(cx);
+            return;
+        }
         if self.in_draft() {
             let receiver = cx.prompt_for_paths(PathPromptOptions {
                 files: false,
@@ -1907,6 +1933,25 @@ impl Jihwi {
             let seat = self.works.by_key(key).and_then(|w| w.seat.as_ref());
             seat.is_some_and(|seat| self.may_not_act(seat))
         });
+        let looks = match &update {
+            Update::Ask(ask) if forbidden.is_some() => {
+                let work = self.works.by_key(key);
+                let seat = work.and_then(|w| Some((w.seat.as_ref()?, &w.record.spec.cwd)));
+                seat.is_some_and(|(seat, cwd)| self.may_look(seat, ask, cwd))
+            }
+            _ => false,
+        };
+        let allowed = match &update {
+            Update::Ask(ask) if looks => Some((ask.id.clone(), ask.title.clone())),
+            Update::Ask(ask) if forbidden.is_none() => {
+                let work = self.works.by_key(key);
+                let seat = work.and_then(|w| Some((w.seat.as_ref()?, &w.record.spec.cwd)));
+                let fits = seat.is_some_and(|(seat, cwd)| self.may_allow(seat, ask, cwd));
+                fits.then(|| (ask.id.clone(), ask.title.clone()))
+            }
+            _ => None,
+        };
+        let forbidden = forbidden.filter(|_| !looks);
         let answered_by = match &update {
             Update::Model(model) => Some(model.clone()),
             Update::Started { model, .. } => model.clone(),
@@ -1923,7 +1968,13 @@ impl Jihwi {
         if let Some((id, title)) = forbidden {
             work.agent.answer(&id, false);
             work.record.apply(Update::Settled(id));
-            let note = format!("토론에서는 읽기만 하므로 앱이 거부함: {title}");
+            let note = format!("읽기만 하는 단계라 앱이 거부함: {title}");
+            work.record.push(Line::Tool(note));
+        }
+        if let Some((id, title)) = allowed {
+            work.agent.answer(&id, true);
+            work.record.apply(Update::Settled(id));
+            let note = format!("워크플로우에서 정한 범위라 앱이 허용함: {title}");
             work.record.push(Line::Tool(note));
         }
         if !matches!(work.record.state, State::Starting | State::Failed) {
@@ -2102,6 +2153,8 @@ impl Jihwi {
         }
         detail.extend(self.end_effects());
         self.works.mode = Mode::Confirm(Confirm {
+            gone: None,
+            wire: None,
             title: format!("이어받기: {}", node_name(node)),
             detail,
             word: None,
@@ -2195,6 +2248,10 @@ impl Jihwi {
         }
         if self.purpose() == Purpose::Proofs {
             self.ask_forget(cx);
+            return;
+        }
+        if self.is_flow_purpose() {
+            self.delete_in_flows(window, cx);
             return;
         }
         self.confirm_end(true, window, cx);
@@ -2358,6 +2415,8 @@ impl Jihwi {
             Scope::Resting => "쉬는 세션",
         };
         Confirm {
+            gone: None,
+            wire: None,
             title: format!("{kind} {}개 정리", nodes.len()),
             detail,
             word: None,
@@ -2438,6 +2497,8 @@ impl Jihwi {
         }
         let action = if delete { "지우기" } else { "끝내기" };
         self.works.mode = Mode::Confirm(Confirm {
+            gone: None,
+            wire: None,
             title: format!("{action}: {}", node_name(node)),
             detail,
             word: delete.then_some("삭제"),
@@ -2532,6 +2593,8 @@ impl Jihwi {
         }
         let action = if delete { "지우기" } else { "끝내기" };
         self.works.mode = Mode::Confirm(Confirm {
+            gone: None,
+            wire: None,
             title: format!("선택한 세션 {}개 {action}", targets.len()),
             detail,
             word: delete.then_some("삭제"),
@@ -2573,6 +2636,14 @@ impl Jihwi {
                 Ok(()) => "확인 기록을 지움".into(),
                 Err(e) => format!("확인 기록을 지우지 못함. {e:#}"),
             });
+            return;
+        }
+        if let Some(gone) = &confirm.gone {
+            self.remove_gone(gone);
+            return;
+        }
+        if let Some(wire) = confirm.wire.take() {
+            self.do_wire(wire, cx);
             return;
         }
         if let Some((id, end)) = confirm.end {
@@ -2673,6 +2744,10 @@ impl Jihwi {
     }
 
     pub(crate) fn connect(&mut self, _: &Connect, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_link() {
+            self.start_link(window, cx);
+            return;
+        }
         if !self.can_connect() {
             return;
         }
@@ -2720,6 +2795,10 @@ impl Jihwi {
             self.settle_step(true, cx);
             return;
         }
+        if self.in_flows() {
+            self.settle_flow_step(true, cx);
+            return;
+        }
         let text = self.typed(cx).to_lowercase();
         if let Some(risk) = self.selected_ask().and_then(|a| a.risk.as_ref())
             && self.can_answer()
@@ -2735,6 +2814,10 @@ impl Jihwi {
     pub(crate) fn deny(&mut self, _: &Deny, window: &mut Window, cx: &mut Context<Self>) {
         if self.purpose() == Purpose::Run {
             self.settle_step(false, cx);
+            return;
+        }
+        if self.in_flows() {
+            self.settle_flow_step(false, cx);
             return;
         }
         self.answer(false, window, cx);
@@ -2771,7 +2854,9 @@ impl Jihwi {
     pub(crate) fn note_shown(&mut self, cx: &Context<Self>) {
         let ask = self
             .selected_work()
-            .filter(|_| self.can_answer() && self.purpose() != Purpose::Run)
+            .filter(|_| {
+                self.can_answer() && !matches!(self.purpose(), Purpose::Run | Purpose::Flows)
+            })
             .and_then(|w| Some(ask_key(&(w.key, w.record.asks.front()?.id.clone()))));
         if self.works.shown.as_ref().map(|(shown, _)| shown) != ask.as_ref() {
             let now = cx.background_executor().now();
@@ -2782,6 +2867,11 @@ impl Jihwi {
     pub(crate) fn interrupt(&mut self, _: &Interrupt, _: &mut Window, cx: &mut Context<Self>) {
         if self.can_halt() {
             self.halt_run(cx);
+            self.refresh(cx);
+            return;
+        }
+        if self.flow_running() {
+            self.halt_flow(cx);
             self.refresh(cx);
             return;
         }
@@ -2824,6 +2914,7 @@ impl Jihwi {
         self.stop_planning();
         self.stop_diagnosis();
         self.stop_bot();
+        self.stop_drafting();
         self.halt_all();
         for check in self.checks.values() {
             if let CheckState::Running(stop) = &check.state {

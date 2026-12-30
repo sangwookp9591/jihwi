@@ -33,6 +33,11 @@ const BUDGET_REFRESH: Duration = Duration::from_secs(300);
 
 fn main() -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME이 없음")?);
+    // CLI가 MCP 서버로 부르면 화면을 띄우지 않는다.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        let library = jihwi_core::workflow::Library::new(home.join(".jihwi"));
+        return jihwi_core::mcp::serve(&library, std::io::stdin().lock(), std::io::stdout());
+    }
     find_clis(&home);
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -56,6 +61,7 @@ fn main() -> Result<()> {
                     // 공백이 든 경로를 못 다루는 도구가 많아 홈 폴더에 둔다.
                     let grounds = home.join(".jihwi/worktrees");
                     view.load_runs(&folder.join("runs.sqlite"), grounds);
+                    view.load_flows(home.join(".jihwi"), Some(jihwi_core::hook::PORT), cx);
                     view
                 });
                 let weak = view.downgrade();
@@ -109,6 +115,20 @@ fn main() -> Result<()> {
                 cx.spawn({
                     let weak = weak.clone();
                     async move |cx: &mut AsyncApp| watch_sessions(home, weak, cx).await
+                })
+                .detach();
+                let flows = weak.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let now = jiff::Zoned::now();
+                        if flows
+                            .update(cx, |view, cx| view.flow_tick(&now, cx))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                 })
                 .detach();
                 cx.spawn(async move |cx: &mut AsyncApp| watch_budgets(weak, cx).await)

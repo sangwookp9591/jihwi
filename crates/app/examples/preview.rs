@@ -3,6 +3,7 @@
 //! `cargo run --release -p jihwi-app --example preview -- <저장할 폴더>`
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Instant,
@@ -23,10 +24,12 @@ use jihwi_core::{
     budget::BudgetState,
     model::{Certainty, Fact, LinkKind},
     planner,
-    run::{Journal, Phase},
-    session::{self, Agent, Ask, Choice, Provider, Update},
+    routing::Rules,
+    run::{Journal, Phase, Run},
+    session::{self, Agent, Ask, Choice, Provider, Update, Wants},
     transcript::{Usage, Vital},
     verify::Outcome,
+    workflow::{Fire, Library, Trigger, example},
     worktree::Clash,
 };
 
@@ -280,6 +283,7 @@ fn works(
             title: "Bash".into(),
             detail: "cargo run -p migrate -- --check".into(),
             risk: None,
+            wants: Wants::Other,
         }));
     }
     cx.run_until_parked();
@@ -317,6 +321,7 @@ fn works(
             title: "Bash".into(),
             detail: "rm -rf target/test-db && cargo run -p migrate".into(),
             risk: Some("rm".into()),
+            wants: Wants::Other,
         }),
     ];
     if let Some(sink) = &*sink.lock().unwrap() {
@@ -528,6 +533,120 @@ fn trust(
     Ok(())
 }
 
+/// 에러 대응 예시로 흐름, 단계 설정, 지난 실행을 찍는다.
+fn flows(
+    cx: &mut HeadlessAppContext,
+    theme: Theme,
+    out: &std::path::Path,
+    name: &str,
+) -> anyhow::Result<()> {
+    let root = PathBuf::from("/tmp/jihwi-preview").join(format!("flows-{name}"));
+    std::fs::remove_dir_all(&root).ok();
+    let shop = root.join("shop");
+    std::fs::create_dir_all(&shop)?;
+    let library = Library::new(root.join("home"));
+    let mut made = example(shop.clone(), "make test");
+    made.flow.enabled = true;
+    made.flow
+        .triggers
+        .extend(Trigger::from_words("매주 월 9:00"));
+    for bot in &made.bots {
+        library.save_bot(bot)?;
+    }
+    library.save(&made.flow)?;
+    library.set_secret(&made.flow.id, "preview".into())?;
+    let mut links = made.flow.clone();
+    (links.id, links.name) = ("links".into(), "문서 링크 고치기".into());
+    links.triggers = Trigger::from_words("매일 7:30").into_iter().collect();
+    library.save(&links)?;
+    let mut offered = links.sheet();
+    offered["name"] = "문서 링크와 그림 고치기".into();
+    library.propose(Some("links"), Some(links.version), None, offered)?;
+
+    let journal = Journal::open(&root.join("runs.sqlite"))?;
+    let bots: Vec<_> = made
+        .bots
+        .iter()
+        .map(|b| (b.clone(), String::new()))
+        .collect();
+    let fire = Fire {
+        workflow: made.flow.id.clone(),
+        trigger: "웹훅".into(),
+        input: "TypeError: amount is undefined\nrefund.ts:42".into(),
+        external: true,
+        ..Fire::default()
+    };
+    let rules = Rules::default();
+    let plan = made
+        .flow
+        .plan(&fire, &bots, &rules, &models(), &HashMap::new())?;
+    let now = jiff::Timestamp::now().as_second();
+    for number in 1..=3_u32 {
+        let mut run = Run::new(number.to_string(), plan.clone(), shop.clone(), None);
+        let mut origin = made.flow.origin(&fire, number);
+        origin.at = now - i64::from(4 - number) * 5000;
+        let mut at = origin.at;
+        run.origin = Some(origin);
+        for (i, part) in run.parts.iter_mut().enumerate() {
+            part.phase = match i {
+                4 => Phase::Skipped,
+                5 if number == 3 => Phase::Failed(
+                    "완료 명령이 세 번 실패함\n$ make test\nrefund.test.ts: 1 failed".into(),
+                ),
+                6 if number == 3 => Phase::Waiting,
+                _ => Phase::Passed,
+            };
+            if matches!(part.phase, Phase::Skipped | Phase::Waiting) {
+                continue;
+            }
+            part.began = Some(at);
+            part.ended = Some(at + 40 + i as i64 * 21);
+            if i >= 2 {
+                at += 100;
+            }
+            part.result = "refund.ts:42에서 금액이 없는 환불 요청을 그대로 계산함".into();
+        }
+        run.parts[3].choice = Some("복구".into());
+        journal.save_flow(&run, false, Some(at))?;
+    }
+    drop(journal);
+
+    let window = show(cx, &sample(), theme)?;
+    let any = window.into();
+    window.update(cx, |view, _, cx| {
+        view.set_models(models(), cx);
+        view.load_runs(&root.join("runs.sqlite"), root.join("grounds"));
+        view.load_flows(root.join("home"), None, cx);
+    })?;
+    let mut shot = |keys: &[fn() -> Box<dyn gpui::Action>], file: &str| -> anyhow::Result<()> {
+        for key in keys {
+            cx.update_window(any, |_, window, cx| window.dispatch_action(key(), cx))?;
+            cx.run_until_parked();
+        }
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+        Ok(())
+    };
+    let down: fn() -> Box<dyn gpui::Action> = || Box::new(MoveDown);
+    shot(&[|| Box::new(command::Flows)], "flow-offer")?;
+    shot(&[down], "flows")?;
+    shot(&[|| Box::new(MoveRight), down, down, down], "flow-step")?;
+    let right: fn() -> Box<dyn gpui::Action> = || Box::new(MoveRight);
+    let esc: fn() -> Box<dyn gpui::Action> = || Box::new(command::Dismiss);
+    shot(&[right, down, down], "flow-field")?;
+    shot(&[down; 7], "flow-field-last")?;
+    shot(
+        &[esc, || Box::new(command::Connect), down, down],
+        "flow-link",
+    )?;
+    shot(&[esc, esc], "flows")?;
+    let tab: fn() -> Box<dyn gpui::Action> = || Box::new(command::NextAttention);
+    shot(
+        &[tab, || Box::new(MoveRight), down, down, down, down, down],
+        "flow-replay",
+    )
+}
+
 fn models() -> Vec<Choice> {
     let mut models = session::claude_models();
     for (provider, model) in [
@@ -624,7 +743,13 @@ fn main() -> anyhow::Result<()> {
         cx.set_reduce_motion(true);
     });
 
+    // `preview <폴더> flows`는 워크플로우 화면만 찍는다.
+    let only_flows = std::env::args().nth(2).as_deref() == Some("flows");
     for (name, theme) in [("dark", DARK), ("light", LIGHT)] {
+        if only_flows {
+            flows(&mut cx, theme, &out, name)?;
+            continue;
+        }
         let window = show(&mut cx, &sample(), theme)?.into();
         cx.capture_screenshot(window)?
             .save(out.join(format!("{name}-graph.png")))?;
@@ -644,6 +769,10 @@ fn main() -> anyhow::Result<()> {
             .save(out.join(format!("{name}-commands.png")))?;
         works(&mut cx, theme, &out, name)?;
         trust(&mut cx, theme, &out, name)?;
+        flows(&mut cx, theme, &out, name)?;
+    }
+    if only_flows {
+        return Ok(());
     }
 
     let window = show(&mut cx, &large(), DARK)?;

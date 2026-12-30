@@ -145,7 +145,7 @@ pub fn default_rules(now: i64) -> Vec<RuleEntry> {
             "comm-packet",
             "통신",
             "긴 메시지·지시는 파일 패킷으로 전달",
-            "1,000자를 넘는 세션 릴레이·작업 단계 지시·@세션 직접 지시는 ~/.jihwi/packets/*.md와 SQLite packets 테이블에 저장하고 채팅에는 짧은 포인터만 보낸다.",
+            "1,000자를 넘는 세션 릴레이·작업 단계 지시·@세션 직접 지시는 ~/.jihwi/packets/*.md와 SQLite packets 테이블에 저장하고 채팅에는 짧은 포인터만 보낸다. 읽기만 하는 단계와 워크플로우의 단계는 작업 폴더 밖의 파일을 열 수 없어 지시를 그대로 보낸다.",
         ),
         rule(
             "verify-evidence",
@@ -162,14 +162,14 @@ pub fn default_rules(now: i64) -> Vec<RuleEntry> {
         rule(
             "cost-guard",
             "비용",
-            "자동 배경 AI 호출 금지",
-            "CPU/메모리 경고 원인 요약, 패킷화, 3계층 상태 수집, 공유 원장 갱신, 수동 세션 교체(⌘⇧H)는 추가 AI 호출 없이 로컬 Rust로 처리한다.",
+            "사람이 켜지 않은 배경 AI 호출 금지",
+            "CPU/메모리 경고 원인 요약, 패킷화, 3계층 상태 수집, 공유 원장 갱신, 수동 세션 교체(⌘⇧H)는 추가 AI 호출 없이 로컬 Rust로 처리한다. 사람이 켠 워크플로우의 일정·웹훅·연쇄 실행만 예외이고 하루 상한을 넘지 않는다.",
         ),
         rule(
             "worktree-isolation",
             "격리",
             "병렬 작업 worktree 분리 및 환경 심볼릭 링크",
-            "나눈 작업과 새 워크트리 실행은 ~/.jihwi/worktrees 아래에 분리하고 .gitignore 대상 .env*·node_modules·.venv·venv만 심볼릭 링크로 잇는다. 합치기는 diff 확인 후 사람이 승인한다.",
+            "나눈 작업과 새 워크트리 실행은 ~/.jihwi/worktrees 아래에 분리하고 .gitignore 대상 .env*·node_modules·.venv·venv만 심볼릭 링크로 잇는다. 합치기는 diff 확인 후 사람이 승인한다. 워크플로우의 자동 합치기를 켠 경우에는 완료 명령과 필요한 검토를 모두 통과한 결과만 앱이 합친다.",
         ),
         rule(
             "clean-safety",

@@ -6,7 +6,7 @@ use std::{
 };
 
 use jihwi_core::session::{
-    Agent, Ask, Line, Provider, Record, Session, Spec, State, Update, folders,
+    Agent, Ask, Line, Provider, Record, Session, Spec, State, Update, Wants, folders,
     protocol::{Driver, driver},
     risk,
 };
@@ -270,6 +270,7 @@ fn record_waits_for_approval_and_never_claims_success() {
         title: String::new(),
         detail: String::new(),
         risk: None,
+        wants: Wants::Other,
     }));
     let state = |r: &Record| match r.fact() {
         jihwi_core::model::Fact::Node { state, .. } => state,

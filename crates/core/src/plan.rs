@@ -75,6 +75,50 @@ pub struct Step {
     /// 다른 구독의 모델. 토론에 함께 들어가고, 두 번 실패하면 넘겨받는다.
     #[serde(default)]
     pub others: Vec<Assigned>,
+    /// 워크플로우에서 온 단계에만 있는 것
+    #[serde(default)]
+    pub flow: Flow,
+}
+
+/// 단계를 누가 하는지
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// 세션이 한다.
+    #[default]
+    Agent,
+    /// 정해 둔 명령을 앱이 실행한다. 모델을 부르지 않는다.
+    Command,
+    /// 사람이 받아들일 때까지 기다린다.
+    Approval,
+}
+
+/// 앞 단계의 선택이 `is`일 때만 한다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct When {
+    pub step: usize,
+    pub is: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Flow {
+    pub kind: Kind,
+    pub when: Option<When>,
+    /// 끝나면 골라야 하는 말. 명령이면 첫째가 성공, 둘째가 실패다.
+    pub choices: Vec<String>,
+    /// 파일을 고치지 못한다. 승인 요청은 앱이 거부한다.
+    pub read_only: bool,
+    /// 앞 단계의 세션에서 이어서 한다.
+    pub keep: bool,
+    /// 맡은 봇의 ID
+    pub bot: Option<String>,
+    /// 봇의 역할과 기억
+    pub role: String,
+    /// 다른 구독을 먼저 쓸 단계. 같은 것을 따로 보는 봇들이 한 모델에 몰리지 않게 한다.
+    pub apart: BTreeSet<usize>,
+    /// 사람이 모델을 정해 두었는지
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +184,26 @@ impl Plan {
         Ok(plan)
     }
 
+    /// 워크플로우의 단계는 사람이 정한 순서와 갈래를 그대로 쓴다. 합치는 단계를 붙이지 않는다.
+    pub fn from_flow(task: String, steps: Vec<Step>) -> Self {
+        let mut plan = Self {
+            task,
+            steps,
+            pattern: Pattern::Sequence,
+            reason: String::new(),
+            together: 1,
+            chosen: false,
+            serialized: false,
+        };
+        let pattern = if plan.width() > 1 {
+            Pattern::Split
+        } else {
+            Pattern::Sequence
+        };
+        plan.apply(pattern, "워크플로우에 정한 순서".into());
+        plan
+    }
+
     /// 같은 파일을 고치는 단계가 동시에 돌지 않게 앞뒤를 정한다.
     fn keep_files_apart(&mut self) {
         for later in 0..self.steps.len() {
@@ -174,11 +238,12 @@ impl Plan {
             reviews: BTreeSet::new(),
             assigned: None,
             others: Vec::new(),
+            flow: Flow::default(),
         });
     }
 
     /// `step`이 `other`가 끝나기를 기다리는지. 사이에 다른 단계가 있어도 된다.
-    fn waits(&self, step: usize, other: usize) -> bool {
+    pub(crate) fn waits(&self, step: usize, other: usize) -> bool {
         let after = &self.steps[step].after;
         after.contains(&other) || after.iter().any(|&a| a > other && self.waits(a, other))
     }
@@ -335,7 +400,10 @@ impl Plan {
         budgets: &HashMap<Provider, BudgetState>,
     ) {
         let step = &self.steps[at];
-        let makers = step.reviews.iter();
+        if step.flow.kind != Kind::Agent || step.flow.pinned {
+            return;
+        }
+        let makers = step.reviews.union(&step.flow.apart);
         let makers = makers.filter_map(|&i| Some(self.steps[i].assigned.as_ref()?.provider));
         let need = Need {
             duty: step.duty,
@@ -469,6 +537,7 @@ impl Step {
             reviews,
             assigned: None,
             others: Vec::new(),
+            flow: Flow::default(),
         };
         // 모델이 적은 명령은 앱이 승인 없이 실행하게 되므로 위험한 것은 받지 않는다.
         let check = piece.check.trim();

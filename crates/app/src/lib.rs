@@ -1,5 +1,8 @@
 mod bot;
 pub mod command;
+mod flow_edit;
+mod flow_view;
+pub mod flows;
 pub mod icons;
 pub mod input;
 pub mod plan;

@@ -1,0 +1,1759 @@
+//! 워크플로우를 발동하고, 끝맺고, 화면에서 고치는 일. 단계의 실행은 `core::run`이 한다.
+
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        Arc, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use anyhow::{Context as _, Result};
+use futures::{StreamExt, channel::mpsc};
+use gpui::{AppContext as _, ClipboardItem, Context, ScrollHandle, TaskExt, Window};
+use jiff::Zoned;
+use jihwi_core::{
+    cron::Cron,
+    edit::Field,
+    flowlog::Entry,
+    hook::{self, Auth, Delivery, Hook, Hooks, Server},
+    plan::Kind,
+    planner::Request,
+    routing::{Duty, Need},
+    run::{Origin, Phase, Run},
+    session::Ask,
+    workflow::{self, Bot, Drafted, Fire, Library, MAX_DEPTH, Trigger, Workflow},
+};
+
+use crate::{
+    command::{Flows as OpenFlows, Skill},
+    plan::{turn_effort, turn_model},
+    run::{End, Place},
+    view::{Detail, Jihwi},
+    work::{Confirm, Mode, Purpose, shorten},
+};
+
+/// 사람이 앱에서 직접 시작함
+pub(crate) const BY_HAND: &str = "직접 시작";
+/// 끝맺지 않은 실행이 이만큼 쌓이면 더 시작하지 않는다.
+const OPEN_RUNS: usize = 5;
+const SHOWN: usize = 50;
+
+/// 우리말로 워크플로우를 만들거나 고치는 일. 테스트에서는 가짜로 바꾼다.
+pub type DraftTask = Arc<
+    dyn Fn(
+            &Request,
+            Option<&Workflow>,
+            &[Workflow],
+            &[Bot],
+            &jihwi_core::routing::Rules,
+            &AtomicBool,
+        ) -> Result<Drafted>
+        + Send
+        + Sync,
+>;
+
+/// 입력줄에 쓰는 글의 쓰임
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Want {
+    /// 고른 것을 고칠 말
+    #[default]
+    Edit,
+    /// 새 워크플로우의 설명
+    New,
+    /// 시작할 때 넘길 글
+    Input,
+    /// 서명을 확인할 비밀값
+    Secret,
+    /// 새 봇
+    Bot,
+    /// 지난 실행을 이 단계부터 다시
+    Again(usize),
+    /// 모델 없이 만들 워크플로우의 이름과 첫 단계
+    Blank,
+    /// 더할 단계
+    Step,
+    /// 고른 단계의 칸에 넣을 글
+    Field(Field),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Item {
+    /// 다른 에이전트가 보낸 제안
+    Offer(usize),
+    Flow(usize),
+    Bot(usize),
+}
+
+/// 가운데에서 고를 수 있는 것
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spot {
+    Auto,
+    Merge,
+    Trigger(usize),
+    Node(usize),
+    Model,
+    Effort,
+    Memory,
+}
+
+/// 지우기 전에 확인받을 것
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Gone {
+    Flow(String),
+    Bot(String),
+}
+
+pub(crate) struct Flows {
+    library: Option<Library>,
+    stamp: Option<u64>,
+    pub list: Vec<Workflow>,
+    pub bots: Vec<Bot>,
+    pub broken: Vec<String>,
+    hooks: Hooks,
+    server: Option<Server>,
+    port: Option<u16>,
+    pub hook_error: Option<String>,
+    deliver: Option<mpsc::UnboundedSender<Delivery>>,
+    queue: VecDeque<(Option<i64>, Fire)>,
+    /// 모델 목록을 읽기 전에는 배치할 수 없다.
+    pub ready: bool,
+    draft: DraftTask,
+    pub want: Want,
+    pub history: bool,
+    pub side: usize,
+    pub spot: Option<usize>,
+    pub entry: usize,
+    pub entries: Vec<Entry>,
+    past: Option<Run>,
+    pub proposal: Option<Drafted>,
+    /// 연 제안이 밖에서 온 것이면 그 이름
+    pub offered: Option<String>,
+    pub offers: Vec<(String, Drafted)>,
+    /// 단계의 칸을 고르는 중이면 그 자리
+    pub field: Option<usize>,
+    /// 다음 단계를 고르는 중이면 앞 단계의 key
+    pub linking: Option<String>,
+    /// 더할 단계를 앞 단계 없이 두는지
+    pub root: bool,
+    /// 바꾸기 전과 바꾼 뒤
+    pub undo: Vec<(Workflow, Workflow)>,
+    pub thinking: Option<Arc<AtomicBool>>,
+    pub scroll: ScrollHandle,
+    /// 오른쪽 패널
+    pub detail: ScrollHandle,
+}
+
+impl Default for Flows {
+    fn default() -> Self {
+        Self {
+            library: None,
+            stamp: None,
+            list: Vec::new(),
+            bots: Vec::new(),
+            broken: Vec::new(),
+            hooks: Hooks::default(),
+            server: None,
+            port: None,
+            hook_error: None,
+            deliver: None,
+            queue: VecDeque::new(),
+            ready: false,
+            draft: Arc::new(workflow::draft),
+            want: Want::Edit,
+            history: false,
+            side: 0,
+            spot: None,
+            entry: 0,
+            entries: Vec::new(),
+            past: None,
+            proposal: None,
+            offered: None,
+            offers: Vec::new(),
+            field: None,
+            linking: None,
+            root: false,
+            undo: Vec::new(),
+            thinking: None,
+            scroll: ScrollHandle::new(),
+            detail: ScrollHandle::new(),
+        }
+    }
+}
+
+impl Flows {
+    pub fn items(&self) -> Vec<Item> {
+        let offers = (0..self.offers.len()).map(Item::Offer);
+        let flows = offers.chain((0..self.list.len()).map(Item::Flow));
+        flows.chain((0..self.bots.len()).map(Item::Bot)).collect()
+    }
+
+    pub fn item(&self) -> Option<Item> {
+        self.items().get(self.side).copied()
+    }
+
+    /// 지금 보는 워크플로우. 저장하기 전의 제안이 있으면 그것
+    pub fn flow(&self) -> Option<&Workflow> {
+        if let Some(proposal) = &self.proposal {
+            return Some(&proposal.flow);
+        }
+        match self.item()? {
+            Item::Flow(i) => self.list.get(i),
+            Item::Bot(_) | Item::Offer(_) => None,
+        }
+    }
+
+    pub fn bot(&self) -> Option<&Bot> {
+        match self.item()? {
+            Item::Bot(i) if self.proposal.is_none() => self.bots.get(i),
+            _ => None,
+        }
+    }
+
+    pub fn memory(&self, bot: &str) -> String {
+        let library = self.library.as_ref();
+        library.map(|l| l.memory(bot)).unwrap_or_default()
+    }
+
+    /// 목록이 바뀌어도 같은 것을 찾을 이름
+    fn name_of(&self, item: Item) -> (u8, String) {
+        match item {
+            Item::Offer(i) => (0, self.offers[i].0.clone()),
+            Item::Flow(i) => (1, self.list[i].id.clone()),
+            Item::Bot(i) => (2, self.bots[i].id.clone()),
+        }
+    }
+
+    pub fn has_secret(&self, id: &str) -> bool {
+        let hooks = self.hooks.read().unwrap_or_else(PoisonError::into_inner);
+        hooks.contains_key(id)
+    }
+
+    pub fn url(&self, id: &str) -> String {
+        let port = self.server.as_ref().map_or(hook::PORT, Server::port);
+        format!("http://127.0.0.1:{port}/hook/{id}")
+    }
+
+    pub(crate) fn library(&self) -> Result<&Library> {
+        self.library.as_ref().context("워크플로우 폴더를 열지 않음")
+    }
+
+    pub(crate) fn select(&mut self, find: impl Fn(&Self, Item) -> bool) {
+        let items = self.items();
+        if let Some(at) = items.iter().position(|i| find(self, *i)) {
+            self.side = at;
+        }
+        self.side = self.side.min(items.len().saturating_sub(1));
+    }
+
+    pub(crate) fn select_flow(&mut self, id: &str) {
+        self.select(|f, item| matches!(item, Item::Flow(i) if f.list[i].id == id));
+    }
+}
+
+impl Jihwi {
+    /// `port`가 없으면 웹훅을 듣지 않는다.
+    pub fn load_flows(&mut self, root: PathBuf, port: Option<u16>, cx: &mut Context<Self>) {
+        self.flows.library = Some(Library::new(root));
+        self.flows.port = port;
+        let (deliver, mut delivered) = mpsc::unbounded();
+        self.flows.deliver = Some(deliver);
+        cx.spawn(async move |this, cx| {
+            while let Some(delivery) = delivered.next().await {
+                let done = this.update(cx, |this, cx| this.delivered(delivery, cx));
+                if done.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        if let Some(journal) = &self.runs.journal {
+            match journal.fires() {
+                Ok(fires) => {
+                    let fires = fires.into_iter().map(|(id, fire)| (Some(id), fire));
+                    self.flows.queue = fires.collect();
+                }
+                Err(e) => self.works.warning = Some(format!("기다리던 발동을 읽지 못함. {e:#}")),
+            }
+        }
+        self.reload_flows();
+    }
+
+    pub fn replace_draft(&mut self, draft: DraftTask) {
+        self.flows.draft = draft;
+    }
+
+    /// 읽은 워크플로우
+    pub fn workflows(&self) -> &[Workflow] {
+        &self.flows.list
+    }
+
+    /// 화면에 보이는 실행
+    pub fn shown_flow_run(&self) -> Option<&Run> {
+        let entry = self.flows.entries.get(self.flows.entry)?;
+        let mut live = self.all_runs();
+        live.find(|r| r.id == entry.id).or(self.flows.past.as_ref())
+    }
+
+    pub(crate) fn reload_flows(&mut self) {
+        let Some(library) = &self.flows.library else {
+            return;
+        };
+        let stamp = library.stamp();
+        if self.flows.stamp == Some(stamp) {
+            return;
+        }
+        let first = self.flows.stamp.is_none();
+        let shown = self.flows.item().map(|item| self.flows.name_of(item));
+        let step = self.picked_step().zip(self.flows.flow());
+        let step = step.map(|(at, f)| f.steps[at].key.clone());
+        let (list, mut broken) = library.flows();
+        let (bots, more) = library.bots();
+        broken.extend(more);
+        let (offers, stale) = library.proposals();
+        let stale = stale.into_iter();
+        broken.extend(stale.map(|(name, why)| format!("제안 {name}: {why}")));
+        let new = offers.iter().find(|(name, _)| {
+            let known = self.flows.offers.iter().any(|(old, _)| old == name);
+            !known && self.flows.offered.as_ref() != Some(name)
+        });
+        if let Some((_, made)) = new {
+            self.works.warning = Some(format!(
+                "워크플로우 제안이 옴: {}. ⌘R에서 확인",
+                made.flow.name
+            ));
+        }
+        self.flows.offers = offers;
+        self.flows.stamp = Some(stamp);
+        self.flows.list = list;
+        self.flows.bots = bots;
+        if !broken.is_empty() && (first || broken != self.flows.broken) {
+            self.works.warning = Some(format!("읽지 못한 파일: {}", broken.join(". ")));
+        }
+        self.flows.broken = broken;
+        if let Some(shown) = shown {
+            self.flows.select(|f, item| f.name_of(item) == shown);
+        }
+        // 파일이 밖에서 바뀌어 단계의 자리가 달라졌어도 고르던 단계를 따라간다.
+        if let Some(key) = step.filter(|_| self.flows.proposal.is_none()) {
+            let at = self.flows.flow().and_then(|f| f.place(&key));
+            let spot = at.and_then(|at| self.spots().iter().position(|s| *s == Spot::Node(at)));
+            if spot.is_none() {
+                self.flows.field = None;
+                self.flows.linking = None;
+                self.flows.want = Want::Edit;
+            }
+            self.flows.spot = spot;
+        }
+        self.listen();
+    }
+
+    /// 켜진 웹훅이 있을 때만 포트를 연다.
+    fn listen(&mut self) {
+        let Some(library) = &self.flows.library else {
+            return;
+        };
+        let secrets = library.secrets();
+        let on = self.flows.list.iter().filter(|f| f.enabled);
+        let hooks = on.filter_map(|flow| match flow.webhook()? {
+            Trigger::Webhook { auth, on: true, .. } => {
+                let secret = secrets.get(&flow.id)?.clone();
+                Some((
+                    flow.id.clone(),
+                    Hook {
+                        auth: *auth,
+                        secret,
+                    },
+                ))
+            }
+            _ => None,
+        });
+        let hooks: std::collections::HashMap<_, _> = hooks.collect();
+        let any = !hooks.is_empty();
+        *self
+            .flows
+            .hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = hooks;
+        if !any {
+            self.flows.server = None;
+            self.flows.hook_error = None;
+            return;
+        }
+        let (Some(port), Some(deliver), None) =
+            (self.flows.port, &self.flows.deliver, &self.flows.server)
+        else {
+            return;
+        };
+        let deliver = deliver.clone();
+        let send = move |delivery| deliver.unbounded_send(delivery).is_ok();
+        match Server::start(port, self.flows.hooks.clone(), send) {
+            Ok(server) => {
+                self.flows.server = Some(server);
+                self.flows.hook_error = None;
+            }
+            Err(e) => {
+                let error = format!("{e:#}");
+                if self.flows.hook_error.as_ref() != Some(&error) {
+                    self.works.warning = Some(error.clone());
+                }
+                self.flows.hook_error = Some(error);
+            }
+        }
+    }
+
+    /// 확인을 마친 웹훅. 조건에 맞고 처음 온 것만 시작한다.
+    pub fn delivered(&mut self, delivery: Delivery, cx: &mut Context<Self>) {
+        let flow = self.flows.list.iter().find(|f| f.id == delivery.workflow);
+        let Some(Trigger::Webhook {
+            only,
+            key,
+            cooldown,
+            on: true,
+            ..
+        }) = flow.filter(|f| f.enabled).and_then(Workflow::webhook)
+        else {
+            return;
+        };
+        let id = delivery.workflow.clone();
+        if !hook::passes(only, &delivery) {
+            self.note_flow(&id, "조건에 맞지 않는 웹훅을 넘김");
+            return;
+        }
+        let now = jiff::Timestamp::now().as_second();
+        let mut marks = Vec::new();
+        if let Some(seen) = &delivery.id {
+            marks.push((format!("seen:{id}:{seen}"), 7 * 24 * 60 * 60));
+        }
+        if !key.is_empty()
+            && let Some(group) = hook::group(key, &delivery)
+        {
+            marks.push((format!("same:{id}:{group}"), i64::from(*cooldown) * 60));
+        }
+        if let Some(journal) = &self.runs.journal {
+            let recent = |(mark, wait): &(String, i64)| {
+                let at = journal.mark(mark).ok().flatten();
+                at.is_some_and(|at| now - at < *wait)
+            };
+            if marks.iter().any(recent) {
+                self.note_flow(&id, "이미 처리한 웹훅이라 시작하지 않음");
+                return;
+            }
+            for (mark, _) in &marks {
+                if let Err(e) = journal.set_mark(mark, now) {
+                    self.works.warning = Some(format!("웹훅을 적어 두지 못함. {e:#}"));
+                }
+            }
+        }
+        self.enqueue(Fire {
+            workflow: id,
+            trigger: "웹훅".into(),
+            input: hook::digest(&delivery),
+            external: true,
+            ..Fire::default()
+        });
+        self.start_flows(cx);
+        cx.notify();
+    }
+
+    fn note_flow(&self, id: &str, summary: &str) {
+        self.runs
+            .record_event("workflow", "scheduler", id, summary, "");
+    }
+
+    /// 시작하지 않기로 한 이유를 남기고 부른 쪽에도 알린다.
+    fn refuse(&mut self, fire: &Fire, reason: &str) {
+        self.note_flow(&fire.workflow, reason);
+        self.works.warning = Some(format!("{}: {reason}", fire.workflow));
+        if let (Some(name), Some(library)) = (&fire.reply, &self.flows.library) {
+            let state = serde_json::json!({"state": "refused", "reason": reason});
+            library.reply(name, &state).ok();
+        }
+    }
+
+    fn enqueue(&mut self, fire: Fire) {
+        let by_hand = fire.trigger == BY_HAND;
+        let Some(flow) = self.flows.list.iter().find(|f| f.id == fire.workflow) else {
+            self.refuse(&fire, "없는 워크플로우");
+            return;
+        };
+        if !flow.enabled && !by_hand {
+            self.refuse(&fire, "꺼져 있어 시작하지 않음. 앱에서 켜야 함");
+            return;
+        }
+        if fire.depth > MAX_DEPTH {
+            self.refuse(&fire, "워크플로우가 너무 깊이 이어져 시작하지 않음");
+            return;
+        }
+        let limit = flow.per_day;
+        if !by_hand && let Some(journal) = &self.runs.journal {
+            let now = jiff::Timestamp::now().as_second();
+            let started = journal.fired_today(&fire.workflow, now).unwrap_or(limit);
+            let queued = self.flows.queue.iter();
+            let queued = queued.filter(|(_, f)| f.workflow == fire.workflow).count();
+            if started as usize + queued >= limit as usize {
+                self.refuse(
+                    &fire,
+                    &format!("하루 상한 {limit}번을 다 써서 시작하지 않음"),
+                );
+                return;
+            }
+        }
+        let journal = self.runs.journal.as_ref();
+        let id = journal.and_then(|j| j.push_fire(&fire).ok());
+        self.flows.queue.push_back((id, fire));
+    }
+
+    /// 1초마다 부른다. 바뀐 파일, 때가 된 일정, 스킬의 요청, 끝난 실행을 차례로 살핀다.
+    pub fn flow_tick(&mut self, now: &Zoned, cx: &mut Context<Self>) {
+        if self.flows.library.is_none() {
+            return;
+        }
+        self.reload_flows();
+        if self.flows.server.is_none() && self.flows.hook_error.is_some() {
+            self.listen();
+        }
+        self.fire_schedules(now);
+        if let Ok(library) = self.flows.library() {
+            let (fires, broken) = library.take_inbox();
+            for reason in broken {
+                self.works.warning = Some(reason);
+            }
+            for fire in fires {
+                self.enqueue(fire);
+            }
+        }
+        self.start_flows(cx);
+        self.settle_flows(cx);
+        if matches!(self.works.mode, Mode::Flows) {
+            self.load_entries();
+            cx.notify();
+        }
+    }
+
+    fn fire_schedules(&mut self, now: &Zoned) {
+        let Some(journal) = &self.runs.journal else {
+            return;
+        };
+        let second = now.timestamp().as_second();
+        let mut due = Vec::new();
+        for flow in self.flows.list.iter().filter(|f| f.enabled) {
+            for trigger in &flow.triggers {
+                let Trigger::Schedule { cron, on: true } = trigger else {
+                    continue;
+                };
+                let mark = format!("cron:{}:{cron}", flow.id);
+                // 처음 본 일정은 지금부터 센다. 켜자마자 지난 것을 돌리지 않는다.
+                let Ok(Some(last)) = journal.mark(&mark) else {
+                    journal.set_mark(&mark, second).ok();
+                    continue;
+                };
+                let last =
+                    jiff::Timestamp::from_second(last).map(|t| t.to_zoned(now.time_zone().clone()));
+                let next = last.ok().and_then(|l| Cron::parse(cron).ok()?.next(&l));
+                let Some(next) = next.filter(|n| n <= now) else {
+                    continue;
+                };
+                // 적지 못하면 1초마다 되풀이하게 되므로 시작하지 않는다.
+                if journal.set_mark(&mark, second).is_err() {
+                    continue;
+                }
+                let late = second - next.timestamp().as_second() > 60;
+                due.push((flow.id.clone(), late));
+            }
+        }
+        for (id, late) in due {
+            // 앞의 것이 아직 돌면 이번 차례는 거른다. 쌓아 두면 밀린 일이 한꺼번에 돈다.
+            let waiting = self.flows.queue.iter().any(|(_, f)| f.workflow == id);
+            if waiting || self.flow_busy(&id) {
+                self.note_flow(&id, "앞의 실행이 끝나지 않아 이번 차례를 거름");
+                continue;
+            }
+            self.enqueue(Fire {
+                workflow: id,
+                trigger: if late {
+                    "정기 시간(늦게)"
+                } else {
+                    "정기 시간"
+                }
+                .into(),
+                ..Fire::default()
+            });
+        }
+    }
+
+    fn runs_of(&self, id: &str) -> impl Iterator<Item = &Run> {
+        let ours = move |r: &&Run| r.origin.as_ref().is_some_and(|o| o.workflow == id);
+        self.all_runs().filter(ours)
+    }
+
+    /// 사람을 기다리는 실행은 다음 실행을 막지 않는다.
+    fn flow_busy(&self, id: &str) -> bool {
+        self.runs_of(id).any(|r| r.active() || r.waits_for_room())
+    }
+
+    fn start_flows(&mut self, cx: &mut Context<Self>) {
+        if self.runs.busy || !self.flows.ready {
+            return;
+        }
+        let free = |(_, fire): &(Option<i64>, Fire)| !self.flow_busy(&fire.workflow);
+        let Some(at) = self.flows.queue.iter().position(free) else {
+            return;
+        };
+        let Some((id, fire)) = self.flows.queue.remove(at) else {
+            return;
+        };
+        if let (Some(id), Some(journal)) = (id, &self.runs.journal) {
+            journal.drop_fire(id).ok();
+        }
+        if let Err(e) = self.begin_flow(&fire, cx) {
+            self.refuse(&fire, &format!("{e:#}"));
+        }
+    }
+
+    fn begin_flow(&mut self, fire: &Fire, cx: &mut Context<Self>) -> Result<()> {
+        let flow = self.flows.list.iter().find(|f| f.id == fire.workflow);
+        let flow = flow.context("없는 워크플로우")?;
+        anyhow::ensure!(
+            self.runs_of(&flow.id).count() < OPEN_RUNS,
+            "끝맺지 않은 실행이 {OPEN_RUNS}개라 시작하지 않음. ⌘P에서 합치거나 버리세요"
+        );
+        anyhow::ensure!(
+            flow.folder.is_dir(),
+            "폴더가 없음: {}",
+            flow.folder.display()
+        );
+        let bots = self.flows.bots.iter();
+        let bots: Vec<_> = bots
+            .map(|b| (b.clone(), self.flows.memory(&b.id)))
+            .collect();
+        let plan = flow.plan(
+            fire,
+            &bots,
+            &self.works.rules,
+            &self.usable_models(),
+            &self.budget_states(),
+        )?;
+        let number = match &self.runs.journal {
+            Some(journal) => journal.next_number(&flow.id)?,
+            None => 1,
+        };
+        let (origin, root) = (flow.origin(fire, number), flow.folder.clone());
+        let made = root.clone();
+        self.begin_with(
+            root,
+            move |id, repo| {
+                let mut run = Run::new(id, plan, made, repo);
+                run.origin = Some(origin);
+                run
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    /// 지난 실행의 앞 결과를 쓰고 고른 단계부터 다시 한다.
+    fn run_again(&mut self, from: usize, cx: &mut Context<Self>) -> Result<()> {
+        let old = self.shown_flow_run().context("고른 실행이 없음")?.clone();
+        let origin = old.origin.clone().unwrap_or_default();
+        let number = match &self.runs.journal {
+            Some(journal) => journal.next_number(&origin.workflow)?,
+            None => origin.number + 1,
+        };
+        let (rules, models, budgets) = (
+            self.works.rules.clone(),
+            self.usable_models(),
+            self.budget_states(),
+        );
+        self.begin_with(
+            old.root.clone(),
+            move |id, repo| {
+                let mut run = old.again(id, from, repo);
+                run.plan.assign(&rules, &models, &budgets);
+                run.plan.assign_others(&rules, &models, &budgets);
+                run.origin = Some(Origin {
+                    number,
+                    trigger: BY_HAND.into(),
+                    at: jiff::Timestamp::now().as_second(),
+                    told: false,
+                    reply: None,
+                    ..origin
+                });
+                run
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    /// 저장할 때마다 실행 기록도 남긴다. 작업을 끝맺은 뒤에도 다시 볼 수 있다.
+    pub(crate) fn log_flow(&mut self, run: &Run, ended: Option<bool>) {
+        let Some(origin) = &run.origin else {
+            return;
+        };
+        let at = ended.map(|_| jiff::Timestamp::now().as_second());
+        if let Some(journal) = &self.runs.journal
+            && let Err(e) = journal.save_flow(run, origin.trigger == BY_HAND, at)
+        {
+            self.works.warning = Some(format!("실행 기록을 남기지 못함. {e:#}"));
+        }
+        if let (Some(name), Some(library)) = (&origin.reply, &self.flows.library) {
+            let state = workflow::report(run, ended.is_some(), ended == Some(true));
+            library.reply(name, &state).ok();
+        }
+        if self.in_flows() {
+            self.load_entries();
+        }
+    }
+
+    /// 합치거나 버려서 작업이 없어졌다.
+    pub(crate) fn flow_ended(&mut self, run: &Run, merged: bool, cx: &mut Context<Self>) {
+        let Some(origin) = &run.origin else {
+            return;
+        };
+        self.log_flow(run, Some(merged));
+        if let (false, Some(library)) = (origin.external, &self.flows.library) {
+            for (step, part) in run.plan.steps.iter().zip(&run.parts) {
+                if let Some(bot) = step.flow.bot.as_ref().filter(|_| part.phase.done())
+                    && let Err(e) = library.remember(bot, &part.result)
+                {
+                    self.works.warning = Some(format!("봇의 기억을 남기지 못함. {e:#}"));
+                }
+            }
+        }
+        // 바꾼 것을 사람이 버렸으면 성공으로 보지 않는다.
+        if run.done() && (merged || !run.changed()) {
+            self.follow_flow(run, true);
+        }
+        self.start_flows(cx);
+    }
+
+    fn follow_flow(&mut self, run: &Run, passed: bool) {
+        let Some(origin) = &run.origin else {
+            return;
+        };
+        let next = workflow::followers(&self.flows.list, &origin.workflow, passed);
+        let last = run.parts.iter().rev().find(|p| !p.result.is_empty());
+        let state = if passed { "성공" } else { "실패" };
+        let fires: Vec<Fire> = next
+            .into_iter()
+            .map(|flow| Fire {
+                workflow: flow.id.clone(),
+                trigger: format!("{} #{} {state} 뒤", origin.name, origin.number),
+                input: format!(
+                    "`{}` 워크플로우의 #{} 실행: {state}\n\n{}",
+                    origin.name,
+                    origin.number,
+                    last.map(|p| p.result.as_str()).unwrap_or_default()
+                ),
+                external: origin.external,
+                depth: origin.depth + 1,
+                reply: None,
+            })
+            .collect();
+        for fire in fires {
+            self.enqueue(fire);
+        }
+    }
+
+    /// 끝난 실행을 정한 대로 끝맺는다. 사람이 볼 것이 남았으면 그대로 둔다.
+    fn settle_flows(&mut self, cx: &mut Context<Self>) {
+        let failed = |r: &Run| {
+            let stuck = !r.halted && !r.active() && !r.waits_for_room();
+            stuck && r.parts.iter().any(|p| matches!(p.phase, Phase::Failed(_)))
+        };
+        let told: Vec<Run> = self
+            .runs
+            .runs_mut()
+            .filter(|r| failed(r))
+            .filter_map(|r| {
+                let origin = r.origin.as_mut().filter(|o| !o.told)?;
+                origin.told = true;
+                Some(r.clone())
+            })
+            .collect();
+        for run in told {
+            self.save_run(&run.id);
+            self.follow_flow(&run, false);
+        }
+        if self.runs.busy {
+            return;
+        }
+        let end = self.all_runs().find_map(|r| {
+            let origin = r.origin.as_ref()?;
+            if !r.done() || self.runs.tried(&r.id) || self.confirming(&r.id) {
+                None
+            } else if !r.changed() {
+                Some((r.id.clone(), End::Discard))
+            } else if origin.merge && r.clean() && r.repo.is_some() {
+                Some((r.id.clone(), End::Merge))
+            } else {
+                None
+            }
+        });
+        if let Some((id, end)) = end {
+            self.runs.try_once(&id);
+            self.end_run(&id, end, cx);
+        }
+    }
+
+    fn confirming(&self, id: &str) -> bool {
+        matches!(&self.works.mode, Mode::Confirm(Confirm { end: Some((run, _)), .. }) if run == id)
+    }
+
+    /// 읽기만 하는 단계가 폴더 안을 들여다보는 명령인지
+    pub(crate) fn may_look(&self, place: &Place, ask: &Ask, cwd: &std::path::Path) -> bool {
+        self.run_of(place)
+            .is_some_and(|r| r.origin.is_some() && ask.only_reads(cwd))
+    }
+
+    /// 설정한 범위 안의 요청이면 사람 대신 허락한다.
+    pub(crate) fn may_allow(&self, place: &Place, ask: &Ask, cwd: &std::path::Path) -> bool {
+        // 격리하지 않은 폴더의 수정은 되돌릴 수 없으므로 사람이 정한다.
+        self.run_of(place)
+            .filter(|r| r.repo.is_some())
+            .and_then(|r| r.origin.as_ref())
+            .is_some_and(|origin| ask.harmless(origin.auto, cwd))
+    }
+
+    // 여기부터 화면의 조작
+
+    pub(crate) fn can_open_flows(&self) -> bool {
+        matches!(self.works.mode, Mode::Browse | Mode::Run | Mode::Runs)
+            && !self.runs.editing_check()
+            && self.flows.library.is_some()
+    }
+
+    pub(crate) fn in_flows(&self) -> bool {
+        matches!(self.works.mode, Mode::Flows)
+    }
+
+    pub(crate) fn open_flows(
+        &mut self,
+        _: &OpenFlows,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_open_flows() {
+            return;
+        }
+        self.detail = Detail::Closed;
+        self.works.mode = Mode::Flows;
+        self.flows.want = Want::Edit;
+        self.reload_flows();
+        self.load_entries();
+        self.clear_input(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn load_entries(&mut self) {
+        let shown = self.flows.entries.get(self.flows.entry);
+        let shown = shown.map(|e| e.id.clone());
+        let flow = self.flows.flow().map(|f| f.id.clone());
+        let found = match (&self.runs.journal, flow) {
+            (Some(journal), Some(id)) => journal.flow_entries(&id, SHOWN).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let same = shown.and_then(|id| found.iter().position(|e| e.id == id));
+        self.flows.entries = found;
+        self.show_entry(same.unwrap_or(0));
+    }
+
+    fn show_entry(&mut self, at: usize) {
+        self.flows.entry = at;
+        let id = self.flows.entries.get(at).map(|e| e.id.clone());
+        let same = self.flows.past.as_ref().map(|r| &r.id) == id.as_ref();
+        if same && id.is_some() {
+            return;
+        }
+        let journal = self.runs.journal.as_ref();
+        self.flows.past = id.and_then(|id| journal?.flow_run(&id).ok().flatten());
+    }
+
+    /// 가운데에서 고를 수 있는 것을 위에서 아래로
+    pub(crate) fn spots(&self) -> Vec<Spot> {
+        if self.flows.history {
+            let steps = self.shown_flow_run().map_or(0, |r| r.parts.len());
+            return (0..steps).map(Spot::Node).collect();
+        }
+        if self.flows.bot().is_some() {
+            return vec![Spot::Model, Spot::Effort, Spot::Memory];
+        }
+        let Some(flow) = self.flows.flow() else {
+            return Vec::new();
+        };
+        let mut spots = vec![Spot::Auto, Spot::Merge];
+        spots.extend((0..flow.triggers.len()).map(Spot::Trigger));
+        spots.extend((0..flow.steps.len()).map(Spot::Node));
+        spots
+    }
+
+    pub(crate) fn spot(&self) -> Option<Spot> {
+        self.spots().get(self.flows.spot?).copied()
+    }
+
+    pub(crate) fn step_flows(&mut self, down: isize, right: isize, cx: &mut Context<Self>) {
+        if matches!(self.flows.want, Want::Field(_) | Want::Step | Want::Blank) {
+            return;
+        }
+        if self.flows.field.is_some() {
+            if right < 0 {
+                self.flows.field = None;
+            }
+            self.step_fields(down);
+            cx.notify();
+            return;
+        }
+        if right > 0 && self.flows.linking.is_none() && self.picked_step().is_some() {
+            self.flows.field = Some(0);
+        } else if right < 0 && self.flows.linking.is_none() {
+            self.flows.spot = None;
+        } else if right > 0 && self.flows.spot.is_none() {
+            let spots = self.spots();
+            // 처음에는 단계를 고른다. 설정과 발동은 위로 올라가면 있다.
+            let first = spots.iter().position(|s| matches!(s, Spot::Node(_)));
+            self.flows.spot = (!spots.is_empty()).then(|| first.unwrap_or(0));
+        } else if let Some(at) = self.flows.spot {
+            let last = self.spots().len().saturating_sub(1);
+            self.flows.spot = Some(at.saturating_add_signed(down).min(last));
+        } else if self.flows.history {
+            let last = self.flows.entries.len().saturating_sub(1);
+            let at = self.flows.entry.saturating_add_signed(down).min(last);
+            self.show_entry(at);
+        } else if self.flows.proposal.is_none() {
+            let last = self.flows.items().len().saturating_sub(1);
+            self.flows.side = self.flows.side.saturating_add_signed(down).min(last);
+            self.load_entries();
+        }
+        self.reveal_spot();
+        cx.notify();
+    }
+
+    /// 목록이나 그래프에서 누른 것을 고른다.
+    pub(crate) fn pick_item(&mut self, at: usize, cx: &mut Context<Self>) {
+        if self.flows.proposal.is_some() || self.flows.thinking.is_some() {
+            return;
+        }
+        self.stop_editing();
+        self.flows.spot = None;
+        if self.flows.history {
+            self.show_entry(at);
+        } else {
+            self.flows.side = at;
+            self.load_entries();
+        }
+        cx.notify();
+    }
+
+    fn stop_editing(&mut self) {
+        self.flows.field = None;
+        self.flows.linking = None;
+        if matches!(self.flows.want, Want::Field(_) | Want::Step | Want::Blank) {
+            self.flows.want = Want::Edit;
+        }
+    }
+
+    pub(crate) fn pick_spot(&mut self, spot: Spot, cx: &mut Context<Self>) {
+        // 이을 곳을 고르는 중이면 누른 단계에 잇는다.
+        let linking = self.flows.linking.is_some() && matches!(spot, Spot::Node(_));
+        if !linking {
+            self.stop_editing();
+        }
+        self.flows.spot = self.spots().iter().position(|s| *s == spot);
+        if linking && let Err(e) = self.finish_link() {
+            self.works.warning = Some(format!("{e:#}"));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn turn_history(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // 새로 만들 때는 모델이 그리는 것과 직접 그리는 것을 오간다.
+        if let Want::New | Want::Blank = self.flows.want {
+            self.flows.want = match self.flows.want {
+                Want::New => Want::Blank,
+                _ => Want::New,
+            };
+            cx.notify();
+            return;
+        }
+        if self.flows.want != Want::Edit || self.flows.flow().is_none() {
+            return;
+        }
+        self.stop_editing();
+        if self.flows.proposal.is_some() {
+            return;
+        }
+        self.flows.history = !self.flows.history;
+        self.flows.spot = None;
+        self.load_entries();
+        self.clear_input(window, cx);
+        cx.notify();
+    }
+
+    /// `esc`. 남은 것이 없으면 false를 돌려 화면을 닫게 한다.
+    pub(crate) fn leave_flows(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.in_flows() {
+            return false;
+        }
+        let typed = !self.input_query().is_empty();
+        self.clear_input(window, cx);
+        cx.notify();
+        // 고치던 칸에는 원래 글이 들어 있으므로 한 번에 그만둔다.
+        if typed && !matches!(self.flows.want, Want::Field(_)) {
+            return true;
+        }
+        if let Some(stop) = self.flows.thinking.take() {
+            stop.store(true, Ordering::Release);
+        } else if self.flows.want != Want::Edit {
+            self.flows.want = Want::Edit;
+        } else if self.flows.linking.take().is_some() || self.flows.field.take().is_some() {
+            // 그래프로 돌아갔다.
+        } else if self.flows.spot.take().is_some() {
+            // 목록으로 돌아갔다.
+        } else if self.flows.proposal.take().is_some() {
+            self.flows.offered = None;
+        } else if self.flows.history {
+            self.flows.history = false;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn stop_drafting(&mut self) {
+        if let Some(stop) = self.flows.thinking.take() {
+            stop.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn submit_flows(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+        let result = self.enter_flows(text, cx);
+        match result {
+            Ok(true) => {
+                self.clear_input(window, cx);
+                self.fill_field(window, cx);
+            }
+            Ok(false) => {}
+            Err(e) => self.works.warning = Some(format!("{e:#}")),
+        }
+        cx.notify();
+    }
+
+    /// 글을 썼으면 true. 실패하면 적은 글을 남겨 고칠 수 있게 한다.
+    fn enter_flows(&mut self, text: &str, cx: &mut Context<Self>) -> Result<bool> {
+        anyhow::ensure!(
+            self.flows.thinking.is_none(),
+            "모델이 그리는 중. esc로 멈출 수 있음"
+        );
+        match self.flows.want {
+            Want::New if text.is_empty() => {}
+            Want::New => self.draft_flow(text, true, cx)?,
+            Want::Input => {
+                let id = self
+                    .flows
+                    .flow()
+                    .context("고른 워크플로우가 없음")?
+                    .id
+                    .clone();
+                anyhow::ensure!(!self.flow_busy(&id), "앞의 실행이 아직 도는 중");
+                self.flows.want = Want::Edit;
+                self.enqueue(Fire {
+                    workflow: id,
+                    trigger: BY_HAND.into(),
+                    input: text.into(),
+                    ..Fire::default()
+                });
+                self.show_newest();
+                if !self.flows.ready {
+                    self.works.warning = Some("모델 목록을 읽는 중. 읽으면 바로 시작".into());
+                }
+                self.start_flows(cx);
+            }
+            Want::Secret if text.is_empty() => {}
+            Want::Secret => {
+                let id = self
+                    .flows
+                    .flow()
+                    .context("고른 워크플로우가 없음")?
+                    .id
+                    .clone();
+                self.flows.library()?.set_secret(&id, text.into())?;
+                self.flows.want = Want::Edit;
+                self.listen();
+                self.works.warning = Some("비밀값을 저장함".into());
+            }
+            Want::Bot if text.is_empty() => {}
+            Want::Bot => self.add_bot(text)?,
+            Want::Again(part) => {
+                self.flows.want = Want::Edit;
+                self.run_again(part, cx)?;
+                self.show_newest();
+            }
+            Want::Blank if text.is_empty() => {}
+            Want::Blank => self.add_blank(text)?,
+            Want::Step if text.is_empty() => {}
+            Want::Step => self.add_step(text)?,
+            Want::Field(field) => self.write_field(field, text)?,
+            Want::Edit if self.flows.linking.is_some() => {
+                anyhow::ensure!(
+                    text.is_empty(),
+                    "먼저 이을 단계를 고르거나 esc로 그만두세요"
+                );
+                self.finish_link()?;
+            }
+            Want::Edit if self.picked_field().is_some() => {
+                if let Some(field) = self.picked_field() {
+                    self.enter_field(field, text)?;
+                }
+            }
+            Want::Edit if self.picked_step().is_some() && text.is_empty() => {
+                self.flows.field = Some(0);
+            }
+            Want::Edit if self.flows.proposal.is_some() && text.is_empty() => {
+                self.keep_proposal()?
+            }
+            Want::Edit if self.flows.history => {
+                anyhow::ensure!(text.is_empty(), "고치려면 tab으로 흐름 화면에서 적으세요");
+                self.enter_history(cx)?;
+            }
+            Want::Edit if text.is_empty() => self.enter_spot(cx)?,
+            Want::Edit => {
+                if let Some(bot) = self.flows.bot() {
+                    let bot = Bot {
+                        role: text.into(),
+                        ..bot.clone()
+                    };
+                    self.flows.library()?.save_bot(&bot)?;
+                    self.reload_flows();
+                } else if let Some(words) = text.strip_prefix('+') {
+                    self.add_trigger(words)?;
+                } else {
+                    let new = self.flows.flow().is_none();
+                    self.draft_flow(text, new, cx)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// 새로 시작한 실행이 기록의 맨 위에 보이게 한다.
+    fn show_newest(&mut self) {
+        self.flows.history = true;
+        self.flows.spot = None;
+        self.flows.entries.clear();
+        self.flows.entry = 0;
+    }
+
+    fn enter_history(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let run = self.shown_flow_run().context("아직 실행한 적이 없음")?;
+        let id = run.id.clone();
+        let live = self.all_runs().any(|r| r.id == id);
+        let part = match self.spot() {
+            Some(Spot::Node(part)) => Some(part),
+            _ => None,
+        };
+        if live {
+            self.runs.look_at(&id, part.map_or(0, |p| p + 1));
+            self.works.mode = Mode::Run;
+            cx.notify();
+        } else if let Some(part) = part {
+            self.flows.want = Want::Again(part);
+        }
+        Ok(())
+    }
+
+    fn enter_spot(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        if let Some(Item::Offer(at)) = self.flows.item() {
+            self.open_offer(at);
+            return Ok(());
+        }
+        match self.spot() {
+            Some(Spot::Auto) => self.change_flow(|f| f.auto = f.auto.next(), false),
+            Some(Spot::Merge) => self.change_flow(|f| f.merge = !f.merge, false),
+            Some(Spot::Trigger(i)) => {
+                let flow = self.flows.flow().context("고른 워크플로우가 없음")?;
+                match &flow.triggers[i] {
+                    Trigger::Webhook { auth, .. } => self.copy_hook(*auth, cx),
+                    _ => self.change_flow(|f| f.triggers[i].flip(), false),
+                }
+            }
+            Some(spot @ (Spot::Model | Spot::Effort)) => self.turn_bot(spot == Spot::Effort),
+            Some(Spot::Memory) => Ok(()),
+            Some(Spot::Node(_)) | None => {
+                if self.flows.flow().is_some() {
+                    self.flows.want = Want::Input;
+                } else if self.flows.list.is_empty() {
+                    self.offer_example()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 버전은 저장한 것의 단계가 바뀔 때만 올린다.
+    pub(crate) fn change_flow(
+        &mut self,
+        change: impl FnOnce(&mut Workflow),
+        steps: bool,
+    ) -> Result<()> {
+        if let Some(proposal) = &mut self.flows.proposal {
+            let before = proposal.flow.clone();
+            change(&mut proposal.flow);
+            let after = proposal.flow.clone();
+            self.flows.remember(before, after);
+            return Ok(());
+        }
+        let mut flow = self.flows.flow().context("고른 워크플로우가 없음")?.clone();
+        let before = flow.clone();
+        change(&mut flow);
+        flow.version += u32::from(steps);
+        self.flows.library()?.save(&flow)?;
+        self.flows.remember(before, flow);
+        self.reload_flows();
+        self.listen();
+        Ok(())
+    }
+
+    fn add_trigger(&mut self, words: &str) -> Result<()> {
+        let trigger = Trigger::from_words(words).context(
+            "발동은 `+매일 9:00`, `+매주 월 9:00`, `+30분마다`, `+웹훅`, `+웹훅 sentry`, `+<ID> 성공하면`처럼 적으세요",
+        )?;
+        if let Trigger::After { workflow, .. } = &trigger {
+            let known = self.flows.list.iter().any(|f| f.id == *workflow);
+            anyhow::ensure!(known, "없는 워크플로우: {workflow}");
+        }
+        self.change_flow(|f| f.triggers.push(trigger), false)?;
+        let at = self
+            .spots()
+            .iter()
+            .rposition(|s| matches!(s, Spot::Trigger(_)));
+        self.flows.spot = at;
+        Ok(())
+    }
+
+    fn copy_hook(&mut self, auth: Auth, cx: &mut Context<Self>) -> Result<()> {
+        anyhow::ensure!(
+            self.flows.proposal.is_none(),
+            "먼저 저장해야 웹훅 주소를 쓸 수 있음"
+        );
+        let id = self
+            .flows
+            .flow()
+            .context("고른 워크플로우가 없음")?
+            .id
+            .clone();
+        let library = self.flows.library()?;
+        let mut secret = library.secrets().remove(&id);
+        if secret.is_none() {
+            if auth != Auth::Token {
+                self.flows.want = Want::Secret;
+                return Ok(());
+            }
+            let token = hook::new_token()?;
+            library.set_secret(&id, token.clone())?;
+            secret = Some(token);
+            self.listen();
+        }
+        let url = self.flows.url(&id);
+        let text = match (auth, secret) {
+            (Auth::Token, Some(token)) => format!(
+                "curl -X POST {url} -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json' -d '{{\"message\":\"시험\"}}'"
+            ),
+            _ => url,
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.works.warning = Some(match auth {
+            Auth::Token => "토큰이 든 호출 예시를 복사함".into(),
+            _ => "주소를 복사함. 밖에서 받으려면 이 주소로 터널을 여세요".to_owned(),
+        });
+        Ok(())
+    }
+
+    fn turn_bot(&mut self, effort: bool) -> Result<()> {
+        let mut bot = self.flows.bot().context("고른 봇이 없음")?.clone();
+        let models = self.usable_models();
+        let mut now = bot
+            .provider
+            .zip(bot.model.clone())
+            .map(|(provider, model)| jihwi_core::plan::Assigned {
+                provider,
+                model,
+                effort: bot.effort.clone(),
+                reason: String::new(),
+            });
+        if effort {
+            let now = now
+                .as_mut()
+                .context("모델을 정해야 effort를 바꿀 수 있음")?;
+            turn_effort(now, &models);
+        } else {
+            let last = models.last();
+            let at_end = now
+                .as_ref()
+                .zip(last)
+                .is_some_and(|(n, l)| n.model == l.model);
+            // 끝까지 돌면 다시 자동으로 돌아간다.
+            now = if at_end {
+                None
+            } else {
+                turn_model(now.as_ref(), &models, 1)
+            };
+        }
+        bot.provider = now.as_ref().map(|n| n.provider);
+        bot.effort = now.as_ref().and_then(|n| n.effort.clone());
+        bot.model = now.map(|n| n.model);
+        self.flows.library()?.save_bot(&bot)?;
+        self.reload_flows();
+        Ok(())
+    }
+
+    /// `reviewer 보안 봇: 보안 문제만 찾습니다`
+    fn add_bot(&mut self, text: &str) -> Result<()> {
+        let (head, role) = text.split_once(':').context(
+            "`<영어 ID> <이름>: <역할>`로 적으세요. 예: `reviewer 보안 봇: 보안 문제만 찾습니다`",
+        )?;
+        let (id, name) = head.trim().split_once(' ').unwrap_or((head.trim(), ""));
+        let taken = self.flows.bots.iter().any(|b| b.id == id);
+        anyhow::ensure!(!taken, "이미 있는 봇: {id}");
+        let name = if name.trim().is_empty() {
+            id
+        } else {
+            name.trim()
+        };
+        let bot = Bot {
+            id: id.into(),
+            name: name.into(),
+            role: role.trim().into(),
+            ..Bot::default()
+        };
+        self.flows.library()?.save_bot(&bot)?;
+        self.flows.want = Want::Edit;
+        self.reload_flows();
+        self.flows
+            .select(|f, item| matches!(item, Item::Bot(i) if f.bots[i].id == bot.id));
+        Ok(())
+    }
+
+    /// 새 워크플로우가 일할 폴더. 최근에 쓴 곳을 먼저 본다.
+    pub(crate) fn flow_folder(&self) -> PathBuf {
+        let node = self.selected_node().and_then(|n| n.cwd.clone());
+        let recent = self.works.settings.recent_folders.first().cloned();
+        let folder = node.or(recent).map(PathBuf::from).filter(|p| p.is_dir());
+        folder.or_else(std::env::home_dir).unwrap_or_default()
+    }
+
+    fn offer_example(&mut self) -> Result<()> {
+        let folder = self.flow_folder();
+        let key = folder.to_string_lossy().into_owned();
+        let check = self.works.settings.folder_checks.get(&key);
+        let mut made = workflow::example(folder, check.map(String::as_str).unwrap_or_default());
+        made.bots
+            .retain(|b| !self.flows.bots.iter().any(|old| old.id == b.id));
+        self.flows.proposal = Some(made);
+        Ok(())
+    }
+
+    fn draft_flow(&mut self, text: &str, new: bool, cx: &mut Context<Self>) -> Result<()> {
+        let need = Need {
+            duty: Duty::T2Judge,
+            topics: Default::default(),
+            avoid: Default::default(),
+        };
+        let choice = self
+            .choose_by_rule(&need)
+            .context("설계를 맡길 모델이 없음")?;
+        let now = self.flows.flow().filter(|_| !new).cloned();
+        let step = self.picked_step().filter(|_| !new).zip(now.as_ref());
+        let text = match step.map(|(at, f)| &f.steps[at]) {
+            Some(node) => format!("{text}\n\n(고른 단계: `{}` {})", node.key, node.title),
+            None => text.to_owned(),
+        };
+        let request = Request {
+            task: text,
+            cwd: now
+                .as_ref()
+                .map_or_else(|| self.flow_folder(), |f| f.folder.clone()),
+            provider: choice.provider,
+            effort: choice.efforts.get(choice.default_effort()).cloned(),
+            model: choice.model,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        self.flows.thinking = Some(stop.clone());
+        self.flows.want = Want::Edit;
+        let (draft, rules) = (self.flows.draft.clone(), self.works.rules.clone());
+        let (flows, bots) = (self.flows.list.clone(), self.flows.bots.clone());
+        let flag = stop.clone();
+        cx.spawn(async move |this, cx| {
+            let work = move || draft(&request, now.as_ref(), &flows, &bots, &rules, &flag);
+            let made = cx.background_spawn(async move { work() }).await;
+            this.update(cx, |this, cx| {
+                // 멈췄거나 그사이 다른 것을 시켰으면 버린다.
+                let ours = this.flows.thinking.as_ref();
+                if !ours.is_some_and(|s| Arc::ptr_eq(s, &stop)) {
+                    return;
+                }
+                this.flows.thinking = None;
+                match made {
+                    Ok(made) => {
+                        this.flows.proposal = Some(made);
+                        this.flows.history = false;
+                        this.stop_editing();
+                        this.flows.spot = None;
+                    }
+                    Err(e) => this.works.warning = Some(format!("그리지 못함. {e:#}")),
+                }
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
+        Ok(())
+    }
+
+    fn keep_proposal(&mut self) -> Result<()> {
+        let Some(made) = &self.flows.proposal else {
+            return Ok(());
+        };
+        let library = self.flows.library()?;
+        let now = self.flows.list.iter().find(|f| f.id == made.flow.id);
+        anyhow::ensure!(
+            now.is_none_or(|f| f.version < made.flow.version),
+            "그사이 워크플로우가 바뀜. 제안을 버리고 다시 고쳐야 함"
+        );
+        made.flow.check()?;
+        for bot in &made.bots {
+            library.save_bot(bot)?;
+        }
+        library.save(&made.flow)?;
+        if let Some(name) = &self.flows.offered {
+            library.drop_proposal(name)?;
+        }
+        let id = made.flow.id.clone();
+        self.flows.offered = None;
+        self.flows.proposal = None;
+        self.flows.spot = None;
+        self.reload_flows();
+        self.flows.select_flow(&id);
+        self.load_entries();
+        self.works.warning = Some("저장함".into());
+        Ok(())
+    }
+
+    /// `⌘T`. 발동을 골랐으면 그 발동만, 아니면 워크플로우 전체를 켜고 끈다.
+    pub(crate) fn turn_flow(&mut self, cx: &mut Context<Self>) {
+        let spot = self.spot();
+        let changed = self.change_flow(
+            |f| match spot {
+                Some(Spot::Trigger(i)) => f.triggers[i].flip(),
+                _ => f.enabled = !f.enabled,
+            },
+            false,
+        );
+        if let Err(e) = changed {
+            self.works.warning = Some(format!("{e:#}"));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn new_flow(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // 가운데에서 무엇을 골랐으면 그 워크플로우에 단계를 더한다.
+        if self.flows.spot.is_some() && self.flows.flow().is_some() && !self.flows.history {
+            self.start_step(self.picked_step().is_none(), window, cx);
+            return;
+        }
+        if self.flows.proposal.is_some() || self.flows.thinking.is_some() {
+            return;
+        }
+        self.stop_editing();
+        self.flows.want = match self.flows.item() {
+            Some(Item::Bot(_)) => Want::Bot,
+            _ => Want::New,
+        };
+        self.flows.history = false;
+        self.clear_input(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn can_export_skill(&self) -> bool {
+        self.in_flows() && self.flows.proposal.is_none() && self.flows.flow().is_some()
+    }
+
+    /// 사용자의 Claude Code가 이 워크플로우를 부를 수 있게 스킬을 만든다.
+    pub(crate) fn export_skill(&mut self, _: &Skill, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_export_skill() {
+            return;
+        }
+        let Some(flow) = self.flows.flow() else {
+            return;
+        };
+        let home = std::env::home_dir().unwrap_or_default();
+        let folder = home
+            .join(".claude/skills")
+            .join(format!("jihwi-{}", flow.id));
+        let file = folder.join("SKILL.md");
+        let written = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&file, flow.skill()))
+            .map(|()| format!("스킬을 만듦: {}", shorten(&file.display().to_string())));
+        self.works.warning = Some(written.unwrap_or_else(|e| format!("스킬을 만들지 못함. {e}")));
+        cx.notify();
+    }
+
+    /// 정의 파일을 사용자의 편집기로 연다. 저장하면 앱이 다시 읽는다.
+    pub(crate) fn edit_flow_file(&mut self, cx: &mut Context<Self>) {
+        let (Some(library), Some(flow), None) =
+            (&self.flows.library, self.flows.flow(), &self.flows.proposal)
+        else {
+            return;
+        };
+        let file = library.file(&flow.id);
+        let opened = std::process::Command::new("/usr/bin/open")
+            .arg("-t")
+            .arg(&file)
+            .spawn();
+        match opened {
+            Ok(mut child) => {
+                cx.background_spawn(async move { child.wait().ok() })
+                    .detach();
+            }
+            Err(e) => self.works.warning = Some(format!("파일을 열지 못함. {e}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn delete_in_flows(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Err(e) = self.remove_spot(window, cx) {
+            self.works.warning = Some(format!("{e:#}"));
+        }
+        cx.notify();
+    }
+
+    fn remove_spot(&mut self, window: &Window, cx: &mut Context<Self>) -> Result<()> {
+        if self.flows.history {
+            let entry = self.flows.entries.get(self.flows.entry);
+            let id = entry.context("지울 기록이 없음")?.id.clone();
+            let live = self.all_runs().any(|r| r.id == id);
+            anyhow::ensure!(!live, "끝맺지 않은 실행. ↩로 열어 합치거나 버리세요");
+            if let Some(journal) = &self.runs.journal {
+                journal.forget_flow_run(&id)?;
+            }
+            self.load_entries();
+            return Ok(());
+        }
+        if self.flows.spot.is_none() && self.drop_offer()? {
+            return Ok(());
+        }
+        match self.spot() {
+            Some(Spot::Trigger(i)) => {
+                return self.change_flow(
+                    |f| {
+                        f.triggers.remove(i);
+                    },
+                    false,
+                );
+            }
+            Some(Spot::Node(i)) => {
+                let mut flow = self.flows.flow().context("고른 단계가 없음")?.clone();
+                flow.remove(i)?;
+                return self.change_flow(
+                    |f| {
+                        f.steps = flow.steps;
+                    },
+                    true,
+                );
+            }
+            Some(Spot::Memory) => {
+                let bot = self.flows.bot().context("고른 봇이 없음")?;
+                self.flows.library()?.forget_memory(&bot.id)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        if self.flows.proposal.is_some() {
+            return Ok(());
+        }
+        let (title, mut detail, gone) = if let Some(flow) = self.flows.flow() {
+            anyhow::ensure!(
+                self.runs_of(&flow.id).next().is_none(),
+                "끝맺지 않은 실행이 있음. 먼저 합치거나 버리세요"
+            );
+            (
+                format!("워크플로우 지우기: {}", flow.name),
+                vec!["정의 파일, 실행 기록, 웹훅 비밀값을 지웁니다.".to_owned()],
+                Gone::Flow(flow.id.clone()),
+            )
+        } else {
+            let bot = self.flows.bot().context("고른 것이 없음")?;
+            let used = self.flows.list.iter();
+            let used: Vec<&str> = used
+                .filter(|f| f.steps.iter().any(|n| n.bot.as_ref() == Some(&bot.id)))
+                .map(|f| f.name.as_str())
+                .collect();
+            anyhow::ensure!(
+                used.is_empty(),
+                "이 봇을 쓰는 워크플로우: {}",
+                used.join(", ")
+            );
+            (
+                format!("봇 지우기: {}", bot.name),
+                vec!["역할과 기억을 지웁니다.".to_owned()],
+                Gone::Bot(bot.id.clone()),
+            )
+        };
+        detail.push("되돌릴 수 없습니다.".into());
+        self.works.mode = Mode::Confirm(Confirm {
+            title,
+            detail,
+            word: Some("삭제"),
+            gone: Some(gone),
+            ..Confirm::default()
+        });
+        self.clear_input(window, cx);
+        Ok(())
+    }
+
+    pub(crate) fn remove_gone(&mut self, gone: &Gone) {
+        let removed = self.flows.library().and_then(|library| match gone {
+            Gone::Flow(id) => {
+                library.remove(id)?;
+                self.runs
+                    .journal
+                    .as_ref()
+                    .map_or(Ok(()), |j| j.forget_flow(id))
+            }
+            Gone::Bot(id) => library.remove_bot(id),
+        });
+        self.works.mode = Mode::Flows;
+        self.flows.spot = None;
+        self.works.warning = Some(match removed {
+            Ok(()) => "지움".into(),
+            Err(e) => format!("지우지 못함. {e:#}"),
+        });
+        self.reload_flows();
+        self.flows.select(|_, _| false);
+        self.load_entries();
+    }
+
+    /// 기록에서 고른 단계가 사람을 기다리는지
+    pub(crate) fn flow_doubt(&self) -> Option<(String, usize)> {
+        let Some(Spot::Node(part)) = self.spot().filter(|_| self.in_flows()) else {
+            return None;
+        };
+        let run = self.shown_flow_run().filter(|_| self.flows.history)?;
+        let waits = matches!(run.parts.get(part)?.phase, Phase::Doubtful(_));
+        let live = self.all_runs().any(|r| r.id == run.id);
+        (waits && live).then(|| (run.id.clone(), part))
+    }
+
+    pub(crate) fn settle_flow_step(&mut self, accept: bool, cx: &mut Context<Self>) {
+        if let Some((id, part)) = self.flow_doubt() {
+            self.runs.look_at(&id, part + 1);
+            self.settle_step(accept, cx);
+        }
+    }
+
+    pub(crate) fn flow_running(&self) -> bool {
+        self.in_flows()
+            && self.flows.history
+            && self
+                .shown_flow_run()
+                .is_some_and(|r| !r.halted && !r.done() && self.all_runs().any(|l| l.id == r.id))
+    }
+
+    pub(crate) fn halt_flow(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.shown_flow_run().map(|r| r.id.clone()) {
+            self.runs.look_at(&id, 0);
+            self.halt_run(cx);
+        }
+    }
+
+    pub(crate) fn flows_placeholder(&self) -> String {
+        if self.flows.thinking.is_some() {
+            return "모델이 워크플로우를 그리는 중. esc 멈추기".into();
+        }
+        match self.flows.want {
+            Want::New => "되풀이할 일을 적으면 모델이 그립니다. tab을 누르면 직접 그리기".into(),
+            Want::Input => match self.flows.flow().map(|f| f.input.trim()) {
+                Some(input) if !input.is_empty() => format!("{input}. 비워도 ↩로 시작"),
+                _ => "시작할 때 넘길 글. 비워도 ↩로 시작".into(),
+            },
+            Want::Blank => "`<이름>: <첫 단계가 할 일>`. tab을 누르면 모델이 그립니다".into(),
+            Want::Step => {
+                "할 일을 적으세요. `$ cargo test`는 명령, `? 배포할까요`는 사람의 승인".into()
+            }
+            Want::Field(field) => {
+                format!("{}. 비우고 ↩를 누르면 지움", field.name(self.picked_kind()))
+            }
+            Want::Edit if self.flows.linking.is_some() => {
+                "다음에 할 단계를 고르고 ↩. 이미 이었으면 끊습니다".into()
+            }
+            Want::Edit if self.picked_field().is_some() => match self.picked_field() {
+                Some(field) if !field.typed() => "↩ 다음 값으로".into(),
+                _ => "↩ 고치기".into(),
+            },
+            Want::Edit
+                if matches!(self.flows.item(), Some(Item::Offer(_)))
+                    && self.flows.proposal.is_none() =>
+            {
+                "↩ 제안을 그래프로 보기".into()
+            }
+            Want::Edit if self.picked_step().is_some() => {
+                "↩ 직접 고치기. 말로 적으면 모델이 이 단계를 고칩니다".into()
+            }
+            Want::Secret => "보내는 서비스의 비밀값. Sentry는 Client Secret".into(),
+            Want::Bot => "<영어 ID> <이름>: <역할>".into(),
+            Want::Again(part) => {
+                let run = self.shown_flow_run();
+                let title = run.and_then(|r| Some(r.plan.steps.get(part)?.title.clone()));
+                format!(
+                    "↩ {}부터 다시. 앞 결과는 그대로 씁니다",
+                    title.unwrap_or_default()
+                )
+            }
+            Want::Edit if self.flows.proposal.is_some() => {
+                "↩ 저장, esc 버리기. 더 고칠 것을 적어도 됩니다".into()
+            }
+            Want::Edit if self.flows.history => "실행 기록. tab으로 흐름 보기".into(),
+            Want::Edit if self.flows.bot().is_some() => "새 역할을 적고 ↩".into(),
+            Want::Edit if self.flows.flow().is_none() => {
+                "되풀이할 일을 적으세요. 비우고 ↩를 누르면 에러 대응 예시".into()
+            }
+            Want::Edit => "고칠 것을 적으세요. 발동은 `+매주 월 9:00`, `+웹훅 sentry`처럼".into(),
+        }
+    }
+
+    fn picked_kind(&self) -> Kind {
+        let node = self.picked_step().zip(self.flows.flow());
+        node.map_or(Kind::Agent, |(at, f)| f.steps[at].kind)
+    }
+
+    /// 여러 줄을 적을 수 있는지
+    pub(crate) fn flows_take_lines(&self) -> bool {
+        let long = |f: Field| f.typed() && !matches!(f, Field::Title | Field::Choices);
+        self.in_flows() && matches!(self.flows.want, Want::Field(f) if long(f))
+    }
+
+    pub(crate) fn flows_take_text(&self) -> bool {
+        self.flows.thinking.is_none()
+            && !matches!(self.flows.want, Want::Again(_))
+            && !(self.flows.history && self.flows.want == Want::Edit)
+    }
+
+    /// 이 워크플로우가 다음에 저절로 시작할 때
+    pub(crate) fn next_time(&self, flow: &Workflow) -> Option<Zoned> {
+        let now = Zoned::now();
+        let times = flow.triggers.iter().filter_map(|t| match t {
+            Trigger::Schedule { cron, on: true } => Cron::parse(cron).ok()?.next(&now),
+            _ => None,
+        });
+        times.min().filter(|_| flow.enabled)
+    }
+
+    pub(crate) fn is_flow_purpose(&self) -> bool {
+        self.purpose() == Purpose::Flows
+    }
+}
+
+/// 세션이 하는 단계인지
+pub(crate) fn by_agent(run: &Run, part: usize) -> bool {
+    run.plan.steps[part].flow.kind == Kind::Agent
+}

@@ -29,6 +29,7 @@ use crate::{
         self, Approve, COMMANDS, Delete, Deny, Dismiss, Finish, HistoryNext, HistoryPrev, MoveDown,
         MoveLeft, MoveRight, MoveUp, NextAttention, Open, Processes, ShowCommands, TogglePick,
     },
+    flows::Flows,
     input::TextInput,
     processes::Diagnosis,
     progress::{Check, Progress, RunCheck, default_run, short_model, usage_text},
@@ -118,6 +119,7 @@ pub struct Jihwi {
     pub metrics: SystemSnapshot,
     pub(crate) diagnosis: Diagnosis,
     pub(crate) bot: BotState,
+    pub(crate) flows: Flows,
     pub(crate) settings_file: Option<PathBuf>,
     /// 설정 파일을 읽지 못했는지. 처음 저장할 때 그 파일을 따로 남긴다.
     pub(crate) settings_unread: bool,
@@ -186,6 +188,7 @@ impl Jihwi {
             metrics: SystemSnapshot::default(),
             diagnosis: Diagnosis::default(),
             bot: BotState::default(),
+            flows: Flows::default(),
             settings_file: None,
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
@@ -440,6 +443,7 @@ impl Jihwi {
             | Purpose::Proofs
             | Purpose::Processes
             | Purpose::Bot => true,
+            Purpose::Flows => false,
         }
     }
 
@@ -773,6 +777,15 @@ impl Jihwi {
             cx.notify();
             return;
         }
+        if self.purpose() == Purpose::Flows {
+            match step {
+                Step::Up => self.step_flows(-1, 0, cx),
+                Step::Down => self.step_flows(1, 0, cx),
+                Step::Left => self.step_flows(0, -1, cx),
+                Step::Right => self.step_flows(0, 1, cx),
+            }
+            return;
+        }
         if self.purpose() == Purpose::Settings {
             match step {
                 Step::Up => self.step_settings(-1, 0, cx),
@@ -850,6 +863,16 @@ impl Jihwi {
         if self.leave_run_edit(window, cx) {
             return;
         }
+        if self.leave_flows(window, cx) {
+            return;
+        }
+        // 지우지 않기로 했으면 보던 화면으로 돌아간다.
+        if matches!(&self.works.mode, Mode::Confirm(c) if c.gone.is_some() || c.wire.is_some()) {
+            self.works.mode = Mode::Flows;
+            self.clear_input(window, cx);
+            cx.notify();
+            return;
+        }
         if self.palette.take().is_some() || !self.query.is_empty() {
             self.clear_input(window, cx);
         } else if self.browsing() && !self.picked.is_empty() {
@@ -918,6 +941,10 @@ impl Jihwi {
         }
         if self.purpose() == Purpose::Run {
             self.turn_run(cx);
+            return;
+        }
+        if self.purpose() == Purpose::Flows {
+            self.turn_history(window, cx);
             return;
         }
         if self.purpose() == Purpose::Processes {
@@ -1745,6 +1772,7 @@ impl Jihwi {
             Purpose::Plan => return self.plan_hints(),
             Purpose::Run => return self.run_hints(),
             Purpose::Runs => return self.runs_hints(),
+            Purpose::Flows => return self.flows_hints(),
             Purpose::Inbox => {
                 let allow: Option<ActionOf> = Some(|| Box::new(Approve));
                 let deny: Option<ActionOf> = Some(|| Box::new(Deny));
@@ -1825,6 +1853,7 @@ impl Jihwi {
         }
         // 지우기와 연결은 ⌘K 목록에만 두어 한 줄에 들어가게 한다.
         let mut hidden = vec![
+            "cmd-r",
             "cmd-q",
             "cmd-l",
             "cmd-d",
@@ -1981,7 +2010,7 @@ impl Render for Jihwi {
         let multiline = matches!(
             self.purpose(),
             Purpose::Instruct | Purpose::Compose | Purpose::Bot
-        );
+        ) || self.flows_take_lines();
         self.input.update(cx, |input, _| {
             input.dress(placeholder, theme);
             input.set_show_cursor(show_cursor);
@@ -2018,6 +2047,10 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::open_proofs))
             .on_action(cx.listener(Self::open_processes))
             .on_action(cx.listener(Self::open_bot))
+            .on_action(cx.listener(Self::open_flows))
+            .on_action(cx.listener(Self::export_skill))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::wire))
             .on_action(cx.listener(Self::connect))
             .on_action(cx.listener(Self::toggle_pick))
             .on_action(cx.listener(Self::switch_session))
@@ -2035,15 +2068,15 @@ impl Render for Jihwi {
             .bg(color(theme.background))
             .text_color(color(theme.text))
             .child(self.render_top(theme, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.render_graph(theme, window, cx))
-                    .children(self.render_detail(theme, window, cx))
-                    .children(self.render_bot(theme)),
-            )
+            .child(div().flex_1().min_h_0().flex().map(|el| {
+                match self.render_flows(theme, window, cx) {
+                    Some(flows) => el.child(flows),
+                    None => el
+                        .child(self.render_graph(theme, window, cx))
+                        .children(self.render_detail(theme, window, cx))
+                        .children(self.render_bot(theme)),
+                }
+            }))
             .child(self.render_bottom(theme, cx))
             .children(self.render_file_mention_popup(theme, cx))
             .children(self.render_mention_popup(theme, cx))
@@ -2061,16 +2094,16 @@ impl Render for Jihwi {
     }
 }
 
-struct Stroke {
+pub(crate) struct Stroke {
     hex: u32,
     opacity: f32,
     width: f32,
     dashed: bool,
-    curves: Vec<[Point<Pixels>; 4]>,
+    pub curves: Vec<[Point<Pixels>; 4]>,
 }
 
 impl Stroke {
-    fn new(hex: u32, opacity: f32, width: f32, dashed: bool) -> Self {
+    pub fn new(hex: u32, opacity: f32, width: f32, dashed: bool) -> Self {
         Self {
             hex,
             opacity,
@@ -2080,7 +2113,7 @@ impl Stroke {
         }
     }
 
-    fn paint(self, origin: Point<Pixels>, window: &mut Window) {
+    pub fn paint(self, origin: Point<Pixels>, window: &mut Window) {
         if self.curves.is_empty() {
             return;
         }

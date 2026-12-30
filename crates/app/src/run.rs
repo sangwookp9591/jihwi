@@ -29,9 +29,10 @@ use jihwi_core::{
 
 use crate::{
     command::{
-        Approve, Delete, Dismiss, Inbox, Interrupt, MoveRight, NextAttention, Open, PlanWork,
+        Approve, Delete, Deny, Dismiss, Inbox, Interrupt, MoveRight, NextAttention, Open, PlanWork,
         Verify,
     },
+    flows::by_agent,
     plan::{turn_effort, turn_model},
     progress::short_model,
     theme::{Theme, color},
@@ -71,6 +72,8 @@ struct Live {
     row: usize,
     /// 선택한 단계의 완료 명령을 고치는 중인지
     editing: bool,
+    /// 앱이 스스로 끝맺어 봤는지. 안 되면 되풀이하지 않고 사람에게 맡긴다.
+    tried: bool,
 }
 
 impl Live {
@@ -82,6 +85,7 @@ impl Live {
             reviews: Vec::new(),
             row: 0,
             editing: false,
+            tried: false,
         }
     }
 
@@ -100,11 +104,11 @@ pub(crate) struct Runs {
     list: Vec<Live>,
     /// 작업 화면에 보이거나 목록에서 고른 작업
     shown: Option<String>,
-    journal: Option<Journal>,
+    pub(crate) journal: Option<Journal>,
     /// worktree를 만들 폴더
     grounds: PathBuf,
     /// 시작하거나 끝맺는 중. 같은 저장소에 둘이 함께 합치지 않게 전체에서 하나만 한다.
-    busy: bool,
+    pub(crate) busy: bool,
     pub scroll: ScrollHandle,
 }
 
@@ -125,6 +129,29 @@ impl Runs {
     fn now_mut(&mut self) -> Option<&mut Live> {
         let id = self.now()?.run.id.clone();
         self.get_mut(&id)
+    }
+
+    pub(crate) fn runs_mut(&mut self) -> impl Iterator<Item = &mut Run> {
+        self.list.iter_mut().map(|l| &mut l.run)
+    }
+
+    pub(crate) fn tried(&self, id: &str) -> bool {
+        self.get(id).is_some_and(|l| l.tried || l.pending > 0)
+    }
+
+    pub(crate) fn try_once(&mut self, id: &str) {
+        if let Some(live) = self.get_mut(id) {
+            live.tried = true;
+        }
+    }
+
+    /// 작업 화면이 이 작업의 이 줄을 보게 한다.
+    pub(crate) fn look_at(&mut self, id: &str, row: usize) {
+        self.shown = Some(id.to_owned());
+        if let Some(live) = self.get_mut(id) {
+            live.row = row;
+            live.editing = false;
+        }
     }
 
     pub(crate) fn editing_check(&self) -> bool {
@@ -550,6 +577,39 @@ impl Jihwi {
         .detach();
     }
 
+    /// 워크플로우의 실행을 뒤에서 시작한다. 보고 있는 화면은 바꾸지 않는다.
+    pub(crate) fn begin_with(
+        &mut self,
+        root: PathBuf,
+        make: impl FnOnce(String, Option<Repo>) -> Run + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let id = now.map_or(0, |d| d.as_millis()).to_string();
+        self.runs.busy = true;
+        cx.spawn(async move |this, cx| {
+            let folder = root.clone();
+            let repo = cx
+                .background_spawn(async move { Repo::find(&folder) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.runs.busy = false;
+                if repo.is_none() && this.works_in(&root) {
+                    this.works.warning = Some(
+                        "git 저장소가 아닌 폴더에서 다른 작업이 돌고 있어 시작하지 않음".into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                this.runs.list.push(Live::new(make(id.clone(), repo)));
+                this.slow_run();
+                this.drive(&id, Vec::new(), cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 격리하지 못하는 작업이 이미 그 폴더나 그 안팎에서 도는지
     fn works_in(&self, root: &Path) -> bool {
         let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
@@ -615,7 +675,7 @@ impl Jihwi {
         found
     }
 
-    fn save_run(&mut self, id: &str) {
+    pub(crate) fn save_run(&mut self, id: &str) {
         let proofs = self.runs.get_mut(id).map(|l| l.run.take_proofs());
         for proof in proofs.unwrap_or_default() {
             if let Err(e) = self.runs.prove(&proof) {
@@ -626,6 +686,12 @@ impl Jihwi {
             && let Err(e) = journal.save(&live.run)
         {
             self.works.warning = Some(format!("작업을 저장하지 못함. {e:#}"));
+        }
+        if let Some(run) = self.runs.get(id).map(|l| &l.run)
+            && run.origin.is_some()
+        {
+            let run = run.clone();
+            self.log_flow(&run, None);
         }
         self.runs.refresh_ledger_file();
     }
@@ -716,8 +782,11 @@ impl Jihwi {
                 cwd,
                 prompt,
             } => {
+                // 읽기만 하는 세션은 작업 폴더 밖의 패킷을 열 수 없고, 워크플로우는 패킷을 열려고
+                // 사람을 기다리면 안 된다.
+                let whole = run.origin.is_some() || run.reads_only(seat);
                 let (prompt, packet) = ledger::prompt_or_packet(
-                    ledger_root.as_deref(),
+                    ledger_root.as_deref().filter(|_| !whole),
                     "step",
                     "coordinator",
                     &format!("run:{id}:seat-{seat}"),
@@ -766,8 +835,11 @@ impl Jihwi {
                 }
                 let key = work.key;
                 let receiver = work.record.address.clone();
+                // 읽기만 하는 세션은 작업 폴더 밖의 패킷을 열 수 없고, 워크플로우는 패킷을 열려고
+                // 사람을 기다리면 안 된다.
+                let whole = run.origin.is_some() || run.reads_only(seat);
                 let (prompt, packet) = ledger::prompt_or_packet(
-                    ledger_root.as_deref(),
+                    ledger_root.as_deref().filter(|_| !whole),
                     "step",
                     "coordinator",
                     &receiver,
@@ -886,9 +958,9 @@ impl Jihwi {
         }
     }
 
-    /// 토론하는 세션은 파일을 고칠 수 없으므로 승인 요청을 앱이 거부한다.
+    /// 토론하거나 조사만 하는 세션은 파일을 고칠 수 없으므로 승인 요청을 앱이 거부한다.
     pub(crate) fn may_not_act(&self, place: &Place) -> bool {
-        self.run_of(place).is_some_and(|r| r.debating(place.seat))
+        self.run_of(place).is_some_and(|r| r.reads_only(place.seat))
     }
 
     /// 끝맺지 않은 작업에 속한 세션. 작업을 합치거나 버리기 전에는 정리하지 않는다.
@@ -1070,7 +1142,7 @@ impl Jihwi {
             let id = run.id.clone();
             if accept {
                 run.accept(part);
-            } else {
+            } else if !run.reject(part) {
                 run.retry(part);
             }
             self.works.calm();
@@ -1097,6 +1169,9 @@ impl Jihwi {
             let id = run.id.clone();
             match live.row.checked_sub(1) {
                 None => run.turn_pattern(right),
+                Some(part) if !by_agent(run, part) => {
+                    self.works.warning = Some("모델을 쓰지 않는 단계".into());
+                }
                 Some(part) if run.can_reassign(part) => {
                     let step = &mut run.plan.steps[part];
                     step.assigned = turn_model(step.assigned.as_ref(), &models, right);
@@ -1409,6 +1484,8 @@ impl Jihwi {
                 .await;
             this.update(cx, |this, cx| {
                 this.runs.busy = false;
+                let run = this.runs.get(&id).map(|l| l.run.clone());
+                let run = run.filter(|r| r.origin.is_some());
                 this.forget_run(&id);
                 let closed = this.runs.journal.as_ref().map(|j| j.close(&id));
                 let result = removed
@@ -1417,8 +1494,14 @@ impl Jihwi {
                 this.works.warning = Some(match (result, end) {
                     (Err(e), _) => format!("{e:#}"),
                     (Ok(()), End::Merge) => "작업을 끝맺음".into(),
+                    (Ok(()), _) if run.as_ref().is_some_and(|r| r.done() && !r.changed()) => {
+                        "바꾼 것 없이 끝남".into()
+                    }
                     (Ok(()), _) => "작업을 버림".into(),
                 });
+                if let Some(run) = run {
+                    this.flow_ended(&run, end == End::Merge, cx);
+                }
                 this.refresh(cx);
                 this.start_waiting(cx);
             })
@@ -1514,7 +1597,10 @@ impl Jihwi {
                     let accept: Option<ActionOf> = Some(|| Box::new(Approve));
                     hints.push(hint("⌘Y", "받아들이기", accept));
                 }
-                if run.can_reassign(part) {
+                if self.doubtful_row().is_some() && !by_agent(run, part) {
+                    let refuse: Option<ActionOf> = Some(|| Box::new(Deny));
+                    hints.push(hint("⌘⇧Y", "거절", refuse));
+                } else if run.can_reassign(part) && by_agent(run, part) {
                     hints.push(hint("←→", "모델", side));
                     let failed =
                         matches!(run.parts[part].phase, Phase::Failed(_) | Phase::Doubtful(_));

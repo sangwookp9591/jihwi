@@ -5,8 +5,13 @@
 ## 지금 상태
 
 - [PLAN.md](PLAN.md)의 M1~M5, 리뷰 문제 7건, `.app` 묶음, GitHub Actions, 여러 작업 동시 실행, 충돌 풀기, PC·세션 CPU/메모리/활성 시간 모니터링 및 프로세스 목록(`⌘U`), 감독 봇(`⌘B`) 및 `@세션` 직접 전달, `⌘N` 새 작업 재설계(최근 폴더·Finder·새 폴더·모델 검색·로컬/원격 브랜치·워크트리 `.env` 링크), 파일 패킷화·3계층 체크포인트 인계·SQLite 공유 원장(`ledger.rs`·`⌘⇧H`), 자원 압박 기반 동적 할당, 완료 카드 색상(`Theme::done`) 및 다중 선택 일괄 끝내기/삭제(`⌘D`·`⌘E`·`⌘⌫`), `Antigravity.app` 세션 감지, 채팅 멀티라인·코드블록·복사·명령 펼치기·넓게 보기(`⌘⇧F`)·초안/히스토리(`⌥↑`/`⌥↓`)·`@파일` 자동완성·`⌘O` 파일 첨부까지 끝냈다.
-- 모두 `main`에 올렸다(`f608e57` 이후 실전 검증 중 고친 `provider/command.rs` 고아 프로세스 수정, 멀티라인 한글 IME 단위 테스트, 이 문서 갱신 포함). 커밋하지 않고 남긴 변경은 없다.
-- 테스트 **238개**(`jihwi-core` 145 + `jihwi-app` 93, 멀티라인 한글 IME 테스트 포함), `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
+- **워크플로우와 봇(`⌘R`)을 만들었다.** 그래프 설계, 우리말로 만들고 고치기, 직접·일정·연쇄·웹훅·스킬 발동, 단계별 실행 기록과 "이 단계부터 다시", 봇의 역할·모델·기억을 지원한다. 구조는 [ARCHITECTURE.md](ARCHITECTURE.md#워크플로우), 이유는 [DECISIONS.md](DECISIONS.md) 26, 27번에 있다.
+  - 화면에서 직접 그리고 고치기(단계 더하기, 칸 고치기, 끌어서 잇기, `⌘Z`), MCP(`jihwi mcp`)와 스킬로 제안하기, `⌘⇧S`로 CLI에 연결·해제를 지원한다. 밖에서 온 변경은 사람이 저장해야 적용된다(28번).
+  - 사용자가 정한 것: 웹훅으로 시작한 실행의 명령은 사람이 승인하고, 하루 20번과 끝맺지 않은 실행 5개 상한을 유지한다. Orca 연동은 아직 쓰고 있어 그대로 둔다.
+  - 실제 CLI로 확인한 것(2026-12-30): Claude Code와 Codex가 MCP로 워크플로우를 읽고 제안을 남겼고 원본은 바뀌지 않았다. 세 CLI의 연결·해제 명령은 임시 HOME에서 확인했다. `flow` 예제가 `curl` 웹훅 → 세 봇 조사(claude, agy) → 판정 → 수정 → QA → 자동 합치기를 74초, 5세션으로 끝냈다. 명령 하나는 사람 승인이 필요했다. 우리말로 그리기는 claude와 codex에서 한 번씩 성공했다.
+  - 처음 실행에서 읽기 전용 agy 봇이 `git log`와 앞 결과 패킷을 읽지 못해 판정이 `사람`으로 끝났다. 읽기 명령 허용(`Ask::only_reads`)과 지시 원문 전달로 고쳤다.
+- 워크플로우는 로컬 `main`에 커밋했고 아직 푸시하지 않았다. 그 앞의 일은 모두 `main`에 올렸다(`f608e57` 이후 실전 검증 중 고친 `provider/command.rs` 고아 프로세스 수정, 멀티라인 한글 IME 단위 테스트, 이 문서 갱신 포함).
+- 테스트 **273개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
 - 실제 CLI 및 로컬 검증(2026-12-30)으로 확인한 것:
   - 분담(claude, codex, agy, `mixed`), 토론(세 구독) — 이전 확인
   - 작업판(codex 이전 확인 + **claude 43초/3세션, agy 49초/4세션 통과**; 두 쪽 모두 `packets/step-*.md` 파일 패킷 읽기 확인)
@@ -14,7 +19,7 @@
   - `probe`(48.1초, 활성 세션 9개·`Antigravity.app` 포함·관계 84개/전체 2092개·3개 구독 예산 수집)
   - `preview` 릴리스 측정(CPU 프레임 시간 중앙값 10.28ms, 99% 80.64ms, 최대 812.99ms — 활성 세션 9개 동시 실행 환경 기준; 한가할 때 이전 기준은 4.86ms)
   - 실제 `/Applications/Jihwi.app` 종료(`osascript -e 'tell application "Jihwi" to quit'`, 2.06초 종료) 중 `claude -p /usage`가 PPID 1로 남는 버그를 발견해 `crates/core/src/provider/command.rs`를 수정했다.
-- `/Applications/Jihwi.app`은 이번 수정본(`provider/command.rs` 고아 프로세스 수정 포함)까지 재설치되어 있다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
+- `/Applications/Jihwi.app`은 워크플로우 편집과 MCP까지 든 버전으로 2026-12-30에 다시 설치했다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
 - GitHub Actions(`.github/workflows/test.yml`): 최근 push(`ad406ff`, `f608e57`)는 코드 오류가 아니라 `macos-26` hosted runner 용량 부족 대기 타임아웃으로 실패했다(`The job was not acquired by Runner of type hosted even after multiple attempts`).
 - 정해진 다음 단계는 없다. 아래 "남은 일"에서 사용자가 고른다.
 
@@ -62,6 +67,9 @@
 | 세션 만들기, 지시, 끝내기, 확인창 | `crates/app/src/work.rs` |
 | 노드에 보이는 상태 | `crates/app/src/progress.rs` |
 | 그래프, 상세 패널, 키 안내 | `crates/app/src/view.rs`. 명령과 키는 `command.rs` |
+| 워크플로우 정의, 봇, 우리말로 그리기, 스킬 글 | `crates/core/src/workflow.rs`. 일정은 `cron.rs`, 웹훅 서버는 `hook.rs`, 실행 기록은 `flowlog.rs` |
+| 발동, 자동 끝맺음, 워크플로우 조작 | `crates/app/src/flows.rs`. 직접 고치기는 `flow_edit.rs`, 그리기는 `flow_view.rs` |
+| 그래프 편집 규칙, MCP 서버, CLI 연결 | `crates/core/src/edit.rs`, `mcp.rs`, `connect.rs` |
 | 확인 기록 화면 | `crates/app/src/proofs.rs` |
 | PC·세션 CPU/메모리/활성 시간과 압박도 | `crates/core/src/metrics.rs`, 프로세스 목록 창 `crates/app/src/processes.rs` |
 | 감독 봇과 `@세션` 직접 전달 | `crates/core/src/supervisor.rs`, `crates/app/src/bot.rs` |
@@ -86,6 +94,7 @@ cargo test -p jihwi-app
 
 ```sh
 cargo run --release -p jihwi-app --example preview -- <저장할 폴더>
+cargo run -p jihwi-app --example preview -- <저장할 폴더> flows  # 워크플로우 화면만
 ```
 
 CLI를 부르는 부분을 바꿨으면 실제 CLI로 돌린다. 구독 사용량이 조금 든다. 폴더는 저장소 밖의 빈 폴더를 쓴다.
@@ -93,6 +102,7 @@ CLI를 부르는 부분을 바꿨으면 실제 CLI로 돌린다. 구독 사용�
 ```sh
 cargo run -p jihwi-app --example run -- <claude|codex|agy|mixed|all> <빈 폴더> [split|board|debate]
 cargo run -p jihwi-app --example pair -- <빈 폴더>
+cargo run -p jihwi-app --example flow -- <빈 폴더>
 cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴더>
 ```
 
@@ -145,6 +155,8 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 
 ### 1. 아직 확인하지 못한 것
 
+- **워크플로우를 실제 앱 창에서 쓰기.** 화면은 `preview` 그림과 키 입력 테스트로만 봤다. 마우스로 끌어 잇기와 `⌘⇧S` 연결도 앱 창에서 해 보지 않았다. agy가 MCP 도구를 실제로 부르는 것도 확인하지 못했다. 터널을 거친 진짜 Sentry·GitHub 웹훅, `⌘S`로 만든 스킬을 Claude Code에서 부르기, 하루 넘게 켜 둔 일정도 확인하지 못했다.
+- **agy가 파일을 고칠 때의 자동 허용.** agy의 수정 요청은 형식을 확인하지 못해 `자동 허용`을 켜도 사람에게 묻는다.
 - **사용자가 직접 띄운 작업 세션이 있는 상태에서 Dock `종료` 확인.** 빈 세션 상태에서 `tell application "Jihwi" to quit` 종료(2.06초)와 경고창 단위 테스트(`quitting_warns_about_running_work`), 그리고 `provider/command.rs` 고아 프로세스 수정·`/Applications/Jihwi.app` 재설치까지는 끝났다. 실제 도는 세션이 있을 때 경고·정리까지 한 번 직접 확인하면 된다.
 - **충돌 풀기의 교차 검토 실전 확인.** 모의 테스트는 통과했다. 2026-12-30 `pair` 실행에서도 `검토를 맡길 다른 구독이 없음`으로 건너뛰었다(충돌 풀기와 재합치기는 정상 통과).
 - **Orca의 답 없는 질문(`question_status`가 `pending`).** 2026-12-30 `orca orchestration inbox --limit 500 --full --json` 기준 500건 중 `question` 6건이 모두 `answered`이고 `pending`은 0건이었다.
@@ -157,3 +169,4 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 
 - 전체 세션 상한 6개, 작업 하나의 최대 5개, 작업판의 세션 3개
 - 단계를 맡기는 횟수 3번, 교차 검토 2번
+- 워크플로우의 하루 상한 20번, 끝맺지 않은 실행 5개, 같은 웹훅을 묶는 시간 60분

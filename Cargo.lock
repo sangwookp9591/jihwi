@@ -2617,6 +2617,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "jiff",
  "jihwi-core",
  "serde_json",
  "unicode-segmentation",
@@ -2627,11 +2628,13 @@ name = "jihwi-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hmac",
  "jiff",
  "petgraph",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo 0.40.5",
  "toml 1.2.3+spec-1.1.0",
 ]

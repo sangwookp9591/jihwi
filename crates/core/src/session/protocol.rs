@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::{Ask, Provider, Spec, Update, risk};
+use super::{Ask, Provider, Spec, Update, Wants, risk};
 use crate::{provider::text, transcript::Usage};
 
 type Step = (Vec<Value>, Vec<Update>);
@@ -142,11 +142,23 @@ impl Driver for Claude {
                     let name = text(request, "tool_name").unwrap_or_default();
                     let (_, detail, risk) = claude_tool(&name, &request["input"]);
                     self.asks.insert(id.clone(), request["input"].clone());
+                    let input = &request["input"];
+                    let wants = match name.as_str() {
+                        "Bash" => Wants::Command,
+                        "Edit" | "Write" | "MultiEdit" => {
+                            Wants::Edit(text(input, "file_path").into_iter().collect())
+                        }
+                        "NotebookEdit" => {
+                            Wants::Edit(text(input, "notebook_path").into_iter().collect())
+                        }
+                        _ => Wants::Other,
+                    };
                     updates.push(Update::Ask(Ask {
                         id,
                         title: text(request, "display_name").unwrap_or(name),
                         detail,
                         risk,
+                        wants,
                     }));
                 } else {
                     replies.push(json!({"type": "control_response", "response": {
@@ -240,7 +252,8 @@ struct Codex {
     /// 요청 ID 원본과 method, params
     asks: HashMap<String, (Value, String, Value)>,
     /// 파일 변경 승인 요청에는 내용이 없어 앞서 온 항목을 기억한다.
-    changes: HashMap<String, String>,
+    /// 바꿀 내용과 파일
+    changes: HashMap<String, (String, Vec<String>)>,
     /// 답을 기다리는 요청
     sent: HashMap<u64, Sent>,
     /// 도는 차례에 덧붙이지 못해 끝난 뒤에 보낼 말
@@ -320,20 +333,34 @@ impl Driver for Codex {
             let ask = match method {
                 "item/commandExecution/requestApproval" => {
                     let command = text(params, "command").or(reason).unwrap_or_default();
-                    Some(("명령 실행", clip(&command), risk(&command)))
+                    Some(("명령 실행", clip(&command), risk(&command), Wants::Command))
                 }
                 "item/fileChange/requestApproval" => {
-                    let change = self.changes.get(item).cloned().or(reason);
-                    Some(("파일 변경", change.unwrap_or_default(), None))
+                    let (change, files) = match self.changes.get(item).cloned() {
+                        Some((change, files)) => (Some(change), files),
+                        None => (reason, Vec::new()),
+                    };
+                    // 폴더 밖에 쓸 권한까지 달라는 요청은 사람이 정한다.
+                    let wants = if params["grantRoot"].is_null() {
+                        Wants::Edit(files)
+                    } else {
+                        Wants::Other
+                    };
+                    Some(("파일 변경", change.unwrap_or_default(), None, wants))
                 }
                 "item/permissions/requestApproval" => {
                     let wanted = serde_json::to_string_pretty(&params["permissions"]);
-                    Some(("권한 추가", clip(&wanted.unwrap_or_default()), None))
+                    Some((
+                        "권한 추가",
+                        clip(&wanted.unwrap_or_default()),
+                        None,
+                        Wants::Other,
+                    ))
                 }
                 _ => None,
             };
             match ask {
-                Some((title, detail, risk)) => {
+                Some((title, detail, risk, wants)) => {
                     self.asks
                         .insert(key.clone(), (id.clone(), method.to_owned(), params.clone()));
                     updates.push(Update::Ask(Ask {
@@ -341,6 +368,7 @@ impl Driver for Codex {
                         title: title.into(),
                         detail,
                         risk,
+                        wants,
                     }));
                 }
                 None => replies.push(json!({"id": id, "error": {
@@ -375,7 +403,7 @@ impl Driver for Codex {
                             paths.push(path);
                         }
                         if let Some(id) = text(item, "id") {
-                            self.changes.insert(id, clip(&detail));
+                            self.changes.insert(id, (clip(&detail), paths.clone()));
                         }
                         updates.push(Update::Tool(format!("파일 변경 {}", paths.join(", "))));
                     }
@@ -613,6 +641,10 @@ impl Driver for Agy {
                     risk: risk(command.as_deref().unwrap_or(&title)),
                     title: text(call, "name").unwrap_or(title),
                     detail: clip(&detail),
+                    wants: match command {
+                        Some(_) => Wants::Command,
+                        None => Wants::Other,
+                    },
                 }));
             }
             (_, Some(id)) => replies.push(json!({"jsonrpc": "2.0", "id": id, "error": {

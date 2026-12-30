@@ -1,0 +1,1181 @@
+//! 워크플로우 화면. 왼쪽은 목록, 가운데는 위에서 아래로 흐르는 그래프, 오른쪽은 고른 것의 내용이다.
+
+use gpui::{
+    AnyElement, Context, FontWeight, Pixels, Role, SharedString, Window, canvas, div, point,
+    prelude::*, px,
+};
+use jiff::{Timestamp, tz::TimeZone};
+use jihwi_core::{
+    metrics::format_duration,
+    plan::Kind,
+    run::{Auto, MAX_ATTEMPTS, Phase, Run},
+    workflow::{Trigger, Workflow},
+};
+
+use crate::{
+    command::{
+        Agents, Approve, Connect, Delete, Deny, Dismiss, NewWork, NextAttention, Open, PickFolder,
+        Skill, Undo, Verify,
+    },
+    flows::{Item, Spot, Want},
+    progress::short_model,
+    theme::{Theme, color},
+    view::{ActionOf, Jihwi, MARGIN, Stroke, row},
+    work::shorten,
+};
+
+const SIDE: f32 = 236.0;
+const DETAIL: f32 = 332.0;
+const NODE: f32 = 200.0;
+const NARROW: f32 = 112.0;
+const HEIGHT: f32 = 60.0;
+const GAP: f32 = 14.0;
+/// 다음 줄까지의 거리. 사이에 조건을 적을 자리를 둔다.
+const DROP: f32 = 104.0;
+/// 그래프 앞에 있는 머리말의 자식 수
+const HEAD: usize = 1;
+
+/// 다른 단계에 놓아 이을 단계
+#[derive(Clone)]
+struct Dragged {
+    at: usize,
+    title: SharedString,
+    theme: Theme,
+}
+
+impl Render for Dragged {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .max_w(px(NODE))
+            .truncate()
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(color(self.theme.message))
+            .bg(color(self.theme.panel))
+            .text_size(px(13.0))
+            .text_color(color(self.theme.text))
+            .child(self.title.clone())
+    }
+}
+
+/// 그래프에 그릴 단계 하나
+struct Shape {
+    title: String,
+    /// 봇이나 단계의 종류
+    who: String,
+    /// 상태와 걸린 시간
+    note: String,
+    ink: u32,
+    faded: bool,
+    after: Vec<usize>,
+    /// 조건을 건 앞 단계와 그 말
+    when: Option<(usize, String)>,
+    keep: bool,
+}
+
+/// 단계마다 줄과 그 줄에서의 순서. 앞 단계보다 항상 아래에 놓는다.
+fn arrange(after: &[Vec<usize>]) -> Vec<(usize, usize)> {
+    let mut rows = Vec::with_capacity(after.len());
+    let mut used: Vec<usize> = Vec::new();
+    for before in after {
+        let before = before.iter().filter_map(|&b| rows.get(b));
+        let row = before.map(|&(row, _)| row + 1).max().unwrap_or(0);
+        if used.len() <= row {
+            used.resize(row + 1, 0);
+        }
+        rows.push((row, used[row]));
+        used[row] += 1;
+    }
+    rows
+}
+
+fn clock(second: i64) -> String {
+    Timestamp::from_second(second).map_or_else(
+        |_| String::new(),
+        |t| {
+            let at = t.to_zoned(TimeZone::system());
+            at.strftime("%-m월 %-d일 %H:%M").to_string()
+        },
+    )
+}
+
+fn clip(text: &str) -> String {
+    const LONG: usize = 4000;
+    match text.char_indices().nth(LONG) {
+        Some((at, _)) => format!("{}\n… 뒤는 줄임", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Agent => "세션",
+        Kind::Command => "명령",
+        Kind::Approval => "사람의 승인",
+    }
+}
+
+fn auto_help(auto: Auto) -> &'static str {
+    match auto {
+        Auto::Ask => {
+            "파일 수정과 명령을 할 때마다 사람에게 묻습니다. 읽기만 하는 단계는 폴더 안을 보는 명령만 묻지 않고 허락하고 나머지는 거부합니다."
+        }
+        Auto::Edits => {
+            "격리한 worktree 안의 파일 수정과 `git log`처럼 읽기만 하는 명령을 앱이 대신 허락합니다. 다른 명령은 사람에게 묻습니다."
+        }
+        Auto::Commands => {
+            "격리한 worktree 안의 수정과 명령을 앱이 대신 허락합니다. 위험한 낱말이 든 명령은 사람에게 묻고, 웹훅이나 스킬이 시작한 실행은 수정만 허락합니다."
+        }
+    }
+}
+
+impl Jihwi {
+    fn bot_name(&self, id: &str) -> String {
+        let made = self.flows.proposal.iter().flat_map(|p| &p.bots);
+        let mut bots = made.chain(&self.flows.bots);
+        let found = bots.find(|b| b.id == id);
+        found.map_or_else(|| id.to_owned(), |b| b.name.clone())
+    }
+
+    fn drawn(&self, flow: &Workflow, theme: Theme) -> Vec<Shape> {
+        let at = |key: &String| flow.steps.iter().position(|n| n.key == *key);
+        let shapes = flow.steps.iter().map(|node| Shape {
+            title: node.title.clone(),
+            who: match &node.bot {
+                Some(bot) => self.bot_name(bot),
+                None => kind_name(node.kind).into(),
+            },
+            note: match node.kind {
+                _ if node.debate => "셋이 토론".into(),
+                Kind::Agent if node.read_only => "읽기만".into(),
+                Kind::Agent if !node.check.is_empty() => "완료 명령 있음".into(),
+                Kind::Command => node.command.replace('\n', " "),
+                _ => String::new(),
+            },
+            ink: theme.muted,
+            faded: false,
+            after: node.after.iter().filter_map(at).collect(),
+            when: node
+                .when
+                .as_ref()
+                .and_then(|w| Some((at(&w.step)?, w.is.clone()))),
+            keep: node.keep,
+        });
+        shapes.collect()
+    }
+
+    fn replayed(&self, run: &Run, theme: Theme) -> Vec<Shape> {
+        let now = Timestamp::now().as_second();
+        let steps = run.plan.steps.iter().zip(&run.parts);
+        let shapes = steps.map(|(step, part)| {
+            let ink = match &part.phase {
+                Phase::Failed(_) | Phase::Doubtful(_) => theme.attention,
+                Phase::Passed => theme.active,
+                phase if phase.active() => theme.active,
+                _ => theme.muted,
+            };
+            let mut note = vec![part.phase.label().to_owned()];
+            if let Some(choice) = &part.choice {
+                note.push(choice.clone());
+            }
+            if part.attempts > 0 && !part.phase.done() {
+                note.push(format!("{}/{MAX_ATTEMPTS}번 실패", part.attempts));
+            }
+            if let Some(took) = part.seconds(now).filter(|_| part.phase != Phase::Skipped) {
+                note.push(format_duration(took.unsigned_abs()));
+            }
+            Shape {
+                title: step.title.clone(),
+                who: match &step.flow.bot {
+                    Some(bot) => self.bot_name(bot),
+                    None => kind_name(step.flow.kind).into(),
+                },
+                note: note.join(" · "),
+                ink,
+                faded: matches!(part.phase, Phase::Skipped | Phase::Waiting),
+                after: step.after.iter().copied().collect(),
+                when: step.flow.when.as_ref().map(|w| (w.step, w.is.clone())),
+                keep: step.flow.keep,
+            }
+        });
+        shapes.collect()
+    }
+
+    /// 고른 것이 가려졌으면 보이는 데까지 움직인다.
+    pub(crate) fn reveal_spot(&self) {
+        let Some(at) = self.flows.spot else {
+            self.flows.scroll.set_offset(point(px(0.0), px(0.0)));
+            return;
+        };
+        let after: Vec<Vec<usize>> = match (self.flows.history, self.shown_flow_run()) {
+            (true, Some(run)) => {
+                let steps = run.plan.steps.iter();
+                steps.map(|s| s.after.iter().copied().collect()).collect()
+            }
+            _ => {
+                let Some(flow) = self.flows.flow() else {
+                    return;
+                };
+                let at = |key: &String| flow.steps.iter().position(|n| n.key == *key);
+                let steps = flow.steps.iter();
+                steps
+                    .map(|n| n.after.iter().filter_map(at).collect())
+                    .collect()
+            }
+        };
+        let spots = self.spots();
+        let Some(Spot::Node(node)) = spots.get(at) else {
+            self.flows.scroll.scroll_to_item(HEAD + at);
+            return;
+        };
+        let settings = spots.iter().filter(|s| !matches!(s, Spot::Node(_))).count();
+        let (Some(graph), Some((line, _))) = (
+            self.flows.scroll.bounds_for_item(HEAD + settings),
+            arrange(&after).get(*node).copied(),
+        ) else {
+            return;
+        };
+        let view = self.flows.scroll.bounds();
+        let top = f32::from(graph.top() - view.top()) + 20.0 + line as f32 * DROP;
+        let height = f32::from(view.size.height);
+        let now = -f32::from(self.flows.scroll.offset().y);
+        let next = now
+            .min(top - MARGIN)
+            .max(top + HEIGHT + MARGIN - height)
+            .clamp(0.0, f32::from(self.flows.scroll.max_offset().y).max(0.0));
+        self.flows.scroll.set_offset(point(px(0.0), px(-next)));
+    }
+
+    pub(crate) fn render_flows(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.in_flows() {
+            return None;
+        }
+        let width = f32::from(window.viewport_size().width) - SIDE - DETAIL;
+        Some(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .text_size(px(13.0))
+                .child(self.render_side(theme, cx))
+                .child(self.render_middle(theme, width, cx))
+                .child(self.render_spot(theme, cx))
+                .into_any_element(),
+        )
+    }
+
+    fn render_side(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = color(theme.muted);
+        let label = |text: &'static str| {
+            div()
+                .px(px(10.0))
+                .pt(px(10.0))
+                .pb(px(2.0))
+                .text_size(px(12.0))
+                .text_color(muted)
+                .child(text)
+        };
+        let line = |at: usize, on: bool, title: String, note: String, ink: u32| {
+            div()
+                .id(("flow-item", at))
+                .role(Role::ListBoxOption)
+                .aria_label(SharedString::from(format!("{title}, {note}")))
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .when(on, |el| el.bg(color(theme.selection)))
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_item(at, cx)))
+                .child(div().truncate().child(title))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(color(ink))
+                        .child(note),
+                )
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if self.flows.history {
+            let name = self.flows.flow().map(|f| f.name.clone());
+            rows.push(label("실행 기록").into_any_element());
+            rows.push(
+                div()
+                    .px(px(10.0))
+                    .pb(px(6.0))
+                    .truncate()
+                    .child(name.unwrap_or_default())
+                    .into_any_element(),
+            );
+            for (at, entry) in self.flows.entries.iter().enumerate() {
+                let title = format!("#{} {}", entry.number, clock(entry.at));
+                let ink = if entry.attention {
+                    theme.attention
+                } else {
+                    theme.muted
+                };
+                let on = at == self.flows.entry;
+                rows.push(line(at, on, title, entry.state.clone(), ink).into_any_element());
+            }
+            if self.flows.entries.is_empty() {
+                rows.push(label("아직 실행한 적이 없음").into_any_element());
+            }
+        } else {
+            let mut bots = false;
+            rows.push(label("워크플로우").into_any_element());
+            for (at, item) in self.flows.items().into_iter().enumerate() {
+                let on = at == self.flows.side && self.flows.proposal.is_none();
+                let element = match item {
+                    Item::Offer(i) => {
+                        let name = self.flows.offers[i].1.flow.name.clone();
+                        let on = at == self.flows.side;
+                        let note = "밖에서 온 제안".to_owned();
+                        line(at, on, name, note, theme.attention).into_any_element()
+                    }
+                    Item::Flow(i) => {
+                        let flow = &self.flows.list[i];
+                        let waits = self.all_runs().any(|r| {
+                            let ours = r.origin.as_ref().is_some_and(|o| o.workflow == flow.id);
+                            ours && r
+                                .parts
+                                .iter()
+                                .any(|p| matches!(p.phase, Phase::Doubtful(_) | Phase::Failed(_)))
+                        });
+                        let (note, ink) = if waits {
+                            ("사람을 기다림".to_owned(), theme.attention)
+                        } else if !flow.enabled {
+                            ("꺼짐".into(), theme.muted)
+                        } else if let Some(next) = self.next_time(flow) {
+                            (clock(next.timestamp().as_second()), theme.muted)
+                        } else {
+                            ("켜짐".into(), theme.active)
+                        };
+                        line(at, on, flow.name.clone(), note, ink).into_any_element()
+                    }
+                    Item::Bot(i) => {
+                        if !bots {
+                            bots = true;
+                            rows.push(label("봇").into_any_element());
+                        }
+                        let bot = &self.flows.bots[i];
+                        let model = bot.model.as_deref().map(short_model);
+                        let note = model.map_or("모델 자동".to_owned(), |m| m.to_string());
+                        line(at, on, bot.name.clone(), note, theme.muted).into_any_element()
+                    }
+                };
+                rows.push(element);
+            }
+            if self.flows.list.is_empty() {
+                rows.insert(1, label("아직 없음").into_any_element());
+            }
+        }
+        div()
+            .id("flow-side")
+            .role(Role::ListBox)
+            .aria_label("워크플로우와 봇")
+            .flex_none()
+            .w(px(SIDE))
+            .h_full()
+            .px(px(MARGIN - 10.0))
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(color(theme.line).opacity(0.5))
+            .children(rows)
+    }
+
+    fn render_middle(
+        &self,
+        theme: Theme,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let muted = color(theme.muted);
+        let spot = self.spot();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let setting = |at: usize, spot_here: Spot, name: String, value: String, ink: u32| {
+            row(theme, spot == Some(spot_here))
+                .id(("flow-set", at))
+                .role(Role::ListBoxOption)
+                .flex_none()
+                .mx(px(MARGIN - 10.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_spot(spot_here, cx)))
+                .child(div().flex_none().w(px(120.0)).text_color(muted).child(name))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(color(ink))
+                        .child(value),
+                )
+                .into_any_element()
+        };
+        let head = |title: String, note: String, ink: u32| {
+            div()
+                .flex_none()
+                .px(px(MARGIN))
+                .pt(px(10.0))
+                .pb(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .child(title),
+                )
+                .child(div().text_size(px(12.0)).text_color(color(ink)).child(note))
+                .into_any_element()
+        };
+        let mut shapes = Vec::new();
+        if self.flows.history {
+            let run = self.shown_flow_run();
+            if let Some((run, origin)) = run.and_then(|r| Some((r, r.origin.as_ref()?))) {
+                let done = run.parts.iter().filter(|p| p.phase.done()).count();
+                let entry = self.flows.entries.get(self.flows.entry);
+                let attention = entry.is_some_and(|e| e.attention);
+                let state = entry.map(|e| e.state.clone()).unwrap_or_default();
+                rows.push(head(
+                    format!("#{} {}", origin.number, origin.name),
+                    format!(
+                        "{} · v{} · {}단계 중 {done}단계 끝남 · {state}",
+                        origin.trigger,
+                        origin.version,
+                        run.parts.len(),
+                    ),
+                    if attention {
+                        theme.attention
+                    } else {
+                        theme.muted
+                    },
+                ));
+                shapes = self.replayed(run, theme);
+            } else {
+                rows.push(head(
+                    "실행 기록이 없음".into(),
+                    "tab으로 돌아가 ↩를 누르면 시작합니다.".into(),
+                    theme.muted,
+                ));
+            }
+        } else if let (Some(Item::Offer(i)), None) = (self.flows.item(), &self.flows.proposal) {
+            let made = &self.flows.offers[i].1;
+            rows.push(head(
+                format!("제안: {}", made.flow.name),
+                "연결한 CLI가 보냈습니다. ↩로 열어 확인하고 저장해야 적용됩니다.".into(),
+                theme.attention,
+            ));
+        } else if let Some(bot) = self.flows.bot() {
+            rows.push(head(
+                bot.name.clone(),
+                format!("봇 · {}", bot.id),
+                theme.muted,
+            ));
+            let model = match (&bot.provider, &bot.model) {
+                (Some(provider), Some(model)) => format!("{} {model}", provider.name()),
+                _ => "자동. 단계의 난도와 남은 사용량을 보고 고름".into(),
+            };
+            let effort = bot.effort.clone().unwrap_or_else(|| "자동".into());
+            let memories = self.flows.memory(&bot.id).lines().count();
+            rows.push(setting(0, Spot::Model, "모델".into(), model, theme.text));
+            rows.push(setting(
+                1,
+                Spot::Effort,
+                "effort".into(),
+                effort,
+                theme.text,
+            ));
+            let memories = format!("{memories}개");
+            rows.push(setting(
+                2,
+                Spot::Memory,
+                "기억".into(),
+                memories,
+                theme.text,
+            ));
+        } else if let Some(flow) = self.flows.flow() {
+            let proposal = self.flows.proposal.is_some();
+            let state = match (proposal, flow.enabled) {
+                (true, _) => "저장하지 않은 제안",
+                (_, true) => "켜짐",
+                _ => "꺼짐. ⌘T로 켜야 저절로 시작함",
+            };
+            rows.push(head(
+                flow.name.clone(),
+                format!(
+                    "{state} · v{} · {}",
+                    flow.version,
+                    shorten(&flow.folder.display().to_string())
+                ),
+                if proposal {
+                    theme.attention
+                } else {
+                    theme.muted
+                },
+            ));
+            let auto = flow.auto.label().to_owned();
+            rows.push(setting(0, Spot::Auto, "자동 허용".into(), auto, theme.text));
+            let merge = if flow.merge {
+                "모두 확인되면 앱이 합침"
+            } else {
+                "사람이 합침"
+            };
+            rows.push(setting(
+                1,
+                Spot::Merge,
+                "합치기".into(),
+                merge.into(),
+                theme.text,
+            ));
+            for (i, trigger) in flow.triggers.iter().enumerate() {
+                let mut value = trigger.describe();
+                let waits = matches!(trigger, Trigger::Webhook { .. })
+                    && !proposal
+                    && !self.flows.has_secret(&flow.id);
+                let ink = if !trigger.on() {
+                    value.push_str(" · 꺼짐");
+                    theme.muted
+                } else if waits && flow.enabled {
+                    value.push_str(" · ↩로 비밀값을 정해야 받음");
+                    theme.attention
+                } else {
+                    theme.text
+                };
+                let name = trigger.name().to_owned();
+                rows.push(setting(i + 2, Spot::Trigger(i), name, value, ink));
+            }
+            shapes = self.drawn(flow, theme);
+        } else {
+            rows.push(head(
+                "되풀이하는 일을 워크플로우로 만드세요".into(),
+                "↩를 누르면 에러 대응 예시를 보여 주고, 아래에 일을 적으면 모델이 그립니다.".into(),
+                theme.muted,
+            ));
+        }
+        if !shapes.is_empty() {
+            rows.push(self.render_shapes(&shapes, theme, width, cx));
+        }
+        div()
+            .id("flow-middle")
+            .role(Role::List)
+            .aria_label("흐름")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(&self.flows.scroll)
+            .children(rows)
+    }
+
+    fn render_shapes(
+        &self,
+        shapes: &[Shape],
+        theme: Theme,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let after: Vec<Vec<usize>> = shapes.iter().map(|s| s.after.clone()).collect();
+        let places = arrange(&after);
+        let lines = places.iter().map(|p| p.0 + 1).max().unwrap_or(0);
+        let mut counts = vec![0_usize; lines];
+        for (line, _) in &places {
+            counts[*line] += 1;
+        }
+        let most = counts.iter().copied().max().unwrap_or(1).max(1) as f32;
+        let node = ((width - MARGIN * 2.0 - GAP * (most - 1.0)) / most).clamp(NARROW, NODE);
+        let full = (most * node + (most - 1.0) * GAP + MARGIN * 2.0).max(width);
+        let spots: Vec<(f32, f32)> = places
+            .iter()
+            .map(|&(line, at)| {
+                let count = counts[line] as f32;
+                let row = count * node + (count - 1.0) * GAP;
+                let x = (full - row) / 2.0 + at as f32 * (node + GAP);
+                (x, 20.0 + line as f32 * DROP)
+            })
+            .collect();
+        let p = |x: f32, y: f32| point(px(x), px(y));
+        let mut strokes = Vec::new();
+        let mut words: Vec<AnyElement> = Vec::new();
+        for (at, shape) in shapes.iter().enumerate() {
+            let (x, y) = spots[at];
+            let end = (x + node / 2.0, y);
+            for &from in &shape.after {
+                let (a, b) = spots[from];
+                let start = (a + node / 2.0, b + HEIGHT);
+                let bend = (end.1 - start.1) / 2.0;
+                let conditional = shape.when.as_ref().is_some_and(|(w, _)| *w == from);
+                let faded = shape.faded || shapes[from].faded;
+                let mut stroke = Stroke::new(
+                    if shape.keep {
+                        theme.message
+                    } else {
+                        theme.muted
+                    },
+                    if faded { 0.35 } else { 0.8 },
+                    1.5,
+                    conditional || faded,
+                );
+                let curve: [gpui::Point<Pixels>; 4] = [
+                    p(start.0, start.1),
+                    p(start.0, start.1 + bend),
+                    p(end.0, end.1 - bend),
+                    p(end.0, end.1),
+                ];
+                stroke.curves.push(curve);
+                strokes.push(stroke);
+            }
+            let word = match (&shape.when, shape.keep) {
+                (Some((_, is)), _) => Some(is.clone()),
+                (None, true) => Some("같은 대화로 이어서".into()),
+                _ => None,
+            };
+            if let Some(word) = word {
+                words.push(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y - 22.0))
+                        .w(px(node))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(color(theme.background))
+                                .text_size(px(12.0))
+                                .text_color(color(theme.muted))
+                                .truncate()
+                                .child(word),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        let selected = self.spot();
+        let from = self.flows.linking.as_ref();
+        let from = from.and_then(|key| self.flows.flow()?.place(key));
+        let nodes: Vec<AnyElement> = shapes
+            .iter()
+            .zip(&spots)
+            .enumerate()
+            .map(|(at, (shape, &(x, y)))| {
+                let on = selected == Some(Spot::Node(at));
+                let label = format!("{}. {}. {}", shape.title, shape.who, shape.note);
+                let edge = if from == Some(at) {
+                    theme.message
+                } else if on {
+                    theme.text
+                } else if shape.ink == theme.muted {
+                    theme.line
+                } else {
+                    shape.ink
+                };
+                let mut under = shape.who.clone();
+                if !shape.note.is_empty() {
+                    under = format!("{under} · {}", shape.note);
+                }
+                div()
+                    .id(("flow-node", at))
+                    .role(Role::ListItem)
+                    .aria_label(SharedString::from(label))
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(node))
+                    .h(px(HEIGHT))
+                    .px(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .border_1()
+                    .when(shape.faded, |el| el.border_dashed())
+                    .border_color(color(edge))
+                    .bg(color(if on { theme.selection } else { theme.panel }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pick_spot(Spot::Node(at), cx);
+                    }))
+                    .when(!self.flows.history, |el| {
+                        let line = theme.message;
+                        el.on_drag(
+                            Dragged {
+                                at,
+                                title: shape.title.clone().into(),
+                                theme,
+                            },
+                            |step, _, _, cx| cx.new(|_| step.clone()),
+                        )
+                        .drag_over::<Dragged>(move |el, step, _, _| {
+                            if step.at == at {
+                                el
+                            } else {
+                                el.border_color(color(line)).border_2()
+                            }
+                        })
+                        .on_drop(cx.listener(
+                            move |this, step: &Dragged, _, cx| this.drop_step(step.at, at, cx),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(color(if shape.faded { theme.muted } else { theme.text }))
+                            .child(shape.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(color(shape.ink))
+                            .child(under),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .id("flow-graph")
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    this.start_step(true, window, cx);
+                }
+            }))
+            .relative()
+            .flex_none()
+            .w(px(full))
+            .h(px(40.0 + (lines as f32 - 1.0) * DROP + HEIGHT))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        for stroke in strokes {
+                            stroke.paint(bounds.origin, window);
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .children(words)
+            .children(nodes)
+            .into_any_element()
+    }
+
+    /// 고른 것의 제목과 내용. 내용은 이름과 글의 짝이다.
+    pub(crate) fn spot_text(&self) -> (String, Vec<(&'static str, String)>) {
+        let mut more: Vec<(&'static str, String)> = Vec::new();
+        if self.flows.history {
+            let Some(run) = self.shown_flow_run() else {
+                return (String::new(), more);
+            };
+            return self.replay_text(run);
+        }
+        if let Some(bot) = self.flows.bot() {
+            more.push(("역할", bot.role.clone()));
+            let memory = self.flows.memory(&bot.id);
+            if !memory.trim().is_empty() {
+                more.push(("기억", memory));
+            }
+            return (bot.name.clone(), more);
+        }
+        let Some(flow) = self.flows.flow() else {
+            return (String::new(), more);
+        };
+        let title = |key: &String| {
+            let node = flow.steps.iter().find(|n| n.key == *key);
+            node.map_or_else(|| key.clone(), |n| n.title.clone())
+        };
+        match self.spot() {
+            Some(Spot::Auto) => {
+                more.push(("설명", auto_help(flow.auto).into()));
+                return ("자동 허용".into(), more);
+            }
+            Some(Spot::Merge) => {
+                more.push((
+                    "설명",
+                    "켜면 완료 명령이 성공하고 필요한 검토를 받은 결과만 앱이 원래 브랜치에 합칩니다. 하나라도 확인하지 못하면 사람을 기다립니다.".into(),
+                ));
+                return ("합치기".into(), more);
+            }
+            Some(Spot::Trigger(i)) => {
+                let trigger = &flow.triggers[i];
+                more.push(("언제", trigger.describe()));
+                if let Trigger::Webhook { only, .. } = trigger {
+                    more.push(("주소", self.flows.url(&flow.id)));
+                    if !only.is_empty() {
+                        let only = only
+                            .iter()
+                            .map(|f| format!("{} = {}", f.path, f.is.join(", ")));
+                        more.push(("조건", only.collect::<Vec<_>>().join("\n")));
+                    }
+                    if let Some(error) = &self.flows.hook_error {
+                        more.push(("오류", error.clone()));
+                    }
+                    more.push((
+                        "받는 법",
+                        "이 컴퓨터 안에서만 받습니다. 밖의 서비스가 부르게 하려면 이 주소로 터널을 여세요.".into(),
+                    ));
+                }
+                return (trigger.name().into(), more);
+            }
+            Some(Spot::Node(i)) => {
+                let node = &flow.steps[i];
+                let after: Vec<_> = node.after.iter().map(title).collect();
+                more.push((
+                    "시작",
+                    if after.is_empty() {
+                        "바로".into()
+                    } else {
+                        format!("{} 뒤", after.join(", "))
+                    },
+                ));
+                if !node.reviews.is_empty() {
+                    let reviews: Vec<_> = node.reviews.iter().map(title).collect();
+                    more.push(("검토할 단계", reviews.join(", ")));
+                }
+                return (node.title.clone(), more);
+            }
+            _ => {}
+        }
+        if !flow.about.is_empty() {
+            more.push(("하는 일", flow.about.clone()));
+        }
+        if !flow.input.is_empty() {
+            more.push(("넘길 글", flow.input.clone()));
+        }
+        if let Some(next) = self.next_time(flow) {
+            more.push(("다음 예정", clock(next.timestamp().as_second())));
+        }
+        more.push((
+            "상한",
+            format!("저절로 시작하는 것은 하루 {}번까지", flow.per_day),
+        ));
+        if let Some(made) = &self.flows.proposal {
+            // 명령은 묻지 않고 실행되므로 저장하기 전에 모두 보여 준다.
+            let commands: Vec<_> = flow
+                .steps
+                .iter()
+                .flat_map(|n| [&n.command, &n.check])
+                .filter(|c| !c.is_empty())
+                .map(String::as_str)
+                .collect();
+            if !commands.is_empty() {
+                more.push(("앱이 실행할 명령", commands.join("\n")));
+            }
+            let bots: Vec<_> = made
+                .bots
+                .iter()
+                .map(|b| format!("{}: {}", b.name, b.role))
+                .collect();
+            if !bots.is_empty() {
+                more.push(("함께 만들 봇", bots.join("\n\n")));
+            }
+        }
+        more.push(("ID", flow.id.clone()));
+        (flow.name.clone(), more)
+    }
+
+    fn replay_text(&self, run: &Run) -> (String, Vec<(&'static str, String)>) {
+        let mut more: Vec<(&'static str, String)> = Vec::new();
+        let Some(Spot::Node(at)) = self.spot() else {
+            if let Some(origin) = &run.origin {
+                more.push(("발동", format!("{}, {}", origin.trigger, clock(origin.at))));
+                if !origin.input.is_empty() {
+                    more.push(("받은 글", clip(&origin.input)));
+                }
+                more.push(("자동 허용", origin.auto.label().into()));
+            }
+            if let Some(note) = &run.note {
+                more.push(("알림", note.clone()));
+            }
+            return ("이번 실행".into(), more);
+        };
+        let (step, part) = (&run.plan.steps[at], &run.parts[at]);
+        match &part.phase {
+            Phase::Failed(reason) => more.push(("실패한 이유", clip(reason))),
+            Phase::Doubtful(reason) => more.push(("사람이 정할 것", clip(reason))),
+            phase => more.push(("상태", phase.label().into())),
+        }
+        for from in run.sources(at) {
+            let before = &run.parts[from].result;
+            if !before.is_empty() {
+                let text = format!("{}\n{}", run.plan.steps[from].title, clip(before));
+                more.push(("들어온 값", text));
+            }
+        }
+        if !part.result.is_empty() {
+            more.push(("남긴 결과", clip(&part.result)));
+        }
+        if let Some(review) = &part.review {
+            more.push(("검토", clip(review)));
+        }
+        if let Some(check) = &step.check {
+            more.push(("명령", check.clone()));
+        }
+        let mut facts = Vec::new();
+        if let Some(bot) = &step.flow.bot {
+            facts.push(format!("담당 {}", self.bot_name(bot)));
+        }
+        if let Some(model) = step
+            .assigned
+            .as_ref()
+            .filter(|_| step.flow.kind == Kind::Agent)
+        {
+            let effort = model.effort.as_deref().unwrap_or_default();
+            facts.push(format!("모델 {} {effort}", short_model(&model.model)));
+        }
+        if let Some(answered) = &part.answered_by {
+            facts.push(format!("요청과 다른 모델이 답함: {answered}"));
+        }
+        if let Some(began) = part.began {
+            facts.push(format!("시작 {}", clock(began)));
+        }
+        if let Some(ended) = part.ended {
+            facts.push(format!("끝 {}", clock(ended)));
+        }
+        if !facts.is_empty() {
+            more.push(("실행 정보", facts.join("\n")));
+        }
+        (step.title.clone(), more)
+    }
+
+    /// 고른 단계의 칸. 눌러 고르고, 고른 칸을 다시 누르면 고친다.
+    fn render_fields(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (Some(at), Some(flow)) = (self.picked_step(), self.flows.flow()) else {
+            return Vec::new();
+        };
+        let bots = self.flows.all_bots();
+        let kind = flow.steps[at].kind;
+        let fields = flow.fields(at).into_iter().enumerate();
+        let rows = fields.map(|(i, field)| {
+            let on = self.flows.field == Some(i);
+            let (name, value) = (field.name(kind), flow.shown(at, field, &bots));
+            let empty = matches!(value.as_str(), "없음" | "꺼짐" | "자동" | "항상");
+            div()
+                .id(("flow-field", i))
+                .role(Role::ListBoxOption)
+                .aria_label(SharedString::from(format!("{name}: {value}")))
+                .mx(px(-8.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .when(on, |el| el.bg(color(theme.selection)))
+                .on_click(cx.listener(move |this, _, window, cx| this.press_field(i, window, cx)))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(color(theme.muted))
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .line_height(px(20.0))
+                        .when(empty, |el| el.text_color(color(theme.muted)))
+                        .child(value),
+                )
+                .into_any_element()
+        });
+        rows.collect()
+    }
+
+    fn render_spot(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (title, more) = self.spot_text();
+        let fields = self.render_fields(theme, cx);
+        let parts = more.into_iter().map(|(name, text)| {
+            let ink = match name {
+                "실패한 이유" | "사람이 정할 것" | "오류" => theme.attention,
+                _ => theme.muted,
+            };
+            div()
+                .pt(px(12.0))
+                .child(div().text_size(px(12.0)).text_color(color(ink)).child(name))
+                .child(div().line_height(px(20.0)).child(text))
+        });
+        div()
+            .id("flow-detail")
+            .track_scroll(&self.flows.detail)
+            .aria_label("고른 것의 내용")
+            .flex_none()
+            .w(px(DETAIL))
+            .h_full()
+            .px(px(16.0))
+            .py(px(10.0))
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(color(theme.line).opacity(0.5))
+            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+            .children(parts)
+            .child(div().h(px(8.0)))
+            .children(fields)
+    }
+
+    pub(crate) fn flows_hints(&self) -> Vec<(String, &'static str, Option<ActionOf>)> {
+        let hint = |key: &str, label, action: Option<ActionOf>| (key.to_owned(), label, action);
+        let open: Option<ActionOf> = Some(|| Box::new(Open));
+        let turn: Option<ActionOf> = Some(|| Box::new(NextAttention));
+        let delete: Option<ActionOf> = Some(|| Box::new(Delete));
+        let close = hint("esc", "닫기", Some(|| Box::new(Dismiss)));
+        let back = hint("esc", "취소", Some(|| Box::new(Dismiss)));
+        if self.flows.thinking.is_some() {
+            return vec![hint("esc", "멈추기", Some(|| Box::new(Dismiss)))];
+        }
+        match self.flows.want {
+            Want::New => {
+                return vec![
+                    hint("↩", "그리기", open),
+                    hint("tab", "직접 그리기", turn),
+                    back,
+                ];
+            }
+            Want::Input | Want::Again(_) => return vec![hint("↩", "시작", open), back],
+            Want::Secret => return vec![hint("↩", "저장", open), back],
+            Want::Bot => return vec![hint("↩", "봇 만들기", open), back],
+            Want::Blank => {
+                return vec![
+                    hint("↩", "만들기", open),
+                    hint("tab", "모델이 그리기", turn),
+                    back,
+                ];
+            }
+            Want::Step => return vec![hint("↩", "단계 더하기", open), back],
+            Want::Field(_) => return vec![hint("↩", "저장", open), back],
+            Want::Edit if self.flows.linking.is_some() => {
+                return vec![
+                    hint("↑↓", "고르기", None),
+                    hint("↩", "잇기/끊기", open),
+                    back,
+                ];
+            }
+            Want::Edit => {}
+        }
+        let undo: Option<ActionOf> = Some(|| Box::new(Undo));
+        if let Some(field) = self.picked_field() {
+            let enter = if field.typed() {
+                "고치기"
+            } else {
+                "다음 값"
+            };
+            let mut hints = vec![hint("↑↓", "고르기", None), hint("↩", enter, open)];
+            if self.can_undo() {
+                hints.push(hint("⌘Z", "되돌리기", undo));
+            }
+            hints.push(hint("esc", "그래프로", Some(|| Box::new(Dismiss))));
+            return hints;
+        }
+        if self.picked_step().is_some() {
+            let mut hints = vec![
+                hint("↑↓←→", "고르기", None),
+                hint("↩", "고치기", open),
+                hint("⌘N", "다음 단계 더하기", Some(|| Box::new(NewWork))),
+                hint("⌘L", "잇기/끊기", Some(|| Box::new(Connect))),
+                hint("⌘⌫", "지우기", delete),
+            ];
+            if self.can_undo() {
+                hints.push(hint("⌘Z", "되돌리기", undo));
+            }
+            hints.push(hint("esc", "목록으로", Some(|| Box::new(Dismiss))));
+            return hints;
+        }
+        let wire = hint("⌘⇧S", "CLI에 연결", Some(|| Box::new(Agents)));
+        if let (Some(Item::Offer(_)), None) = (self.flows.item(), &self.flows.proposal) {
+            return vec![
+                hint("↩", "제안 보기", open),
+                hint("⌘⌫", "제안 지우기", delete),
+                close,
+            ];
+        }
+        let mut hints = vec![hint("↑↓←→", "고르기", None)];
+        if self.flows.proposal.is_some() {
+            hints.insert(0, hint("↩", "저장", open));
+            if self.can_undo() {
+                hints.push(hint("⌘Z", "되돌리기", undo));
+            }
+            if self.flows.offered.is_some() {
+                hints.push(hint("⌘⌫", "제안 지우기", delete));
+                hints.push(hint("esc", "나중에", Some(|| Box::new(Dismiss))));
+            } else {
+                hints.push(hint("esc", "버리기", Some(|| Box::new(Dismiss))));
+            }
+            return hints;
+        }
+        if self.flows.history {
+            if self.flow_doubt().is_some() {
+                hints.push(hint("⌘Y", "승인", Some(|| Box::new(Approve))));
+                hints.push(hint("⌘⇧Y", "거절", Some(|| Box::new(Deny))));
+            }
+            let run = self.shown_flow_run().map(|r| r.id.clone());
+            let live = run.is_some_and(|id| self.all_runs().any(|r| r.id == id));
+            if live {
+                hints.push(hint("↩", "작업 열기", open));
+                if self.flow_running() {
+                    hints.push(hint("⌘.", "멈추기", None));
+                }
+            } else if matches!(self.spot(), Some(Spot::Node(_))) {
+                hints.push(hint("↩", "이 단계부터 다시", open));
+            }
+            hints.push(hint("tab", "흐름", turn));
+            if !live && !self.flows.entries.is_empty() {
+                hints.push(hint("⌘⌫", "기록 지우기", delete));
+            }
+            hints.push(close);
+            return hints;
+        }
+        let add: Option<ActionOf> = Some(|| Box::new(NewWork));
+        if self.flows.bot().is_some() {
+            if matches!(self.spot(), Some(Spot::Model | Spot::Effort)) {
+                hints.push(hint("↩", "바꾸기", open));
+            }
+            hints.push(hint("⌘N", "새 봇", add));
+            hints.push(hint("⌘⌫", "지우기", delete));
+        } else if let Some(flow) = self.flows.flow() {
+            let enter = match self.spot() {
+                Some(Spot::Auto | Spot::Merge) => "바꾸기",
+                Some(Spot::Trigger(i)) => match flow.triggers[i] {
+                    Trigger::Webhook { .. } => "주소 복사",
+                    _ => "켜기/끄기",
+                },
+                _ => "시작",
+            };
+            hints.push(hint("↩", enter, open));
+            hints.push(hint("tab", "실행 기록", turn));
+            hints.push(hint("⌘T", "켜기/끄기", Some(|| Box::new(Verify))));
+            hints.push(hint("⌘N", "새로", add));
+            hints.push(hint("⌘S", "스킬로", Some(|| Box::new(Skill))));
+            hints.push(wire);
+            if self.can_undo() {
+                hints.push(hint("⌘Z", "되돌리기", undo));
+            }
+            hints.push(hint("⌘O", "파일", Some(|| Box::new(PickFolder))));
+            hints.push(hint("⌘⌫", "지우기", delete));
+        } else {
+            hints.push(hint("↩", "예시 보기", open));
+            hints.push(hint("⌘N", "새로", add));
+            hints.push(wire);
+        }
+        hints.push(close);
+        hints
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arrange;
+
+    #[test]
+    fn steps_sit_below_everything_they_wait_for() {
+        let after = [vec![], vec![], vec![0, 1], vec![2], vec![2], vec![0, 4]];
+        let places = arrange(&after);
+        assert_eq!(places, [(0, 0), (0, 1), (1, 0), (2, 0), (2, 1), (3, 0)]);
+    }
+}
