@@ -219,6 +219,31 @@ fn claude_limits_are_parsed_across_the_new_year() {
 }
 
 #[test]
+fn a_claude_reset_may_carry_its_year() {
+    let budgets = claude::parse_budgets(
+        "Current session: 14% used · 3h 2m of 5h · resets Dec 30 at 9:30pm (Asia/Seoul)\n\
+         Current week (all models): 4% used · day 1 of 7 · resets Jan 6, 2027 at 4pm (Asia/Seoul)\n\
+         Current week (Fable): 0% used · resets Jan 6, 2027 at 4:30pm (Asia/Seoul)\n",
+        "2026-12-30T10:32:00Z".parse().unwrap(),
+    )
+    .unwrap();
+    let at = |t: &str| Some(t.parse::<jiff::Timestamp>().unwrap().as_second());
+    let resets: Vec<_> = budgets
+        .iter()
+        .flat_map(|b| &b.windows)
+        .map(|w| w.resets_at)
+        .collect();
+    assert_eq!(
+        resets,
+        [
+            at("2026-12-30T12:30:00Z"),
+            at("2027-01-06T07:00:00Z"),
+            at("2027-01-06T07:30:00Z")
+        ]
+    );
+}
+
+#[test]
 fn time_left_until_reset_is_written_out() {
     let at = |t: &str| t.parse::<jiff::Timestamp>().unwrap().as_second();
     let window = Window {

@@ -175,29 +175,36 @@ pub fn parse_budgets(report: &str, now: Timestamp) -> Result<Vec<Budget>> {
     Ok(budgets)
 }
 
-/// `Dec 28 at 4:30pm (Asia/Seoul)`처럼 연도가 없는 시각을 읽는다.
+/// `Dec 28 at 4:30pm (Asia/Seoul)`을 읽는다. 해를 넘기면 `Jan 6, 2027 at 4pm`처럼 연도가 붙기도 한다.
 fn parse_reset(text: &str, now: Timestamp) -> Result<i64> {
+    let unreadable = || format!("리셋 시각을 읽을 수 없음: {text}");
     let (time, zone) = text
         .trim()
         .strip_suffix(')')
         .and_then(|t| t.split_once(" ("))
-        .with_context(|| format!("리셋 시각을 읽을 수 없음: {text}"))?;
+        .with_context(unreadable)?;
     let zone = TimeZone::get(zone)?;
-    let format = if time.contains(':') {
-        "%Y %b %d at %I:%M%P"
+    let (date, clock) = time.split_once(" at ").with_context(unreadable)?;
+    let format = if clock.contains(':') {
+        "%Y %b %d %I:%M%P"
     } else {
-        "%Y %b %d at %I%P"
+        "%Y %b %d %I%P"
     };
-    let year = now.to_zoned(zone.clone()).year();
-    let parse = |year: i16| -> Result<Timestamp> {
-        Ok(DateTime::strptime(format, format!("{year} {time}"))?
+    let parse = |year: i16, day: &str| -> Result<Timestamp> {
+        Ok(DateTime::strptime(format, format!("{year} {day} {clock}"))
+            .with_context(unreadable)?
             .to_zoned(zone.clone())?
             .timestamp())
     };
-    let reset = parse(year)?;
+    if let Some((day, year)) = date.split_once(", ") {
+        let year = year.parse().with_context(unreadable)?;
+        return Ok(parse(year, day)?.as_second());
+    }
+    let year = now.to_zoned(zone.clone()).year();
+    let reset = parse(year, date)?;
     // 연말에 표시되는 1월 날짜는 다음 해다. 방금 지난 시각은 올해로 둔다.
     let reset = if reset < now - SignedDuration::from_hours(24) {
-        parse(year + 1)?
+        parse(year + 1, date)?
     } else {
         reset
     };
