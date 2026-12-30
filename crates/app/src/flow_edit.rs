@@ -11,7 +11,7 @@ use jihwi_core::{
 
 use crate::{
     command::{Agents, Undo},
-    flows::{Flows, Item, Spot, Want},
+    flows::{Flows, Gone, Item, Spot, Want},
     view::Jihwi,
     work::{Confirm, Mode, shorten},
 };
@@ -26,8 +26,18 @@ pub(crate) struct Wire {
     pub program: String,
 }
 
+/// 확인한 뒤 워크플로우 화면으로 돌아가는 일
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Act {
+    Remove(Gone),
+    Wire(Wire),
+}
+
 /// 버전만 다르면 같은 것으로 본다.
 fn same(a: &Workflow, b: &Workflow) -> bool {
+    if a.id != b.id {
+        return false;
+    }
     let mut a = a.clone();
     a.version = b.version;
     a == *b
@@ -78,18 +88,15 @@ impl Jihwi {
     }
 
     /// 단계를 고친다. 검사에 걸리면 아무것도 바뀌지 않는다.
-    fn edit_steps<T>(&mut self, edit: impl FnOnce(&mut Workflow) -> Result<T>) -> Result<T> {
+    pub(crate) fn edit_steps<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Workflow) -> Result<T>,
+    ) -> Result<T> {
         let mut flow = self.flows.flow().context("고른 워크플로우가 없음")?.clone();
         let before = flow.steps.clone();
         let made = edit(&mut flow)?;
         if flow.steps != before {
-            self.change_flow(
-                |f| {
-                    // 저장하지 않은 제안의 버전은 이미 올라 있다.
-                    f.steps = flow.steps;
-                },
-                true,
-            )?;
+            self.change_flow(|f| f.steps = flow.steps)?;
         }
         Ok(made)
     }
@@ -160,11 +167,10 @@ impl Jihwi {
             .update(cx, |input, cx| input.set_text(&text, window, cx));
     }
 
-    pub(crate) fn add_step(&mut self, text: &str) -> Result<()> {
-        let after = self.picked_step().filter(|_| !self.flows.root);
+    pub(crate) fn add_step(&mut self, text: &str, root: bool) -> Result<()> {
+        let after = self.picked_step().filter(|_| !root);
         let at = self.edit_steps(|f| f.add(after, text))?;
         self.flows.want = Want::Edit;
-        self.flows.root = false;
         self.flows.field = None;
         self.pick_step(at);
         Ok(())
@@ -175,10 +181,9 @@ impl Jihwi {
         if self.flows.flow().is_none() || self.flows.history || self.flows.thinking.is_some() {
             return;
         }
-        self.flows.root = root;
         self.flows.field = None;
         self.flows.linking = None;
-        self.flows.want = Want::Step;
+        self.flows.want = Want::Step { root };
         self.clear_input(window, cx);
         cx.notify();
     }
@@ -270,16 +275,12 @@ impl Jihwi {
         let Some(at) = self.flows.undoable() else {
             return;
         };
-        let (before, after) = self.flows.undo.remove(at);
-        let steps = before.steps != after.steps;
-        let put = self.change_flow(
-            |f| {
-                let version = f.version;
-                *f = before;
-                f.version = version;
-            },
-            steps,
-        );
+        let (before, _) = self.flows.undo.remove(at);
+        let put = self.change_flow(|f| {
+            let version = f.version;
+            *f = before;
+            f.version = version;
+        });
         // 되돌린 것은 다시 되돌릴 거리로 남기지 않는다.
         self.flows.undo.truncate(at);
         self.flows.want = Want::Edit;
@@ -393,11 +394,11 @@ impl Jihwi {
             }
             .into(),
             detail,
-            wire: Some(Wire {
+            act: Some(Act::Wire(Wire {
                 on,
                 providers,
                 program,
-            }),
+            })),
             ..Confirm::default()
         });
     }

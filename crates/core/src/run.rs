@@ -435,6 +435,12 @@ impl Run {
         self.parts[at].phase == Phase::Skipped || self.plan.steps[at].flow.kind == Kind::Approval
     }
 
+    /// 읽기만 하는 세션은 작업 폴더 밖의 패킷을 열 수 없고, 워크플로우는 패킷을 열려고
+    /// 사람을 기다리면 안 된다.
+    pub fn needs_whole_prompt(&self, seat: usize) -> bool {
+        self.origin.is_some() || self.reads_only(seat)
+    }
+
     /// 이 자리의 세션이 파일을 고칠 수 없는지
     pub fn reads_only(&self, seat: usize) -> bool {
         self.debating(seat)
@@ -468,7 +474,7 @@ impl Run {
                 if !results.is_empty() {
                     ask += &format!("\n\n앞 단계의 결과\n{results}");
                 }
-                self.parts[at].phase = Phase::Doubtful(clip(&ask));
+                self.parts[at].phase = Phase::Doubtful(clip(&ask, RESULT_LIMIT));
                 self.parts[at].began = Some(now());
             }
         }
@@ -885,7 +891,7 @@ impl Run {
     /// 세션이 끝났다고 알렸다. 확인하기 전까지는 믿지 않는다.
     fn claimed(&mut self, part: usize, text: String) -> Vec<Action> {
         if !text.is_empty() {
-            self.parts[part].result = clip(&text);
+            self.parts[part].result = clip(&text, RESULT_LIMIT);
         }
         let choices = &self.plan.steps[part].flow.choices;
         if self.plan.steps[part].flow.kind == Kind::Agent && !choices.is_empty() {
@@ -953,7 +959,7 @@ impl Run {
             return actions;
         }
         match answer {
-            Ok(text) => talk.said[who] = Some(clip(&text)),
+            Ok(text) => talk.said[who] = Some(clip(&text, RESULT_LIMIT)),
             Err(_) => talk.left[who] = true,
         }
         let waiting = (0..DEBATERS).any(|i| talk.said[i].is_none() && !talk.left[i]);
@@ -1009,7 +1015,7 @@ impl Run {
                     let choice = flow.choices.get(usize::from(!outcome.passed())).cloned();
                     let branches = choice.is_some();
                     self.parts[part].choice = choice;
-                    self.parts[part].result = clip(&evidence);
+                    self.parts[part].result = clip(&evidence, RESULT_LIMIT);
                     return if outcome.passed() || branches {
                         self.seal(part)
                     } else {
@@ -1110,7 +1116,7 @@ impl Run {
     /// 사람이 받아들이거나 다시 맡길 때까지 뒤 단계를 시작하지 않는다.
     fn hold(&mut self, part: usize, reason: String) -> Vec<Action> {
         self.fail(part, reason.clone());
-        self.parts[part].phase = Phase::Doubtful(clip(&reason));
+        self.parts[part].phase = Phase::Doubtful(clip(&reason, RESULT_LIMIT));
         Vec::new()
     }
 
@@ -1145,7 +1151,7 @@ impl Run {
             said += &format!("\n참고\n{}", list(&verdict.notes));
         }
         self.prove(part, "교차 검토", clean, said.clone());
-        self.parts[part].review = Some(clip(&said));
+        self.parts[part].review = Some(clip(&said, RESULT_LIMIT));
         self.parts[part].unreviewed = false;
         if clean {
             return self.finish(part);
@@ -1246,7 +1252,7 @@ impl Run {
         }
         self.parts[part].turn += 1;
         self.parts[part].phase = Phase::Running;
-        self.parts[part].evidence = Some(clip(&evidence));
+        self.parts[part].evidence = Some(clip(&evidence, RESULT_LIMIT));
         let step = &mut self.plan.steps[part];
         if (attempts >= 2 || silent) && !step.others.is_empty() {
             step.assigned = Some(step.others.remove(0));
@@ -1267,8 +1273,8 @@ impl Run {
     }
 
     fn fail(&mut self, part: usize, reason: String) -> Vec<Action> {
-        self.parts[part].phase = Phase::Failed(clip(&reason));
-        self.parts[part].evidence = Some(clip(&reason));
+        self.parts[part].phase = Phase::Failed(clip(&reason, RESULT_LIMIT));
+        self.parts[part].evidence = Some(clip(&reason, RESULT_LIMIT));
         self.parts[part].talk = None;
         self.parts[part].ended = Some(now());
         if let Some(seat) = self.parts[part].seat {
@@ -1587,8 +1593,9 @@ fn same_model(live: &Assigned, wanted: Option<&Assigned>) -> bool {
     })
 }
 
-fn clip(text: &str) -> String {
-    match text.char_indices().nth(RESULT_LIMIT) {
+/// 글자 수를 넘는 뒤를 줄인다.
+pub fn clip(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
         Some((end, _)) => format!("{}\n… (뒤는 줄임)", &text[..end]),
         None => text.to_owned(),
     }

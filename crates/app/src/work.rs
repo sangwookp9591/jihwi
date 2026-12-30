@@ -38,6 +38,7 @@ use crate::{
         NextAttention, Open, PickBranch, PickFolder, PickModel, PlanWork, Quit, SwitchSession,
         ToggleChatWide, Verify,
     },
+    flow_edit::Act,
     plan::Planned,
     progress::{CheckState, Progress, RunCheck, usage_text},
     run::{End, Place, last_answer},
@@ -204,10 +205,8 @@ pub(crate) struct Confirm {
     pub end: Option<(String, End)>,
     /// 확인 기록을 지우는지
     pub forget: bool,
-    /// 지울 워크플로우나 봇
-    pub gone: Option<crate::flows::Gone>,
-    /// CLI와의 연결을 바꾸는지
-    pub wire: Option<crate::flow_edit::Wire>,
+    /// 워크플로우 화면에서 확인받는 일
+    pub act: Option<Act>,
     /// 정리 확인 당시 화면에서 뺄 다른 앱 세션
     pub hide: Vec<String>,
     /// 줄바꿈을 유지해 보여줄 긴 설명(충돌 풀기 세션의 답 등)
@@ -1923,35 +1922,28 @@ impl Jihwi {
         }
     }
 
+    /// 사람 대신 앱이 정할 수 있는 요청이면 그 답과 이유. 없으면 사람이 정한다.
+    fn own_answer(&self, key: usize, ask: &Ask) -> Option<(bool, &'static str)> {
+        const FITS: &str = "워크플로우에서 정한 범위라 앱이 허용함";
+        let work = self.works.by_key(key)?;
+        let (seat, cwd) = (work.seat.as_ref()?, &work.record.spec.cwd);
+        if !self.may_not_act(seat) {
+            self.may_allow(seat, ask, cwd).then_some((true, FITS))
+        } else if self.may_look(seat, ask, cwd) {
+            Some((true, FITS))
+        } else {
+            Some((false, "읽기만 하는 단계라 앱이 거부함"))
+        }
+    }
+
     fn apply(&mut self, key: usize, update: Update, cx: &mut Context<Self>) {
         let ended = update == Update::Idle;
-        let asked = match &update {
-            Update::Ask(ask) => Some((ask.id.clone(), ask.title.clone())),
+        let answer = match &update {
+            Update::Ask(ask) => self
+                .own_answer(key, ask)
+                .map(|(yes, why)| (ask.id.clone(), yes, format!("{why}: {}", ask.title))),
             _ => None,
         };
-        let forbidden = asked.filter(|_| {
-            let seat = self.works.by_key(key).and_then(|w| w.seat.as_ref());
-            seat.is_some_and(|seat| self.may_not_act(seat))
-        });
-        let looks = match &update {
-            Update::Ask(ask) if forbidden.is_some() => {
-                let work = self.works.by_key(key);
-                let seat = work.and_then(|w| Some((w.seat.as_ref()?, &w.record.spec.cwd)));
-                seat.is_some_and(|(seat, cwd)| self.may_look(seat, ask, cwd))
-            }
-            _ => false,
-        };
-        let allowed = match &update {
-            Update::Ask(ask) if looks => Some((ask.id.clone(), ask.title.clone())),
-            Update::Ask(ask) if forbidden.is_none() => {
-                let work = self.works.by_key(key);
-                let seat = work.and_then(|w| Some((w.seat.as_ref()?, &w.record.spec.cwd)));
-                let fits = seat.is_some_and(|(seat, cwd)| self.may_allow(seat, ask, cwd));
-                fits.then(|| (ask.id.clone(), ask.title.clone()))
-            }
-            _ => None,
-        };
-        let forbidden = forbidden.filter(|_| !looks);
         let answered_by = match &update {
             Update::Model(model) => Some(model.clone()),
             Update::Started { model, .. } => model.clone(),
@@ -1965,16 +1957,9 @@ impl Jihwi {
         let place = work.seat.clone();
         let (before, old) = (work.record.fact(), work.record.address.clone());
         work.record.apply(update);
-        if let Some((id, title)) = forbidden {
-            work.agent.answer(&id, false);
+        if let Some((id, yes, note)) = answer {
+            work.agent.answer(&id, yes);
             work.record.apply(Update::Settled(id));
-            let note = format!("읽기만 하는 단계라 앱이 거부함: {title}");
-            work.record.push(Line::Tool(note));
-        }
-        if let Some((id, title)) = allowed {
-            work.agent.answer(&id, true);
-            work.record.apply(Update::Settled(id));
-            let note = format!("워크플로우에서 정한 범위라 앱이 허용함: {title}");
             work.record.push(Line::Tool(note));
         }
         if !matches!(work.record.state, State::Starting | State::Failed) {
@@ -2153,8 +2138,7 @@ impl Jihwi {
         }
         detail.extend(self.end_effects());
         self.works.mode = Mode::Confirm(Confirm {
-            gone: None,
-            wire: None,
+            act: None,
             title: format!("이어받기: {}", node_name(node)),
             detail,
             word: None,
@@ -2415,8 +2399,7 @@ impl Jihwi {
             Scope::Resting => "쉬는 세션",
         };
         Confirm {
-            gone: None,
-            wire: None,
+            act: None,
             title: format!("{kind} {}개 정리", nodes.len()),
             detail,
             word: None,
@@ -2497,8 +2480,7 @@ impl Jihwi {
         }
         let action = if delete { "지우기" } else { "끝내기" };
         self.works.mode = Mode::Confirm(Confirm {
-            gone: None,
-            wire: None,
+            act: None,
             title: format!("{action}: {}", node_name(node)),
             detail,
             word: delete.then_some("삭제"),
@@ -2593,8 +2575,7 @@ impl Jihwi {
         }
         let action = if delete { "지우기" } else { "끝내기" };
         self.works.mode = Mode::Confirm(Confirm {
-            gone: None,
-            wire: None,
+            act: None,
             title: format!("선택한 세션 {}개 {action}", targets.len()),
             detail,
             word: delete.then_some("삭제"),
@@ -2638,13 +2619,10 @@ impl Jihwi {
             });
             return;
         }
-        if let Some(gone) = &confirm.gone {
-            self.remove_gone(gone);
-            return;
-        }
-        if let Some(wire) = confirm.wire.take() {
-            self.do_wire(wire, cx);
-            return;
+        match confirm.act.take() {
+            Some(Act::Remove(gone)) => return self.remove_gone(&gone),
+            Some(Act::Wire(wire)) => return self.do_wire(wire, cx),
+            None => {}
         }
         if let Some((id, end)) = confirm.end {
             self.end_run(&id, end, cx);

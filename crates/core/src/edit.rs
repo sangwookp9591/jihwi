@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{
     plan::Kind,
+    planner,
     routing::Duty,
     workflow::{Bot, Condition, Node, PER_DAY, Trigger, Workflow, usual_duty},
 };
@@ -76,13 +77,7 @@ impl Workflow {
         let made = change(&mut next)?;
         next.sort()?;
         for at in 0..next.steps.len() {
-            let node = &next.steps[at];
-            let before = node.after.first().and_then(|a| next.place(a));
-            let same = before.map(|b| &next.steps[b]).is_some_and(|b| {
-                b.kind == Kind::Agent && b.bot == node.bot && b.read_only == node.read_only
-            });
-            let fits = node.kind == Kind::Agent && node.after.len() == 1 && !node.debate && same;
-            next.steps[at].keep &= fits;
+            next.steps[at].keep = next.steps[at].keep && next.can_keep(at);
         }
         next.check()?;
         *self = next;
@@ -126,6 +121,26 @@ impl Workflow {
         Ok(())
     }
 
+    /// 같은 봇과 같은 읽기 권한의 앞 단계 하나만 있어 대화를 이어 쓸 수 있는지
+    pub(crate) fn can_keep(&self, at: usize) -> bool {
+        let node = &self.steps[at];
+        let [before] = &node.after[..] else {
+            return false;
+        };
+        let before = self.place(before).map(|b| &self.steps[b]);
+        node.kind == Kind::Agent
+            && !node.debate
+            && before.is_some_and(|b| {
+                b.kind == Kind::Agent && b.bot == node.bot && b.read_only == node.read_only
+            })
+    }
+
+    /// 단계마다 기다리는 앞 단계의 자리
+    pub fn after_places(&self) -> Vec<Vec<usize>> {
+        let places = |n: &Node| n.after.iter().filter_map(|a| self.place(a)).collect();
+        self.steps.iter().map(places).collect()
+    }
+
     pub fn fields(&self, at: usize) -> Vec<Field> {
         use Field::*;
         let mut fields = vec![Title, Kind];
@@ -158,12 +173,7 @@ impl Workflow {
         let node = &self.steps[at];
         let flag = |on: bool| if on { "켜짐" } else { "꺼짐" }.to_owned();
         let text = match field {
-            Field::Kind => match node.kind {
-                Kind::Agent => "세션",
-                Kind::Command => "명령",
-                Kind::Approval => "사람의 승인",
-            }
-            .into(),
+            Field::Kind => node.kind.label().into(),
             Field::Bot => match &node.bot {
                 Some(id) => {
                     let bot = bots.iter().find(|b| b.id == *id);
@@ -182,7 +192,7 @@ impl Workflow {
             Field::Debate => flag(node.debate),
             Field::Keep => flag(node.keep),
             Field::Duty => match node.duty {
-                Some(duty) => json!(duty).as_str().unwrap_or_default().to_owned(),
+                Some(duty) => planner::key(duty),
                 None => "자동".into(),
             },
             _ => self.text(at, field),
@@ -227,7 +237,7 @@ impl Workflow {
     }
 
     /// 이 단계보다 먼저 끝나는 단계
-    fn before(&self, at: usize) -> BTreeSet<usize> {
+    pub(crate) fn before(&self, at: usize) -> BTreeSet<usize> {
         let mut found = BTreeSet::new();
         let mut look = vec![at];
         while let Some(at) = look.pop() {
@@ -308,8 +318,7 @@ impl Workflow {
                 _ => bail!("글로 적는 칸"),
             }
             Ok(())
-        })?;
-        Ok(())
+        })
     }
 
     /// `from`이 끝난 뒤 `to`를 하게 잇는다. 이미 이었으면 끊는다. 이었으면 true

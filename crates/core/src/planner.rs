@@ -36,10 +36,7 @@ pub struct Request {
 
 /// 나누라고 부탁하는 글. 등급과 주제의 뜻은 규칙 파일에서 가져온다.
 pub fn prompt(task: &str, rules: &Rules) -> String {
-    let mut duties = String::new();
-    for place in rules.places() {
-        duties += &format!("- {}: {}\n", key(place.duty), place.when);
-    }
+    let duties = duties(rules);
     let mut topics = String::new();
     for exclude in rules.exclusions() {
         topics += &format!("- {}: {}\n", key(exclude.topic), exclude.when);
@@ -66,8 +63,26 @@ pub fn prompt(task: &str, rules: &Rules) -> String {
     )
 }
 
+/// 등급마다 언제 쓰는지
+pub(crate) fn duties(rules: &Rules) -> String {
+    let places = rules.places().iter();
+    places
+        .map(|p| format!("- {}: {}\n", key(p.duty), p.when))
+        .collect()
+}
+
+/// Codex는 모든 항목이 필수이고 다른 항목이 없어야 받는다.
+pub(crate) fn object(fields: Value) -> Value {
+    let names: Vec<String> = fields
+        .as_object()
+        .into_iter()
+        .flat_map(|f| f.keys().cloned())
+        .collect();
+    json!({"type": "object", "properties": fields, "required": names, "additionalProperties": false})
+}
+
 /// `T0Machine`을 JSON과 규칙 파일에 쓰는 `t0-machine`으로
-fn key(value: impl serde::Serialize) -> String {
+pub(crate) fn key(value: impl serde::Serialize) -> String {
     let value = serde_json::to_value(value).unwrap_or_default();
     value.as_str().unwrap_or_default().to_owned()
 }
@@ -75,7 +90,7 @@ fn key(value: impl serde::Serialize) -> String {
 pub fn schema() -> Value {
     let numbers = json!({"type": "array", "items": {"type": "integer"}});
     let text = json!({"type": "string"});
-    let fields = json!({
+    let step = object(json!({
         "title": text,
         "task": text,
         "duty": {"type": "string", "enum": Duty::ALL.map(key)},
@@ -86,24 +101,8 @@ pub fn schema() -> Value {
         "done": text,
         "compare": {"type": "boolean"},
         "reviews": numbers,
-    });
-    // Codex는 모든 항목이 필수이고 다른 항목이 없어야 받는다.
-    let required: Vec<&String> = fields
-        .as_object()
-        .into_iter()
-        .flat_map(|f| f.keys())
-        .collect();
-    json!({
-        "type": "object",
-        "properties": {"steps": {"type": "array", "items": {
-            "type": "object",
-            "properties": fields,
-            "required": required,
-            "additionalProperties": false,
-        }}},
-        "required": ["steps"],
-        "additionalProperties": false,
-    })
+    }));
+    object(json!({"steps": {"type": "array", "items": step}}))
 }
 
 /// 답이 올 때까지 기다린다. `stop`이 켜지면 CLI를 끝내고 돌아온다.

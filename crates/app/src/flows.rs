@@ -28,6 +28,7 @@ use jihwi_core::{
 
 use crate::{
     command::{Flows as OpenFlows, Skill},
+    flow_edit::Act,
     plan::{turn_effort, turn_model},
     run::{End, Place},
     view::{Detail, Jihwi},
@@ -72,8 +73,8 @@ pub(crate) enum Want {
     Again(usize),
     /// 모델 없이 만들 워크플로우의 이름과 첫 단계
     Blank,
-    /// 더할 단계
-    Step,
+    /// 더할 단계. `root`면 앞 단계 없이 둔다.
+    Step { root: bool },
     /// 고른 단계의 칸에 넣을 글
     Field(Field),
 }
@@ -135,8 +136,6 @@ pub(crate) struct Flows {
     pub field: Option<usize>,
     /// 다음 단계를 고르는 중이면 앞 단계의 key
     pub linking: Option<String>,
-    /// 더할 단계를 앞 단계 없이 두는지
-    pub root: bool,
     /// 바꾸기 전과 바꾼 뒤
     pub undo: Vec<(Workflow, Workflow)>,
     pub thinking: Option<Arc<AtomicBool>>,
@@ -173,7 +172,6 @@ impl Default for Flows {
             offers: Vec::new(),
             field: None,
             linking: None,
-            root: false,
             undo: Vec::new(),
             thinking: None,
             scroll: ScrollHandle::new(),
@@ -202,6 +200,11 @@ impl Flows {
             Item::Flow(i) => self.list.get(i),
             Item::Bot(_) | Item::Offer(_) => None,
         }
+    }
+
+    fn flow_id(&self) -> Result<String> {
+        let flow = self.flow().context("고른 워크플로우가 없음")?;
+        Ok(flow.id.clone())
     }
 
     pub fn bot(&self) -> Option<&Bot> {
@@ -583,7 +586,12 @@ impl Jihwi {
         }
     }
 
-    fn runs_of(&self, id: &str) -> impl Iterator<Item = &Run> {
+    /// 끝맺지 않은 실행인지
+    pub(crate) fn is_live(&self, id: &str) -> bool {
+        self.all_runs().any(|r| r.id == id)
+    }
+
+    pub(crate) fn runs_of(&self, id: &str) -> impl Iterator<Item = &Run> {
         let ours = move |r: &&Run| r.origin.as_ref().is_some_and(|o| o.workflow == id);
         self.all_runs().filter(ours)
     }
@@ -894,7 +902,10 @@ impl Jihwi {
     }
 
     pub(crate) fn step_flows(&mut self, down: isize, right: isize, cx: &mut Context<Self>) {
-        if matches!(self.flows.want, Want::Field(_) | Want::Step | Want::Blank) {
+        if matches!(
+            self.flows.want,
+            Want::Field(_) | Want::Step { .. } | Want::Blank
+        ) {
             return;
         }
         if self.flows.field.is_some() {
@@ -949,7 +960,10 @@ impl Jihwi {
     fn stop_editing(&mut self) {
         self.flows.field = None;
         self.flows.linking = None;
-        if matches!(self.flows.want, Want::Field(_) | Want::Step | Want::Blank) {
+        if matches!(
+            self.flows.want,
+            Want::Field(_) | Want::Step { .. } | Want::Blank
+        ) {
             self.flows.want = Want::Edit;
         }
     }
@@ -1030,18 +1044,17 @@ impl Jihwi {
     pub(crate) fn submit_flows(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         let result = self.enter_flows(text, cx);
         match result {
-            Ok(true) => {
+            Ok(()) => {
                 self.clear_input(window, cx);
                 self.fill_field(window, cx);
             }
-            Ok(false) => {}
             Err(e) => self.works.warning = Some(format!("{e:#}")),
         }
         cx.notify();
     }
 
-    /// 글을 썼으면 true. 실패하면 적은 글을 남겨 고칠 수 있게 한다.
-    fn enter_flows(&mut self, text: &str, cx: &mut Context<Self>) -> Result<bool> {
+    /// 실패하면 적은 글을 남겨 고칠 수 있게 한다.
+    fn enter_flows(&mut self, text: &str, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(
             self.flows.thinking.is_none(),
             "모델이 그리는 중. esc로 멈출 수 있음"
@@ -1050,12 +1063,7 @@ impl Jihwi {
             Want::New if text.is_empty() => {}
             Want::New => self.draft_flow(text, true, cx)?,
             Want::Input => {
-                let id = self
-                    .flows
-                    .flow()
-                    .context("고른 워크플로우가 없음")?
-                    .id
-                    .clone();
+                let id = self.flows.flow_id()?;
                 anyhow::ensure!(!self.flow_busy(&id), "앞의 실행이 아직 도는 중");
                 self.flows.want = Want::Edit;
                 self.enqueue(Fire {
@@ -1072,12 +1080,7 @@ impl Jihwi {
             }
             Want::Secret if text.is_empty() => {}
             Want::Secret => {
-                let id = self
-                    .flows
-                    .flow()
-                    .context("고른 워크플로우가 없음")?
-                    .id
-                    .clone();
+                let id = self.flows.flow_id()?;
                 self.flows.library()?.set_secret(&id, text.into())?;
                 self.flows.want = Want::Edit;
                 self.listen();
@@ -1092,8 +1095,8 @@ impl Jihwi {
             }
             Want::Blank if text.is_empty() => {}
             Want::Blank => self.add_blank(text)?,
-            Want::Step if text.is_empty() => {}
-            Want::Step => self.add_step(text)?,
+            Want::Step { .. } if text.is_empty() => {}
+            Want::Step { root } => self.add_step(text, root)?,
             Want::Field(field) => self.write_field(field, text)?,
             Want::Edit if self.flows.linking.is_some() => {
                 anyhow::ensure!(
@@ -1134,7 +1137,7 @@ impl Jihwi {
                 }
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// 새로 시작한 실행이 기록의 맨 위에 보이게 한다.
@@ -1148,7 +1151,7 @@ impl Jihwi {
     fn enter_history(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let run = self.shown_flow_run().context("아직 실행한 적이 없음")?;
         let id = run.id.clone();
-        let live = self.all_runs().any(|r| r.id == id);
+        let live = self.is_live(&id);
         let part = match self.spot() {
             Some(Spot::Node(part)) => Some(part),
             _ => None,
@@ -1169,13 +1172,13 @@ impl Jihwi {
             return Ok(());
         }
         match self.spot() {
-            Some(Spot::Auto) => self.change_flow(|f| f.auto = f.auto.next(), false),
-            Some(Spot::Merge) => self.change_flow(|f| f.merge = !f.merge, false),
+            Some(Spot::Auto) => self.change_flow(|f| f.auto = f.auto.next()),
+            Some(Spot::Merge) => self.change_flow(|f| f.merge = !f.merge),
             Some(Spot::Trigger(i)) => {
                 let flow = self.flows.flow().context("고른 워크플로우가 없음")?;
                 match &flow.triggers[i] {
                     Trigger::Webhook { auth, .. } => self.copy_hook(*auth, cx),
-                    _ => self.change_flow(|f| f.triggers[i].flip(), false),
+                    _ => self.change_flow(|f| f.triggers[i].flip()),
                 }
             }
             Some(spot @ (Spot::Model | Spot::Effort)) => self.turn_bot(spot == Spot::Effort),
@@ -1192,11 +1195,7 @@ impl Jihwi {
     }
 
     /// 버전은 저장한 것의 단계가 바뀔 때만 올린다.
-    pub(crate) fn change_flow(
-        &mut self,
-        change: impl FnOnce(&mut Workflow),
-        steps: bool,
-    ) -> Result<()> {
+    pub(crate) fn change_flow(&mut self, change: impl FnOnce(&mut Workflow)) -> Result<()> {
         if let Some(proposal) = &mut self.flows.proposal {
             let before = proposal.flow.clone();
             change(&mut proposal.flow);
@@ -1207,7 +1206,7 @@ impl Jihwi {
         let mut flow = self.flows.flow().context("고른 워크플로우가 없음")?.clone();
         let before = flow.clone();
         change(&mut flow);
-        flow.version += u32::from(steps);
+        flow.version += u32::from(flow.steps != before.steps);
         self.flows.library()?.save(&flow)?;
         self.flows.remember(before, flow);
         self.reload_flows();
@@ -1223,7 +1222,7 @@ impl Jihwi {
             let known = self.flows.list.iter().any(|f| f.id == *workflow);
             anyhow::ensure!(known, "없는 워크플로우: {workflow}");
         }
-        self.change_flow(|f| f.triggers.push(trigger), false)?;
+        self.change_flow(|f| f.triggers.push(trigger))?;
         let at = self
             .spots()
             .iter()
@@ -1237,12 +1236,7 @@ impl Jihwi {
             self.flows.proposal.is_none(),
             "먼저 저장해야 웹훅 주소를 쓸 수 있음"
         );
-        let id = self
-            .flows
-            .flow()
-            .context("고른 워크플로우가 없음")?
-            .id
-            .clone();
+        let id = self.flows.flow_id()?;
         let library = self.flows.library()?;
         let mut secret = library.secrets().remove(&id);
         if secret.is_none() {
@@ -1442,13 +1436,10 @@ impl Jihwi {
     /// `⌘T`. 발동을 골랐으면 그 발동만, 아니면 워크플로우 전체를 켜고 끈다.
     pub(crate) fn turn_flow(&mut self, cx: &mut Context<Self>) {
         let spot = self.spot();
-        let changed = self.change_flow(
-            |f| match spot {
-                Some(Spot::Trigger(i)) => f.triggers[i].flip(),
-                _ => f.enabled = !f.enabled,
-            },
-            false,
-        );
+        let changed = self.change_flow(|f| match spot {
+            Some(Spot::Trigger(i)) => f.triggers[i].flip(),
+            _ => f.enabled = !f.enabled,
+        });
         if let Err(e) = changed {
             self.works.warning = Some(format!("{e:#}"));
         }
@@ -1531,7 +1522,7 @@ impl Jihwi {
         if self.flows.history {
             let entry = self.flows.entries.get(self.flows.entry);
             let id = entry.context("지울 기록이 없음")?.id.clone();
-            let live = self.all_runs().any(|r| r.id == id);
+            let live = self.is_live(&id);
             anyhow::ensure!(!live, "끝맺지 않은 실행. ↩로 열어 합치거나 버리세요");
             if let Some(journal) = &self.runs.journal {
                 journal.forget_flow_run(&id)?;
@@ -1544,22 +1535,12 @@ impl Jihwi {
         }
         match self.spot() {
             Some(Spot::Trigger(i)) => {
-                return self.change_flow(
-                    |f| {
-                        f.triggers.remove(i);
-                    },
-                    false,
-                );
+                return self.change_flow(|f| {
+                    f.triggers.remove(i);
+                });
             }
             Some(Spot::Node(i)) => {
-                let mut flow = self.flows.flow().context("고른 단계가 없음")?.clone();
-                flow.remove(i)?;
-                return self.change_flow(
-                    |f| {
-                        f.steps = flow.steps;
-                    },
-                    true,
-                );
+                return self.edit_steps(|f| f.remove(i));
             }
             Some(Spot::Memory) => {
                 let bot = self.flows.bot().context("고른 봇이 없음")?;
@@ -1604,7 +1585,7 @@ impl Jihwi {
             title,
             detail,
             word: Some("삭제"),
-            gone: Some(gone),
+            act: Some(Act::Remove(gone)),
             ..Confirm::default()
         });
         self.clear_input(window, cx);
@@ -1640,7 +1621,7 @@ impl Jihwi {
         };
         let run = self.shown_flow_run().filter(|_| self.flows.history)?;
         let waits = matches!(run.parts.get(part)?.phase, Phase::Doubtful(_));
-        let live = self.all_runs().any(|r| r.id == run.id);
+        let live = self.is_live(&run.id);
         (waits && live).then(|| (run.id.clone(), part))
     }
 
@@ -1656,7 +1637,7 @@ impl Jihwi {
             && self.flows.history
             && self
                 .shown_flow_run()
-                .is_some_and(|r| !r.halted && !r.done() && self.all_runs().any(|l| l.id == r.id))
+                .is_some_and(|r| !r.halted && !r.done() && self.is_live(&r.id))
     }
 
     pub(crate) fn halt_flow(&mut self, cx: &mut Context<Self>) {
@@ -1677,7 +1658,7 @@ impl Jihwi {
                 _ => "시작할 때 넘길 글. 비워도 ↩로 시작".into(),
             },
             Want::Blank => "`<이름>: <첫 단계가 할 일>`. tab을 누르면 모델이 그립니다".into(),
-            Want::Step => {
+            Want::Step { .. } => {
                 "할 일을 적으세요. `$ cargo test`는 명령, `? 배포할까요`는 사람의 승인".into()
             }
             Want::Field(field) => {
@@ -1740,12 +1721,15 @@ impl Jihwi {
 
     /// 이 워크플로우가 다음에 저절로 시작할 때
     pub(crate) fn next_time(&self, flow: &Workflow) -> Option<Zoned> {
+        if !flow.enabled {
+            return None;
+        }
         let now = Zoned::now();
         let times = flow.triggers.iter().filter_map(|t| match t {
             Trigger::Schedule { cron, on: true } => Cron::parse(cron).ok()?.next(&now),
             _ => None,
         });
-        times.min().filter(|_| flow.enabled)
+        times.min()
     }
 
     pub(crate) fn is_flow_purpose(&self) -> bool {

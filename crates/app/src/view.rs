@@ -272,7 +272,9 @@ impl Jihwi {
 
     fn breathe(&mut self, elapsed: Duration, cx: &mut Context<Self>) -> bool {
         let working = |n: &Placed| tone(&n.node.state) == Tone::Active;
-        let breathing = !cx.reduce_motion() && self.layout.nodes.iter().any(working);
+        // 워크플로우 화면에는 숨 쉬는 불빛이 없으므로 그 때문에 다시 그리지 않는다.
+        let shown = !cx.reduce_motion() && !self.in_flows();
+        let breathing = shown && self.layout.nodes.iter().any(working);
         let glow = if breathing { glow(elapsed) } else { 1.0 };
         if glow != self.glow {
             self.glow = glow;
@@ -867,7 +869,7 @@ impl Jihwi {
             return;
         }
         // 지우지 않기로 했으면 보던 화면으로 돌아간다.
-        if matches!(&self.works.mode, Mode::Confirm(c) if c.gone.is_some() || c.wire.is_some()) {
+        if matches!(&self.works.mode, Mode::Confirm(c) if c.act.is_some()) {
             self.works.mode = Mode::Flows;
             self.clear_input(window, cx);
             cx.notify();

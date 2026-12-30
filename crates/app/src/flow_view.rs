@@ -102,19 +102,7 @@ fn clock(second: i64) -> String {
 }
 
 fn clip(text: &str) -> String {
-    const LONG: usize = 4000;
-    match text.char_indices().nth(LONG) {
-        Some((at, _)) => format!("{}\n… 뒤는 줄임", &text[..at]),
-        None => text.to_owned(),
-    }
-}
-
-fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Agent => "세션",
-        Kind::Command => "명령",
-        Kind::Approval => "사람의 승인",
-    }
+    jihwi_core::run::clip(text, 4000)
 }
 
 fn auto_help(auto: Auto) -> &'static str {
@@ -140,12 +128,12 @@ impl Jihwi {
     }
 
     fn drawn(&self, flow: &Workflow, theme: Theme) -> Vec<Shape> {
-        let at = |key: &String| flow.steps.iter().position(|n| n.key == *key);
-        let shapes = flow.steps.iter().map(|node| Shape {
+        let steps = flow.steps.iter().zip(flow.after_places());
+        let shapes = steps.map(|(node, after)| Shape {
             title: node.title.clone(),
             who: match &node.bot {
                 Some(bot) => self.bot_name(bot),
-                None => kind_name(node.kind).into(),
+                None => node.kind.label().into(),
             },
             note: match node.kind {
                 _ if node.debate => "셋이 토론".into(),
@@ -156,11 +144,11 @@ impl Jihwi {
             },
             ink: theme.muted,
             faded: false,
-            after: node.after.iter().filter_map(at).collect(),
+            after,
             when: node
                 .when
                 .as_ref()
-                .and_then(|w| Some((at(&w.step)?, w.is.clone()))),
+                .and_then(|w| Some((flow.place(&w.step)?, w.is.clone()))),
             keep: node.keep,
         });
         shapes.collect()
@@ -190,7 +178,7 @@ impl Jihwi {
                 title: step.title.clone(),
                 who: match &step.flow.bot {
                     Some(bot) => self.bot_name(bot),
-                    None => kind_name(step.flow.kind).into(),
+                    None => step.flow.kind.label().into(),
                 },
                 note: note.join(" · "),
                 ink,
@@ -218,11 +206,7 @@ impl Jihwi {
                 let Some(flow) = self.flows.flow() else {
                     return;
                 };
-                let at = |key: &String| flow.steps.iter().position(|n| n.key == *key);
-                let steps = flow.steps.iter();
-                steps
-                    .map(|n| n.after.iter().filter_map(at).collect())
-                    .collect()
+                flow.after_places()
             }
         };
         let spots = self.spots();
@@ -341,10 +325,8 @@ impl Jihwi {
                     }
                     Item::Flow(i) => {
                         let flow = &self.flows.list[i];
-                        let waits = self.all_runs().any(|r| {
-                            let ours = r.origin.as_ref().is_some_and(|o| o.workflow == flow.id);
-                            ours && r
-                                .parts
+                        let waits = self.runs_of(&flow.id).any(|r| {
+                            r.parts
                                 .iter()
                                 .any(|p| matches!(p.phase, Phase::Doubtful(_) | Phase::Failed(_)))
                         });
@@ -792,8 +774,8 @@ impl Jihwi {
             return (String::new(), more);
         };
         let title = |key: &String| {
-            let node = flow.steps.iter().find(|n| n.key == *key);
-            node.map_or_else(|| key.clone(), |n| n.title.clone())
+            let at = flow.place(key);
+            at.map_or_else(|| key.clone(), |i| flow.steps[i].title.clone())
         };
         match self.spot() {
             Some(Spot::Auto) => {
@@ -1048,7 +1030,7 @@ impl Jihwi {
                     back,
                 ];
             }
-            Want::Step => return vec![hint("↩", "단계 더하기", open), back],
+            Want::Step { .. } => return vec![hint("↩", "단계 더하기", open), back],
             Want::Field(_) => return vec![hint("↩", "저장", open), back],
             Want::Edit if self.flows.linking.is_some() => {
                 return vec![
@@ -1114,8 +1096,7 @@ impl Jihwi {
                 hints.push(hint("⌘Y", "승인", Some(|| Box::new(Approve))));
                 hints.push(hint("⌘⇧Y", "거절", Some(|| Box::new(Deny))));
             }
-            let run = self.shown_flow_run().map(|r| r.id.clone());
-            let live = run.is_some_and(|id| self.all_runs().any(|r| r.id == id));
+            let live = self.shown_flow_run().is_some_and(|r| self.is_live(&r.id));
             if live {
                 hints.push(hint("↩", "작업 열기", open));
                 if self.flow_running() {

@@ -68,7 +68,13 @@ impl Cron {
     /// `after`보다 뒤에 처음 오는 때
     pub fn next(&self, after: &Zoned) -> Option<Zoned> {
         for day in self.days(after.date()) {
-            for hour in (0..24).filter(|h| self.hour & (1 << h) != 0) {
+            // 오늘 이미 지난 시각은 건너뛴다. 서머타임으로 되돌아가는 시간만큼 여유를 둔다.
+            let from = if day == after.date() {
+                after.hour() - 3
+            } else {
+                0
+            };
+            for hour in (from.max(0)..24).filter(|h| self.hour & (1 << h) != 0) {
                 for minute in (0..60).filter(|m| self.minute & (1 << m) != 0) {
                     let at = day.at(hour, minute, 0, 0);
                     let at = at.to_zoned(after.time_zone().clone()).ok()?;

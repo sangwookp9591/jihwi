@@ -31,7 +31,7 @@ pub fn skill_files(home: &Path) -> Vec<PathBuf> {
 
 /// 설치된 CLI와 이미 연결했는지
 pub fn status() -> Vec<(Provider, bool)> {
-    let found = Provider::ALL.into_iter().filter_map(|provider| {
+    let look = |provider| {
         run(&mut cli(provider, &["--version"])).ok()?;
         let on = match provider {
             Provider::Agy => run_lenient(&mut cli(provider, &["mcp", "list"]))
@@ -39,8 +39,12 @@ pub fn status() -> Vec<(Provider, bool)> {
             _ => run(&mut cli(provider, &["mcp", "get", NAME])).is_ok(),
         };
         Some((provider, on))
-    });
-    found.collect()
+    };
+    std::thread::scope(|scope| {
+        let looks = Provider::ALL.map(|p| scope.spawn(move || look(p)));
+        let found = looks.into_iter().filter_map(|l| l.join().ok().flatten());
+        found.collect()
+    })
 }
 
 /// 연결할 때 실행할 명령. 화면에 그대로 보여 준다.

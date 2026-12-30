@@ -782,29 +782,15 @@ impl Jihwi {
                 cwd,
                 prompt,
             } => {
-                // 읽기만 하는 세션은 작업 폴더 밖의 패킷을 열 수 없고, 워크플로우는 패킷을 열려고
-                // 사람을 기다리면 안 된다.
-                let whole = run.origin.is_some() || run.reads_only(seat);
-                let (prompt, packet) = ledger::prompt_or_packet(
-                    ledger_root.as_deref().filter(|_| !whole),
-                    "step",
-                    "coordinator",
+                let root = ledger_root.as_deref();
+                let root = root.filter(|_| !run.needs_whole_prompt(seat));
+                let prompt = self.brief(
+                    root,
                     &format!("run:{id}:seat-{seat}"),
                     &run_goal,
-                    None,
+                    "긴 단계 지시",
                     &prompt,
                 );
-                if let Some(packet) = packet {
-                    self.runs.record_packet(&packet);
-                    self.runs.record_event(
-                        "packet",
-                        "coordinator",
-                        &packet.receiver,
-                        &format!("긴 단계 지시 패킷화 ({})", packet.id),
-                        &packet.file_path.display().to_string(),
-                    );
-                    self.runs.refresh_ledger_file();
-                }
                 self.leave_seat(&place(seat, who));
                 let spec = Spec {
                     provider: assigned.provider,
@@ -835,29 +821,9 @@ impl Jihwi {
                 }
                 let key = work.key;
                 let receiver = work.record.address.clone();
-                // 읽기만 하는 세션은 작업 폴더 밖의 패킷을 열 수 없고, 워크플로우는 패킷을 열려고
-                // 사람을 기다리면 안 된다.
-                let whole = run.origin.is_some() || run.reads_only(seat);
-                let (prompt, packet) = ledger::prompt_or_packet(
-                    ledger_root.as_deref().filter(|_| !whole),
-                    "step",
-                    "coordinator",
-                    &receiver,
-                    &run_goal,
-                    None,
-                    &prompt,
-                );
-                if let Some(packet) = packet {
-                    self.runs.record_packet(&packet);
-                    self.runs.record_event(
-                        "packet",
-                        "coordinator",
-                        &receiver,
-                        &format!("긴 추가 지시 패킷화 ({})", packet.id),
-                        &packet.file_path.display().to_string(),
-                    );
-                    self.runs.refresh_ledger_file();
-                }
+                let root = ledger_root.as_deref();
+                let root = root.filter(|_| !run.needs_whole_prompt(seat));
+                let prompt = self.brief(root, &receiver, &run_goal, "긴 추가 지시", &prompt);
                 self.works.tell(key, &prompt);
                 Vec::new()
             }
@@ -956,6 +922,31 @@ impl Jihwi {
                 return;
             }
         }
+    }
+
+    /// 긴 지시는 파일로 남기고 짧은 글로 바꾼다. `root`가 없으면 원문을 그대로 쓴다.
+    fn brief(
+        &mut self,
+        root: Option<&Path>,
+        receiver: &str,
+        goal: &str,
+        what: &str,
+        prompt: &str,
+    ) -> String {
+        let (prompt, packet) =
+            ledger::prompt_or_packet(root, "step", "coordinator", receiver, goal, None, prompt);
+        if let Some(packet) = packet {
+            self.runs.record_packet(&packet);
+            self.runs.record_event(
+                "packet",
+                "coordinator",
+                receiver,
+                &format!("{what} 패킷화 ({})", packet.id),
+                &packet.file_path.display().to_string(),
+            );
+            self.runs.refresh_ledger_file();
+        }
+        prompt
     }
 
     /// 토론하거나 조사만 하는 세션은 파일을 고칠 수 없으므로 승인 요청을 앱이 거부한다.

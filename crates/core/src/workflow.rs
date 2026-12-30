@@ -20,9 +20,9 @@ use crate::{
     cron::Cron,
     hook::Auth,
     plan::{Assigned, Flow, Kind, MAX_PIECES, Plan, Step, When},
-    planner::{self, Request},
+    planner::{self, Request, object},
     routing::{Duty, Rules, Topic},
-    run::{Auto, Origin, Phase, Run},
+    run::{Auto, Origin, Phase, Run, clip},
     session::{Choice, Provider, risk},
 };
 
@@ -324,7 +324,7 @@ impl Workflow {
             "단계는 {MAX_PIECES}개까지 가능"
         );
         let mut seen: HashMap<&str, &Node> = HashMap::new();
-        for node in &self.steps {
+        for (place, node) in self.steps.iter().enumerate() {
             let at = if node.title.is_empty() {
                 &node.key
             } else {
@@ -362,7 +362,8 @@ impl Workflow {
             );
             if let Some(when) = &node.when {
                 ensure!(
-                    self.leads(node, &when.step, &seen),
+                    self.place(&when.step)
+                        .is_some_and(|p| self.before(place).contains(&p)),
                     "{at}: 조건의 단계 `{}`를 기다리지 않음",
                     when.step
                 );
@@ -375,11 +376,8 @@ impl Workflow {
                 );
             }
             if node.keep {
-                let same = node.after.iter().map(|a| seen[a.as_str()]).all(|b| {
-                    b.kind == Kind::Agent && b.read_only == node.read_only && b.bot == node.bot
-                });
                 ensure!(
-                    node.kind == Kind::Agent && node.after.len() == 1 && same && !node.debate,
+                    self.can_keep(place),
                     "{at}: 같은 봇과 같은 읽기 권한의 앞 단계 하나만 이어서 쓸 수 있음"
                 );
             }
@@ -405,17 +403,6 @@ impl Workflow {
         let hooks = hooks.filter(|t| matches!(t, Trigger::Webhook { .. }));
         ensure!(hooks.count() <= 1, "웹훅은 워크플로우마다 하나만 가능");
         Ok(())
-    }
-
-    fn leads(&self, node: &Node, to: &str, seen: &HashMap<&str, &Node>) -> bool {
-        let mut look: Vec<&str> = node.after.iter().map(String::as_str).collect();
-        while let Some(at) = look.pop() {
-            if at == to {
-                return true;
-            }
-            look.extend(seen[at].after.iter().map(String::as_str));
-        }
-        false
     }
 
     pub fn webhook(&self) -> Option<&Trigger> {
@@ -455,7 +442,7 @@ impl Workflow {
         budgets: &HashMap<Provider, BudgetState>,
     ) -> Result<Plan> {
         self.check()?;
-        let place = |key: &String| self.steps.iter().position(|n| n.key == *key);
+        let place = |key: &String| self.place(key);
         let all = |keys: &[String]| keys.iter().filter_map(place).collect::<BTreeSet<_>>();
         let mut steps = Vec::with_capacity(self.steps.len());
         for (at, node) in self.steps.iter().enumerate() {
@@ -508,9 +495,8 @@ impl Workflow {
                 Kind::Agent => &node.check,
                 Kind::Approval => "",
             };
-            let usual = match (node.kind, node.read_only) {
-                (Kind::Agent, true) => Duty::T1Judge,
-                (Kind::Agent, false) => Duty::T1Code,
+            let usual = match node.kind {
+                Kind::Agent => usual_duty(node.read_only),
                 _ => Duty::T0Machine,
             };
             steps.push(Step {
@@ -559,7 +545,10 @@ impl Workflow {
             } else {
                 "시작할 때 받은 글입니다."
             };
-            task += &format!("\n\n입력\n{note}\n<입력>\n{}\n</입력>", clip(input));
+            task += &format!(
+                "\n\n입력\n{note}\n<입력>\n{}\n</입력>",
+                clip(input, INPUT_LIMIT)
+            );
         }
         let mut plan = Plan::from_flow(task, steps);
         plan.assign(rules, models, budgets);
@@ -578,7 +567,7 @@ impl Workflow {
             number,
             version: self.version,
             trigger: fire.trigger.clone(),
-            input: clip(fire.input.trim()),
+            input: clip(fire.input.trim(), INPUT_LIMIT),
             external: fire.external,
             depth: fire.depth,
             // 밖에서 온 글을 읽은 세션이 명령까지 마음대로 실행하게 두지 않는다.
@@ -622,13 +611,6 @@ impl Workflow {
             name = self.name,
             steps = steps.join("\n"),
         )
-    }
-}
-
-fn clip(text: &str) -> String {
-    match text.char_indices().nth(INPUT_LIMIT) {
-        Some((end, _)) => format!("{}\n… (뒤는 줄임)", &text[..end]),
-        None => text.to_owned(),
     }
 }
 
@@ -844,17 +826,15 @@ impl Library {
             input: String,
         }
         let (mut fires, mut broken) = (Vec::new(), Vec::new());
-        let files = std::fs::read_dir(self.root.join("inbox"));
-        for file in files.into_iter().flatten().flatten() {
-            let path = file.path();
+        for path in files_in(&self.root.join("inbox"), "json") {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            if path.extension().is_none_or(|e| e != "json") || !valid_id(&name) {
+            if !valid_id(&name) {
                 continue;
             }
             let call = std::fs::read(&path)
                 .ok()
                 .and_then(|t| serde_json::from_slice::<Call>(&t).ok());
-            let age = file.metadata().and_then(|m| m.modified()).ok();
+            let age = path.metadata().and_then(|m| m.modified()).ok();
             let age = age.and_then(|t| t.elapsed().ok()).unwrap_or_default();
             // 아직 쓰는 중일 수 있으므로 조금 기다린다.
             if call.is_none() && age.as_secs() < 10 {
@@ -973,13 +953,9 @@ impl Library {
     /// 사람을 기다리는 제안과 쓸 수 없는 제안의 이유
     pub fn proposals(&self) -> (Vec<Offer>, Vec<(String, String)>) {
         let (mut found, mut broken) = (Vec::new(), Vec::new());
-        let files = std::fs::read_dir(self.root.join("proposals"));
-        let mut files: Vec<_> = files.into_iter().flatten().flatten().collect();
-        files.sort_by_key(std::fs::DirEntry::path);
-        for file in files {
-            let path = file.path();
+        for path in files_in(&self.root.join("proposals"), "json") {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            if path.extension().is_none_or(|e| e != "json") || !valid_id(&name) {
+            if !valid_id(&name) {
                 continue;
             }
             let asked = std::fs::read(&path).map_err(Into::into);
@@ -1015,17 +991,20 @@ impl Library {
     }
 }
 
-fn read_all<T>(folder: &Path, parse: impl Fn(&str, &str) -> Result<T>) -> (Vec<T>, Vec<String>) {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
+/// 폴더에서 확장자가 맞는 파일을 이름 순서로
+fn files_in(folder: &Path, extension: &str) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut files: Vec<PathBuf> = files
         .map(|f| f.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+        .filter(|p| p.extension().is_some_and(|e| e == extension))
         .collect();
     files.sort();
+    files
+}
+
+fn read_all<T>(folder: &Path, parse: impl Fn(&str, &str) -> Result<T>) -> (Vec<T>, Vec<String>) {
     let (mut found, mut broken) = (Vec::new(), Vec::new());
-    for file in files {
+    for file in files_in(folder, "toml") {
         let id = file.file_stem().unwrap_or_default().to_string_lossy();
         let read = std::fs::read_to_string(&file).map_err(Into::into);
         match read.and_then(|text| parse(&id, &text)) {
@@ -1146,22 +1125,13 @@ struct AnswerBot {
 }
 
 pub fn schema() -> Value {
-    fn object(fields: Value) -> Value {
-        let names: Vec<String> = fields
-            .as_object()
-            .into_iter()
-            .flat_map(|f| f.keys().cloned())
-            .collect();
-        json!({"type": "object", "properties": fields, "required": names, "additionalProperties": false})
-    }
     let text = json!({"type": "string"});
     let flag = json!({"type": "boolean"});
     let list = |item: Value| json!({"type": "array", "items": item});
     let one_of = |names: Vec<String>| json!({"type": "string", "enum": names});
-    let word = |v: Value| v.as_str().unwrap_or_default().to_owned();
     let names = |all: &[&str]| all.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-    let duties = Duty::ALL.iter().map(|d| word(json!(d))).collect();
-    let topics = Topic::ALL.iter().map(|t| word(json!(t))).collect();
+    let duties = Duty::ALL.map(planner::key).into();
+    let topics = Topic::ALL.map(planner::key).into();
     object(json!({
         "id": text, "name": text, "about": text, "input": text,
         "steps": list(object(json!({
@@ -1216,14 +1186,7 @@ fn ask_for(
     bots: &[Bot],
     rules: &Rules,
 ) -> Result<String> {
-    let mut duties = String::new();
-    for place in rules.places() {
-        duties += &format!(
-            "- {}: {}\n",
-            json!(place.duty).as_str().unwrap_or_default(),
-            place.when
-        );
-    }
+    let duties = planner::duties(rules);
     let known: Vec<String> = bots
         .iter()
         .map(|b| format!("- {}: {}. {}", b.id, b.name, b.role.replace('\n', " ")))

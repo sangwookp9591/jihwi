@@ -93,6 +93,16 @@ pub enum Kind {
     Approval,
 }
 
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "세션",
+            Self::Command => "명령",
+            Self::Approval => "사람의 승인",
+        }
+    }
+}
+
 /// 앞 단계의 선택이 `is`일 때만 한다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct When {
