@@ -126,6 +126,7 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
 | PC 자원·구독 부하를 무시한 정적 세션 상한·모델 배치 | `HostMetrics::pressure()`와 `effective_session_limit`으로 PC CPU·메모리 압박도에 따라 동시 실행 세션 수를 조절(완화 시 대기 단계 자동 재개)하고, `Rules::route_with_resources`·`Run::rebalance_waiting`으로 가벼운 작업을 유휴 프로바이더로 분산 및 `High` 압박 시 `effort`를 낮춘다(AI 비용 0) |
 | 완료되어 할 일이 없는 세션 카드 미구분 및 특정 세션 선택 삭제 부재 | `Theme::done` 배경·은은한 녹색 테두리로 완료 확인 통과(`finished(Scope::Passed)`) 카드를 구분하고, `⌘D` / `⌘+클릭` 다중 선택(`picked`) 후 `⌘E` 일괄 끝내기 · `⌘⌫` 일괄 삭제(`삭제` 확인어 필수) · `esc` 선택 해제를 지원한다 |
 | `Antigravity.app` 데스크톱 세션 미감지 | `process::extract_procs`가 `Antigravity.app`의 공유 `language_server`도 식별해 `agy::sessions`가 `.gemini/antigravity` 대화·요약을 함께 읽고, `pid: None` + `control::in_app`으로 앱 전체 종료를 막는다. `transcript.rs`도 앱 대화 기록 경로를 함께 찾는다 |
+| 채팅 입력·보기·파일 첨부 불편 | `TextInput`을 멀티라인(`⇧↩` 줄바꿈, 여러 줄 붙여넣기, 최대 6줄 자동 확장)으로 고치고, 채팅 내 코드블록 구분·메시지/코드 `복사`·연속 명령 `▸/▾` 펼치기·채팅 넓게 보기(`⌘⇧F`)·세션별 초안 보존·전송 히스토리(`⌥↑`/`⌥↓`)·`@파일` 자동완성·`⌘O` 파일 첨부를 추가했다 |
 
 ## 남은 일
 

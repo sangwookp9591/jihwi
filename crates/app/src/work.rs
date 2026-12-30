@@ -10,8 +10,8 @@ use std::{
 use anyhow::Result;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, FontWeight, PathPromptOptions, Role,
-    ScrollHandle, Window, div, ease_out_quint, prelude::*, px,
+    Animation, AnimationExt, AnyElement, ClipboardItem, Context, FontWeight, PathPromptOptions,
+    Role, ScrollHandle, SharedString, Window, div, ease_out_quint, prelude::*, px,
 };
 use jihwi_core::{
     budget::BudgetState,
@@ -36,13 +36,13 @@ use crate::{
     command::{
         Approve, CleanUp, Connect, Delete, Deny, Dismiss, Finish, Interrupt, NewWork,
         NextAttention, Open, PickBranch, PickFolder, PickModel, PlanWork, Quit, SwitchSession,
-        Verify,
+        ToggleChatWide, Verify,
     },
     plan::Planned,
     progress::{CheckState, Progress, RunCheck, usage_text},
     run::{End, Place, last_answer},
     theme::{Theme, Tone, color, tone},
-    view::{ActionOf, Detail, Jihwi, LEAVE, gauge, mark, popup, row},
+    view::{ActionOf, Detail, Jihwi, LEAVE, gauge, mark, popup, row, service},
 };
 
 /// 요청이 뜨자마자 눌린 키는 앞의 요청에 답하려던 것일 수 있다.
@@ -307,6 +307,8 @@ pub(crate) struct Works {
     /// 화면에 보이는 승인 요청과 처음 보인 시각
     shown: Option<(String, Instant)>,
     pub(crate) saved_plan: Option<Planned>,
+    /// 채팅에서 펼쳐 본 연속 명령 그룹의 시작 인덱스
+    pub(crate) expanded_tools: HashSet<usize>,
     quitting: bool,
 }
 
@@ -332,6 +334,7 @@ impl Default for Works {
             next: 0,
             shown: None,
             saved_plan: None,
+            expanded_tools: HashSet::new(),
             quitting: false,
         }
     }
@@ -717,6 +720,37 @@ impl Jihwi {
 
     pub(crate) fn in_draft(&self) -> bool {
         matches!(self.works.mode, Mode::Draft(_))
+    }
+
+    pub(crate) fn can_pick_path(&self) -> bool {
+        matches!(
+            self.purpose(),
+            Purpose::Folder | Purpose::Instruct | Purpose::Bot
+        )
+    }
+
+    pub(crate) fn can_toggle_chat_wide(&self) -> bool {
+        self.detail == Detail::Open && self.chats()
+    }
+
+    pub(crate) fn can_browse_history(&self) -> bool {
+        matches!(
+            self.purpose(),
+            Purpose::Instruct | Purpose::Compose | Purpose::Bot
+        ) && !self.sent_history.is_empty()
+    }
+
+    pub(crate) fn toggle_chat_wide(
+        &mut self,
+        _: &ToggleChatWide,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_toggle_chat_wide() {
+            return;
+        }
+        self.chat_wide = !self.chat_wide;
+        cx.notify();
     }
 
     pub(crate) fn selected_work(&self) -> Option<&Work> {
@@ -1242,24 +1276,72 @@ impl Jihwi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.in_draft() {
+        if self.in_draft() {
+            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("작업할 폴더 선택".into()),
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(Ok(Some(mut paths))) = receiver.await else {
+                    return;
+                };
+                let Some(path) = paths.drain(..).next() else {
+                    return;
+                };
+                this.update_in(cx, |this, window, cx| {
+                    this.select_draft_folder(path, window, cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
             return;
         }
+        if !matches!(self.purpose(), Purpose::Instruct | Purpose::Bot) {
+            return;
+        }
+        let base_cwd = if self.purpose() == Purpose::Instruct {
+            self.selected_node()
+                .and_then(|n| n.cwd.as_deref())
+                .map(PathBuf::from)
+        } else {
+            None
+        };
         let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("작업할 폴더 선택".into()),
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("첨부할 파일 선택".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(mut paths))) = receiver.await else {
+            let Ok(Ok(Some(paths))) = receiver.await else {
                 return;
             };
-            let Some(path) = paths.drain(..).next() else {
+            if paths.is_empty() {
                 return;
-            };
+            }
             this.update_in(cx, |this, window, cx| {
-                this.select_draft_folder(path, window, cx);
+                let tokens: Vec<String> = paths
+                    .into_iter()
+                    .map(|p| match &base_cwd {
+                        Some(cwd) => match p.strip_prefix(cwd) {
+                            Ok(rel) => format!("@{}", rel.display()),
+                            Err(_) => format!("@{}", p.display()),
+                        },
+                        None => format!("@{}", p.display()),
+                    })
+                    .collect();
+                let current = this.input.read(cx).text().to_owned();
+                let sep = if current.is_empty() || current.ends_with(char::is_whitespace) {
+                    ""
+                } else {
+                    " "
+                };
+                let next = format!("{current}{sep}{} ", tokens.join(" "));
+                this.input
+                    .update(cx, |input, cx| input.set_text(&next, window, cx));
                 cx.notify();
             })
             .ok();
@@ -1605,7 +1687,7 @@ impl Jihwi {
         self.detail = Detail::Open;
         self.refresh(cx);
         if let Some(index) = self.selected_index() {
-            self.reveal(index, window);
+            self.reveal(index, window, cx);
         }
         Some(key)
     }
@@ -1976,6 +2058,10 @@ impl Jihwi {
     }
 
     fn instruct(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(addr) = self.selected.clone() {
+            self.drafts.remove(&addr);
+        }
+        self.record_sent(&text);
         if let Some(key) = self.selected_work().map(|w| w.key) {
             let settings = self.works.settings.clone();
             if let Some(work) = self.works.by_key_mut(key) {
@@ -3222,6 +3308,7 @@ impl Jihwi {
         node: &Node,
         links: Vec<AnyElement>,
         theme: Theme,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let work = self.selected_work();
         let muted = color(theme.muted);
@@ -3238,32 +3325,191 @@ impl Jihwi {
         let progress = self.progress(node);
         let lines = self.chat();
         let empty = lines.is_empty();
-        let lines = fold_tools(lines)
-            .into_iter()
-            .map(|(hidden, line)| match line {
-                Line::You(text) => div()
+        let copy_btn = |id: SharedString, payload: String, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label("복사")
+                .flex_none()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(muted)
+                .hover(|el| el.text_color(color(theme.text)).bg(color(theme.selection)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
+                    this.works.warning = Some("클립보드에 복사함".into());
+                    cx.notify();
+                }))
+                .child("복사")
+        };
+        let mut rendered_lines: Vec<AnyElement> = Vec::new();
+        for (group_idx, group) in fold_tools(lines).into_iter().enumerate() {
+            let elem = match group {
+                ChatItem::Single(Line::You(text)) => div()
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .bg(color(theme.selection))
-                    .child(text.clone()),
-                Line::Agent(text) => div().child(text.clone()),
-                Line::Tool(text) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.0))
+                            .text_color(muted)
+                            .child("나")
+                            .child(copy_btn(
+                                SharedString::from(format!("copy-you-{group_idx}")),
+                                text.clone(),
+                                cx,
+                            )),
+                    )
+                    .child(text.clone())
+                    .into_any_element(),
+                ChatItem::Single(Line::Agent(text)) => {
+                    let blocks = parse_chat_blocks(text);
+                    let mut block_els: Vec<AnyElement> = Vec::new();
+                    for (bi, block) in blocks.into_iter().enumerate() {
+                        match block {
+                            ChatBlock::Prose(p) => {
+                                block_els.push(div().child(p).into_any_element());
+                            }
+                            ChatBlock::Code { lang, code } => {
+                                let label = if lang.is_empty() { "code" } else { &lang };
+                                block_els.push(
+                                    div()
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(color(theme.line))
+                                        .bg(color(theme.background))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .border_b_1()
+                                                .border_color(color(theme.selection))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_size(px(11.0))
+                                                .text_color(muted)
+                                                .child(label.to_owned())
+                                                .child(copy_btn(
+                                                    SharedString::from(format!(
+                                                        "copy-code-{group_idx}-{bi}"
+                                                    )),
+                                                    code.clone(),
+                                                    cx,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .p(px(8.0))
+                                                .font_family(MONO)
+                                                .text_size(px(12.0))
+                                                .line_height(px(18.0))
+                                                .child(code),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+                    }
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(11.0))
+                                .text_color(muted)
+                                .child(service(&node.agent).to_owned())
+                                .child(copy_btn(
+                                    SharedString::from(format!("copy-agent-{group_idx}")),
+                                    text.clone(),
+                                    cx,
+                                )),
+                        )
+                        .children(block_els)
+                        .into_any_element()
+                }
+                ChatItem::Single(Line::Error(text)) => div()
+                    .text_color(color(theme.attention))
+                    .child(text.clone())
+                    .into_any_element(),
+                ChatItem::Tools(tools) => {
+                    let expanded = self.works.expanded_tools.contains(&group_idx);
+                    if tools.len() == 1 {
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .truncate()
+                            .child(tools[0].replace('\n', " "))
+                            .into_any_element()
+                    } else {
+                        let last = tools.last().copied().unwrap_or_default().replace('\n', " ");
+                        let marker = if expanded { "▾" } else { "▸" };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id(("tools-toggle", group_idx))
+                                    .role(Role::Button)
+                                    .cursor_pointer()
+                                    .font_family(MONO)
+                                    .text_size(px(12.0))
+                                    .text_color(muted)
+                                    .hover(|el| el.text_color(color(theme.text)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.works.expanded_tools.remove(&group_idx) {
+                                            this.works.expanded_tools.insert(group_idx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .truncate()
+                                    .child(format!(
+                                        "{marker} 명령 {}개, 마지막은 {last}",
+                                        tools.len()
+                                    )),
+                            )
+                            .when(expanded, |el| {
+                                el.children(tools.into_iter().map(|t| {
+                                    div()
+                                        .pl(px(12.0))
+                                        .font_family(MONO)
+                                        .text_size(px(11.0))
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(t.replace('\n', " "))
+                                }))
+                            })
+                            .into_any_element()
+                    }
+                }
+                ChatItem::Single(Line::Tool(text)) => div()
                     .font_family(MONO)
                     .text_size(px(12.0))
                     .text_color(muted)
                     .truncate()
-                    .child(if hidden > 0 {
-                        format!(
-                            "명령 {}개, 마지막은 {}",
-                            hidden + 1,
-                            text.replace('\n', " ")
-                        )
-                    } else {
-                        text.replace('\n', " ")
-                    }),
-                Line::Error(text) => div().text_color(color(theme.attention)).child(text.clone()),
-            });
+                    .child(text.replace('\n', " "))
+                    .into_any_element(),
+            };
+            rendered_lines.push(div().flex_none().child(elem).into_any_element());
+        }
         let small = || {
             div()
                 .flex()
@@ -3351,6 +3597,30 @@ impl Jihwi {
                                     .child(
                                         node.label.lines().next().unwrap_or_default().to_owned(),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .id("chat-wide-toggle")
+                                    .role(Role::Button)
+                                    .aria_label("채팅 넓게 보기")
+                                    .flex_none()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(muted)
+                                    .hover(|el| {
+                                        el.text_color(color(theme.text)).bg(color(theme.selection))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_chat_wide(&ToggleChatWide, window, cx);
+                                    }))
+                                    .child(if self.chat_wide {
+                                        "기본 ⌘⇧F"
+                                    } else {
+                                        "넓게 ⌘⇧F"
+                                    }),
                             ),
                     )
                     .child(
@@ -3427,7 +3697,7 @@ impl Jihwi {
                     .gap(px(10.0))
                     .text_size(px(13.0))
                     .line_height(px(20.0))
-                    .children(lines.map(|line| line.flex_none()))
+                    .children(rendered_lines)
                     .when(empty, |el| {
                         el.child(div().text_color(muted).child("읽을 수 있는 대화가 없음"))
                     }),
@@ -3472,19 +3742,144 @@ impl Jihwi {
     }
 }
 
-/// 연달아 실행한 명령은 마지막 것만 남기고 접은 수를 함께 돌려준다.
-fn fold_tools(lines: &[Line]) -> Vec<(usize, &Line)> {
-    let mut folded: Vec<(usize, &Line)> = Vec::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChatBlock {
+    Prose(String),
+    Code { lang: String, code: String },
+}
+
+pub(crate) fn parse_chat_blocks(text: &str) -> Vec<ChatBlock> {
+    let mut blocks = Vec::new();
+    let mut prose = Vec::new();
+    let mut code = Vec::new();
+    let mut in_code = false;
+    let mut lang = String::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("```") {
+            if in_code {
+                blocks.push(ChatBlock::Code {
+                    lang: std::mem::take(&mut lang),
+                    code: code.join("\n"),
+                });
+                code.clear();
+                in_code = false;
+            } else {
+                if !prose.is_empty() {
+                    blocks.push(ChatBlock::Prose(prose.join("\n")));
+                    prose.clear();
+                }
+                lang = rest.trim().to_owned();
+                in_code = true;
+            }
+        } else if in_code {
+            code.push(line);
+        } else {
+            prose.push(line);
+        }
+    }
+    if in_code {
+        blocks.push(ChatBlock::Code {
+            lang,
+            code: code.join("\n"),
+        });
+    } else if !prose.is_empty() {
+        blocks.push(ChatBlock::Prose(prose.join("\n")));
+    }
+    blocks
+}
+
+enum ChatItem<'a> {
+    Single(&'a Line),
+    Tools(Vec<&'a str>),
+}
+
+/// 연달아 실행한 명령은 하나의 그룹으로 묶는다.
+fn fold_tools(lines: &[Line]) -> Vec<ChatItem<'_>> {
+    let mut folded: Vec<ChatItem<'_>> = Vec::new();
     for line in lines {
         match (folded.last_mut(), line) {
-            (Some((hidden, last @ Line::Tool(_))), Line::Tool(_)) => {
-                *hidden += 1;
-                *last = line;
-            }
-            _ => folded.push((0, line)),
+            (Some(ChatItem::Tools(items)), Line::Tool(text)) => items.push(text.as_str()),
+            (_, Line::Tool(text)) => folded.push(ChatItem::Tools(vec![text.as_str()])),
+            _ => folded.push(ChatItem::Single(line)),
         }
     }
     folded
+}
+
+/// 입력줄 끝부분의 `@파일` 멘션 시작 바이트 위치와 검색어를 돌려준다.
+pub(crate) fn parse_file_mention(input: &str) -> Option<(usize, String)> {
+    let at_pos = input.rfind('@')?;
+    if at_pos > 0
+        && !input[..at_pos]
+            .chars()
+            .last()
+            .is_some_and(char::is_whitespace)
+    {
+        return None;
+    }
+    let query = &input[at_pos + 1..];
+    if query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((at_pos, query.to_lowercase()))
+}
+
+/// 작업 폴더 안의 파일 상대 경로를 검색한다. 무거운 폴더는 건너뛴다.
+pub(crate) fn scan_workspace_files(cwd: &Path, query: &str, limit: usize) -> Vec<String> {
+    const SKIP: [&str; 7] = [
+        ".git",
+        "node_modules",
+        "target",
+        ".venv",
+        "venv",
+        "dist",
+        ".next",
+    ];
+    const MAX_DEPTH: usize = 4;
+    const MAX_ENTRIES: usize = 2000;
+    let mut collected = Vec::new();
+    let mut stack = vec![(cwd.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') && name != ".env.example" {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if depth < MAX_DEPTH && !SKIP.contains(&name.as_str()) {
+                    stack.push((entry.path(), depth + 1));
+                }
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                break;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(cwd) {
+                collected.push(rel.to_string_lossy().into_owned());
+            }
+        }
+        if seen > MAX_ENTRIES {
+            break;
+        }
+    }
+    collected.sort();
+    let needle = query.to_lowercase();
+    collected
+        .into_iter()
+        .filter(|rel| needle.is_empty() || rel.to_lowercase().contains(&needle))
+        .take(limit)
+        .collect()
 }
 
 pub(crate) fn shorten(path: &str) -> String {
@@ -3522,6 +3917,42 @@ mod tests {
         let tool = |t: &str| Line::Tool(t.into());
         let lines = [tool("a"), tool("b"), Line::Agent("말".into()), tool("c")];
         let folded = fold_tools(&lines);
-        assert_eq!(folded, [(1, &lines[1]), (0, &lines[2]), (0, &lines[3])]);
+        assert_eq!(folded.len(), 3);
+        assert!(matches!(&folded[0], ChatItem::Tools(v) if v == &["a", "b"]));
+        assert!(matches!(&folded[1], ChatItem::Single(Line::Agent(_))));
+        assert!(matches!(&folded[2], ChatItem::Tools(v) if v == &["c"]));
+    }
+
+    #[test]
+    fn parse_chat_blocks_handles_prose_code_and_unclosed_fence() {
+        let text = "설명\n```rust\nfn main() {}\n```\n끝\n```sh\necho hi";
+        let blocks = parse_chat_blocks(text);
+        assert_eq!(
+            blocks,
+            vec![
+                ChatBlock::Prose("설명".into()),
+                ChatBlock::Code {
+                    lang: "rust".into(),
+                    code: "fn main() {}".into(),
+                },
+                ChatBlock::Prose("끝".into()),
+                ChatBlock::Code {
+                    lang: "sh".into(),
+                    code: "echo hi".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_file_mention_matches_trailing_token() {
+        assert_eq!(parse_file_mention("고쳐줘"), None);
+        assert_eq!(parse_file_mention("a@b.com"), None);
+        assert_eq!(parse_file_mention("@"), Some((0, String::new())));
+        assert_eq!(
+            parse_file_mention("봐줘 @Src/Ma"),
+            Some((7, "src/ma".into()))
+        );
+        assert_eq!(parse_file_mention("봐줘 @main.rs 계속"), None);
     }
 }

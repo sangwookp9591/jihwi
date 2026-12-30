@@ -2586,3 +2586,72 @@ async fn picked_sessions_can_be_deleted_together(cx: &mut TestAppContext) {
     );
     assert_eq!(app.view.read_with(&app.cx, |v, _| v.picked_count()), 0);
 }
+
+#[gpui::test]
+async fn chat_supports_multiline_drafts_history_and_wide_toggle(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let first = app.begin("첫 세션", "claude:chat-a");
+    let second = app.begin("둘째 세션", "claude:chat-b");
+    app.event(first, Update::Idle);
+    app.event(second, Update::Idle);
+    app.calls();
+
+    // shift-enter 줄바꿈이 유지된 채 전송된다.
+    app.text("첫째 줄");
+    app.keys("shift-enter");
+    app.cx.simulate_input("둘째 줄");
+    app.keys("enter");
+    assert_eq!(app.calls(), ["1 send 첫째 줄\n둘째 줄"]);
+
+    // alt-up으로 방금 보낸 멀티라인 메시지를 다시 불러온다.
+    app.keys("alt-up");
+    let recalled = app.view.read_with(&app.cx, |v, cx| v.input_text(cx));
+    assert_eq!(recalled, "첫째 줄\n둘째 줄");
+
+    // 다른 세션으로 이동했다 돌아와도 작성 중이던 초안이 보존된다.
+    app.keys("up");
+    assert_eq!(app.selected(), "claude:chat-a");
+    assert_eq!(app.view.read_with(&app.cx, |v, cx| v.input_text(cx)), "");
+    app.keys("down");
+    assert_eq!(app.selected(), "claude:chat-b");
+    assert_eq!(
+        app.view.read_with(&app.cx, |v, cx| v.input_text(cx)),
+        "첫째 줄\n둘째 줄"
+    );
+
+    // cmd-shift-f로 채팅 넓게 보기를 토글한다.
+    let before = app.view.read_with(&app.cx, |v, _| v.chat_wide());
+    app.keys("cmd-shift-f");
+    let after = app.view.read_with(&app.cx, |v, _| v.chat_wide());
+    assert_eq!(after, !before);
+}
+
+#[gpui::test]
+async fn chat_file_mention_completes_workspace_path(cx: &mut TestAppContext) {
+    let base = std::env::temp_dir().join(format!("jihwi-file-mention-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("src")).unwrap();
+    std::fs::write(base.join("src/auth.rs"), "pub fn login() {}\n").unwrap();
+
+    let mut app = App::open(cx).await;
+    app.keys("cmd-n");
+    app.text("작업");
+    app.keys("enter");
+    app.text(&base.display().to_string());
+    app.keys("enter");
+    app.cx.run_until_parked();
+    app.event(
+        0,
+        Update::Started {
+            address: "claude:ws-live".into(),
+            model: None,
+        },
+    );
+    app.event(0, Update::Idle);
+
+    app.text("확인해줘 @au");
+    app.keys("tab");
+    let completed = app.view.read_with(&app.cx, |v, cx| v.input_text(cx));
+    assert_eq!(completed, "확인해줘 @src/auth.rs ");
+    let _ = std::fs::remove_dir_all(&base);
+}

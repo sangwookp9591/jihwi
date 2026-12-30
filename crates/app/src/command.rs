@@ -32,9 +32,12 @@ macro_rules! commands {
 commands! {
     Open "enter" "자세히" Jihwi::can_open;
     NewWork "cmd-n" "새 작업" Jihwi::browsing;
-    PickFolder "cmd-o" "Finder에서 폴더 열기" Jihwi::in_draft;
+    PickFolder "cmd-o" "폴더·파일 열기" Jihwi::can_pick_path;
     PickModel "cmd-m" "모델 검색" Jihwi::in_draft;
     PickBranch "cmd-g" "브랜치·워크트리" Jihwi::in_draft;
+    ToggleChatWide "cmd-shift-f" "채팅 넓게 보기" Jihwi::can_toggle_chat_wide;
+    HistoryPrev "alt-up" "이전 보낸 메시지" Jihwi::can_browse_history;
+    HistoryNext "alt-down" "다음 보낸 메시지" Jihwi::can_browse_history;
     PlanWork "cmd-p" "작업 단계" Jihwi::can_plan;
     Approve "cmd-y" "허용" Jihwi::can_answer;
     Deny "cmd-shift-y" "거부" Jihwi::can_answer;

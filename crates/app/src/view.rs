@@ -26,8 +26,8 @@ use jihwi_core::{
 use crate::{
     bot::BotState,
     command::{
-        self, Approve, COMMANDS, Delete, Deny, Dismiss, Finish, MoveDown, MoveLeft, MoveRight,
-        MoveUp, NextAttention, Open, Processes, ShowCommands, TogglePick,
+        self, Approve, COMMANDS, Delete, Deny, Dismiss, Finish, HistoryNext, HistoryPrev, MoveDown,
+        MoveLeft, MoveRight, MoveUp, NextAttention, Open, Processes, ShowCommands, TogglePick,
     },
     input::TextInput,
     processes::Diagnosis,
@@ -104,6 +104,14 @@ pub struct Jihwi {
     /// 일괄 끝내기·삭제를 위해 다중 선택한 세션 주소
     pub(crate) picked: HashSet<String>,
     pub(crate) detail: Detail,
+    pub(crate) chat_wide: bool,
+    /// 세션 주소별 작성 중 초안
+    pub(crate) drafts: HashMap<String, String>,
+    /// 보낸 메시지 히스토리 (최대 50개)
+    pub(crate) sent_history: Vec<String>,
+    pub(crate) history_cursor: Option<usize>,
+    pub(crate) file_pick: usize,
+    pub(crate) file_cache: Option<(PathBuf, Instant, Vec<String>)>,
     pub(crate) palette: Option<usize>,
     query: String,
     pub(crate) budgets: Vec<BudgetLine>,
@@ -166,6 +174,12 @@ impl Jihwi {
             selected: None,
             picked: HashSet::new(),
             detail: Detail::Closed,
+            chat_wide: false,
+            drafts: HashMap::new(),
+            sent_history: Vec::new(),
+            history_cursor: None,
+            file_pick: 0,
+            file_cache: None,
             palette: None,
             query: String::new(),
             budgets: Vec::new(),
@@ -347,6 +361,10 @@ impl Jihwi {
         self.detail == Detail::Open
     }
 
+    pub fn chat_wide(&self) -> bool {
+        self.chat_wide
+    }
+
     pub fn palette_open(&self) -> bool {
         self.palette.is_some()
     }
@@ -469,6 +487,8 @@ impl Jihwi {
             self.reset_process_row();
         } else if self.purpose() == Purpose::Bot {
             self.reset_bot_pick();
+        } else if self.purpose() == Purpose::Instruct {
+            self.file_pick = 0;
         } else if let Some(first) = self.in_reading_order().first().copied()
             && self
                 .selected_index()
@@ -502,10 +522,170 @@ impl Jihwi {
     }
 
     pub(crate) fn select(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
-        self.selected = Some(self.layout.nodes[index].node.address.clone());
-        self.reveal(index, window);
+        let next_addr = self.layout.nodes[index].node.address.clone();
+        let prev_addr = self.selected.clone();
+        if prev_addr.as_deref() != Some(next_addr.as_str()) {
+            if self.purpose() == Purpose::Instruct
+                && let Some(prev) = prev_addr
+            {
+                let current = self.input.read(cx).text().to_owned();
+                if current.is_empty() {
+                    self.drafts.remove(&prev);
+                } else {
+                    self.drafts.insert(prev, current);
+                }
+            }
+            self.works.expanded_tools.clear();
+            self.file_pick = 0;
+            self.history_cursor = None;
+            self.selected = Some(next_addr.clone());
+            if self.detail == Detail::Open && self.browsing() {
+                let restored = self.drafts.get(&next_addr).cloned().unwrap_or_default();
+                if self.input.read(cx).text() != restored {
+                    self.input
+                        .update(cx, |input, cx| input.set_text(&restored, window, cx));
+                }
+            }
+        }
+        self.reveal(index, window, cx);
         self.load_history(cx);
         cx.notify();
+    }
+
+    pub(crate) fn record_sent(&mut self, text: &str) {
+        if self.sent_history.last().map(String::as_str) != Some(text) {
+            self.sent_history.push(text.to_owned());
+            if self.sent_history.len() > 50 {
+                let drop = self.sent_history.len() - 50;
+                self.sent_history.drain(..drop);
+            }
+        }
+        self.history_cursor = None;
+    }
+
+    fn history_prev(&mut self, _: &HistoryPrev, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_browse_history() {
+            return;
+        }
+        let next_idx = match self.history_cursor {
+            Some(i) => i.saturating_sub(1),
+            None => self.sent_history.len() - 1,
+        };
+        self.history_cursor = Some(next_idx);
+        let text = self.sent_history[next_idx].clone();
+        self.input
+            .update(cx, |input, cx| input.set_text(&text, window, cx));
+        cx.notify();
+    }
+
+    fn history_next(&mut self, _: &HistoryNext, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_browse_history() {
+            return;
+        }
+        match self.history_cursor {
+            Some(i) if i + 1 < self.sent_history.len() => {
+                self.history_cursor = Some(i + 1);
+                let text = self.sent_history[i + 1].clone();
+                self.input
+                    .update(cx, |input, cx| input.set_text(&text, window, cx));
+            }
+            Some(_) => {
+                self.history_cursor = None;
+                self.clear_input(window, cx);
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    fn file_mention_candidates(&mut self, cx: &Context<Self>) -> Vec<(usize, String)> {
+        if self.purpose() != Purpose::Instruct {
+            return Vec::new();
+        }
+        let raw = self.input.read(cx).text().to_owned();
+        let Some((at_pos, query)) = crate::work::parse_file_mention(&raw) else {
+            return Vec::new();
+        };
+        let Some(cwd) = self
+            .selected_node()
+            .and_then(|n| n.cwd.as_deref())
+            .map(PathBuf::from)
+        else {
+            return Vec::new();
+        };
+        let stale = !matches!(
+            &self.file_cache,
+            Some((cached_cwd, at, _)) if cached_cwd == &cwd && at.elapsed() < Duration::from_secs(5)
+        );
+        if stale {
+            let files = crate::work::scan_workspace_files(&cwd, "", 1000);
+            self.file_cache = Some((cwd, Instant::now(), files));
+        }
+        let files = self
+            .file_cache
+            .as_ref()
+            .map(|(_, _, f)| f.as_slice())
+            .unwrap_or(&[]);
+        files
+            .iter()
+            .filter(|rel| query.is_empty() || rel.to_lowercase().contains(&query))
+            .take(8)
+            .map(|rel| (at_pos, rel.clone()))
+            .collect()
+    }
+
+    fn complete_file_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let candidates = self.file_mention_candidates(cx);
+        let Some((at_pos, rel)) =
+            candidates.get(self.file_pick.min(candidates.len().saturating_sub(1)))
+        else {
+            return false;
+        };
+        let raw = self.input.read(cx).text().to_owned();
+        let prefix = raw.get(..*at_pos).unwrap_or("");
+        let next = format!("{prefix}@{rel} ");
+        self.file_pick = 0;
+        self.input
+            .update(cx, |input, cx| input.set_text(&next, window, cx));
+        cx.notify();
+        true
+    }
+
+    fn render_file_mention_popup(
+        &mut self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let candidates = self.file_mention_candidates(cx);
+        if candidates.is_empty() {
+            return None;
+        }
+        let pick = self.file_pick.min(candidates.len() - 1);
+        let rows = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(i, (at_pos, rel))| {
+                let label = format!("@{rel}");
+                row(theme, i == pick)
+                    .id(("file-mention", i))
+                    .role(Role::ListBoxOption)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let raw = this.input.read(cx).text().to_owned();
+                        let prefix = raw.get(..at_pos).unwrap_or("");
+                        let next = format!("{prefix}@{rel} ");
+                        this.file_pick = 0;
+                        this.input
+                            .update(cx, |input, cx| input.set_text(&next, window, cx));
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+            });
+        Some(
+            popup("file-mentions", "파일 첨부", 420.0, theme)
+                .role(Role::ListBox)
+                .children(rows),
+        )
     }
 
     fn step(&mut self, step: Step, window: &Window, cx: &mut Context<Self>) {
@@ -612,6 +792,18 @@ impl Jihwi {
         ) {
             return;
         }
+        if self.purpose() == Purpose::Instruct {
+            let len = self.file_mention_candidates(cx).len();
+            if len > 0 && matches!(step, Step::Up | Step::Down) {
+                self.file_pick = match step {
+                    Step::Up => self.file_pick.saturating_sub(1),
+                    Step::Down => (self.file_pick + 1).min(len - 1),
+                    _ => self.file_pick,
+                };
+                cx.notify();
+                return;
+            }
+        }
         let next = if self.query.is_empty() || self.purpose() == Purpose::Instruct {
             self.selected_index()
                 .and_then(|i| self.layout.step(i, step))
@@ -645,7 +837,7 @@ impl Jihwi {
         } else if let Some(index) = self.selected_index() {
             self.detail = Detail::Open;
             self.load_history(cx);
-            self.reveal(index, window);
+            self.reveal(index, window, cx);
         }
         cx.notify();
     }
@@ -735,6 +927,9 @@ impl Jihwi {
         if self.purpose() == Purpose::Bot && self.complete_bot_mention(window, cx) {
             return;
         }
+        if self.purpose() == Purpose::Instruct && self.complete_file_mention(window, cx) {
+            return;
+        }
         if self.switch_scope() {
             cx.notify();
             return;
@@ -752,25 +947,36 @@ impl Jihwi {
         }
     }
 
-    fn canvas_size(&self, window: &Window) -> (f32, f32) {
+    fn canvas_size(&self, window: &Window, cx: &Context<Self>) -> (f32, f32) {
         let size = window.viewport_size();
         let detail = if self.detail == Detail::Open {
-            self.detail_width()
+            self.detail_width(window)
         } else {
             0.0
         };
         (
             f32::from(size.width) - detail,
-            f32::from(size.height) - TOP - BOTTOM,
+            f32::from(size.height) - TOP - self.bottom_height(cx),
         )
     }
 
-    fn detail_width(&self) -> f32 {
-        if self.chats() { CHAT } else { DETAIL }
+    pub(crate) fn detail_width(&self, window: &Window) -> f32 {
+        if self.chats() && self.chat_wide {
+            (f32::from(window.viewport_size().width) - 140.0).max(CHAT)
+        } else if self.chats() {
+            CHAT
+        } else {
+            DETAIL
+        }
     }
 
-    fn scroll_to(&mut self, x: f32, y: f32, window: &Window) {
-        let (width, height) = self.canvas_size(window);
+    fn bottom_height(&self, cx: &Context<Self>) -> f32 {
+        let lines = self.input.read(cx).line_count().clamp(1, 6);
+        BOTTOM + 24.0 * (lines - 1) as f32
+    }
+
+    fn scroll_to(&mut self, x: f32, y: f32, window: &Window, cx: &Context<Self>) {
+        let (width, height) = self.canvas_size(window, cx);
         let depth = self.layout.nodes.iter().map(|n| n.depth).max().unwrap_or(0);
         let content_width = depth as f32 * COLUMN + NODE_WIDTH + MARGIN * 2.0;
         let content_height = self.layout.rows * ROW + MARGIN * 2.0;
@@ -781,8 +987,8 @@ impl Jihwi {
     }
 
     /// 선택한 노드가 가려지지 않을 만큼만 움직인다.
-    pub(crate) fn reveal(&mut self, index: usize, window: &Window) {
-        let (width, height) = self.canvas_size(window);
+    pub(crate) fn reveal(&mut self, index: usize, window: &Window, cx: &Context<Self>) {
+        let (width, height) = self.canvas_size(window, cx);
         let (left, top) = origin(&self.layout.nodes[index]);
         let fit = |scroll: f32, start: f32, length: f32, view: f32| {
             scroll
@@ -791,13 +997,13 @@ impl Jihwi {
         };
         let x = fit(self.scroll.x.into(), left, NODE_WIDTH, width);
         let y = fit(self.scroll.y.into(), top, NODE_HEIGHT, height);
-        self.scroll_to(x, y, window);
+        self.scroll_to(x, y, window, cx);
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(20.0));
         let target = self.scroll - delta;
-        self.scroll_to(target.x.into(), target.y.into(), window);
+        self.scroll_to(target.x.into(), target.y.into(), window, cx);
         cx.notify();
     }
 
@@ -914,7 +1120,7 @@ impl Jihwi {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (width, height) = self.canvas_size(window);
+        let (width, height) = self.canvas_size(window, cx);
         let selected = self.selected_index();
         let done = self.done_addresses();
         let paths = self.strokes(theme, width, height);
@@ -1243,7 +1449,12 @@ impl Jihwi {
             )
     }
 
-    fn render_detail(&self, theme: Theme) -> Option<impl IntoElement + use<>> {
+    fn render_detail(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         if self.detail == Detail::Closed {
             return None;
         }
@@ -1353,7 +1564,7 @@ impl Jihwi {
                 Animation::new(ENTER).with_easing(ease_out_quint()),
             )
         };
-        let width = self.detail_width();
+        let width = self.detail_width(window);
         let shell = div()
             .id("detail")
             .role(Role::Group)
@@ -1374,6 +1585,7 @@ impl Jihwi {
                             .take(4)
                             .collect(),
                         theme,
+                        cx,
                     ),
                 ),
                 false => shell
@@ -1619,10 +1831,16 @@ impl Jihwi {
             "cmd-j",
             "cmd-u",
             "cmd-shift-h",
+            "cmd-shift-f",
+            "alt-up",
+            "alt-down",
             "cmd-backspace",
         ];
         if self.detail == Detail::Open {
             hidden.extend(["cmd-shift-e", "cmd-,"]);
+        }
+        if self.purpose() == Purpose::Instruct {
+            hints.push(("⇧↩".into(), "줄바꿈", None));
         }
         hints.extend(
             usable()
@@ -1662,7 +1880,7 @@ impl Jihwi {
                     })
             });
         div()
-            .h(px(BOTTOM))
+            .h(px(self.bottom_height(cx)))
             .flex_none()
             .px(px(MARGIN))
             .pt(px(10.0))
@@ -1760,9 +1978,14 @@ impl Render for Jihwi {
         self.note_shown(cx);
         let placeholder = self.placeholder();
         let show_cursor = self.accepts_text();
+        let multiline = matches!(
+            self.purpose(),
+            Purpose::Instruct | Purpose::Compose | Purpose::Bot
+        );
         self.input.update(cx, |input, _| {
             input.dress(placeholder, theme);
             input.set_show_cursor(show_cursor);
+            input.set_multiline(multiline);
         });
         div()
             .key_context("Jihwi")
@@ -1784,6 +2007,9 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::pick_folder))
             .on_action(cx.listener(Self::pick_model_panel))
             .on_action(cx.listener(Self::pick_branch_panel))
+            .on_action(cx.listener(Self::toggle_chat_wide))
+            .on_action(cx.listener(Self::history_prev))
+            .on_action(cx.listener(Self::history_next))
             .on_action(cx.listener(Self::plan_work))
             .on_action(cx.listener(Self::approve))
             .on_action(cx.listener(Self::deny))
@@ -1815,10 +2041,11 @@ impl Render for Jihwi {
                     .min_h_0()
                     .flex()
                     .child(self.render_graph(theme, window, cx))
-                    .children(self.render_detail(theme))
+                    .children(self.render_detail(theme, window, cx))
                     .children(self.render_bot(theme)),
             )
             .child(self.render_bottom(theme, cx))
+            .children(self.render_file_mention_popup(theme, cx))
             .children(self.render_mention_popup(theme, cx))
             .children(self.render_draft(theme, cx))
             .children(self.render_plan(theme, cx))
@@ -1911,7 +2138,7 @@ fn curve(
 
 /// 상태를 색과 모양으로 함께 구분한다.
 /// 에이전트 이름에서 서비스를 고른다. 하위 에이전트도 같은 서비스다.
-fn service(agent: &str) -> &str {
+pub(crate) fn service(agent: &str) -> &str {
     match agent.trim_end_matches("-sub") {
         "orca-run" => "작업 묶음",
         other => other,

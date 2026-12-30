@@ -1151,7 +1151,7 @@ impl Jihwi {
             self.selected = Some(address);
             self.detail = Detail::Open;
             if let Some(index) = self.selected_index() {
-                self.reveal(index, window);
+                self.reveal(index, window, cx);
             }
         } else if live.run.done() {
             self.ask_end(End::Merge, cx);

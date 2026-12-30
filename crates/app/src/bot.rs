@@ -216,6 +216,7 @@ impl Jihwi {
                 if text.is_empty() {
                     return;
                 }
+                self.record_sent(&text);
                 self.ask_supervisor(text, window, cx);
             }
         }
