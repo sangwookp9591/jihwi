@@ -1,10 +1,11 @@
-//! 설정 화면. 위아래로 항목을 고르고 좌우로 값을 바꾼다. 바꾸면 바로 저장한다.
+//! 설정 화면. 누르면 고를 값이 펼쳐진다. 고르면 바로 저장한다.
 
 use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::Result;
 use gpui::{
-    Animation, AnimationExt, Context, FontWeight, Role, Window, div, ease_out_quint, prelude::*, px,
+    Animation, AnimationExt, Context, FontWeight, Role, SharedString, Window, div, ease_out_quint,
+    prelude::*, px,
 };
 use jihwi_core::{
     budget::BudgetState,
@@ -28,6 +29,10 @@ use crate::{
 
 const LIMITS: [u64; 5] = [50, 60, 70, 80, 90];
 const MAX_SESSIONS: usize = 12;
+const FULL: [(WhenFull, &str); 2] = [
+    (WhenFull::NewSession, "새 세션에 넘기고 옛 세션 끝내기"),
+    (WhenFull::KeepGoing, "기존 세션에서 계속"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Item {
@@ -48,6 +53,22 @@ enum Item {
     Awake,
     GoOn,
     Hidden,
+}
+
+impl Item {
+    /// 값을 목록에서 고르는지. 아니면 켜고 끄거나 누르는 항목이다.
+    fn lists(self) -> bool {
+        matches!(
+            self,
+            Self::Model
+                | Self::Effort
+                | Self::Method
+                | Self::Grant
+                | Self::WhenFull
+                | Self::Limit
+                | Self::Sessions
+        )
+    }
 }
 
 const ITEMS: [Item; 19] = [
@@ -191,6 +212,7 @@ impl Jihwi {
     ) {
         if self.browsing() {
             self.works.mode = Mode::Settings(0);
+            self.works.setting_pick = None;
             self.clear_input(window, cx);
             cx.notify();
         }
@@ -316,11 +338,22 @@ impl Jihwi {
     }
 
     pub(crate) fn step_settings(&mut self, down: isize, right: isize, cx: &mut Context<Self>) {
-        let Mode::Settings(at) = &mut self.works.mode else {
+        let Mode::Settings(at) = self.works.mode else {
             return;
         };
-        *at = at.saturating_add_signed(down).min(ITEMS.len() - 1);
-        let item = ITEMS[*at];
+        if let Some(pick) = self.works.setting_pick {
+            let count = self.setting_values(ITEMS[at]).0.len();
+            if right == 0 {
+                let next = pick.saturating_add_signed(down).min(count.max(1) - 1);
+                self.works.setting_pick = Some(next);
+                cx.notify();
+                return;
+            }
+            self.works.setting_pick = None;
+        }
+        let at = at.saturating_add_signed(down).min(ITEMS.len() - 1);
+        self.works.mode = Mode::Settings(at);
+        let item = ITEMS[at];
         if right != 0 {
             self.change(item, right, cx);
         }
@@ -331,6 +364,7 @@ impl Jihwi {
     pub(crate) fn press_setting(&mut self, cx: &mut Context<Self>) {
         match self.works.mode {
             Mode::Settings(at) if ITEMS[at] == Item::Sweep => self.sweep_worktrees(cx),
+            Mode::Settings(at) if ITEMS[at].lists() => self.open_values(ITEMS[at], cx),
             _ => self.step_settings(0, 1, cx),
         }
     }
@@ -364,51 +398,132 @@ impl Jihwi {
         .detach();
     }
 
-    fn change(&mut self, item: Item, by: isize, cx: &mut Context<Self>) {
+    /// 펼쳐서 고를 수 있는 값과 설명, 지금 값의 자리. 켜고 끄는 항목은 비어 있다.
+    fn setting_values(&self, item: Item) -> (Vec<(String, &'static str)>, usize) {
+        let settings = &self.works.settings;
+        let plain = |name: String| (name, "");
+        let (names, now) = match item {
+            Item::Model => {
+                let usable = self.usable();
+                let auto = ("자동".to_owned(), "할 일과 남은 사용량에 맞춤");
+                let names = usable
+                    .iter()
+                    .map(|(_, m)| plain(format!("{} {}", m.provider.name(), m.name)));
+                let at = usable
+                    .iter()
+                    .position(|(_, m)| Some(&m.model) == settings.model.as_ref());
+                let names: Vec<_> = std::iter::once(auto).chain(names).collect();
+                (names, at.map(|at| at + 1))
+            }
+            Item::Effort => match self.default_choice() {
+                Some(choice) => {
+                    let at = settings.effort.as_ref();
+                    let at = at.and_then(|e| choice.efforts.iter().position(|x| x == e));
+                    let names = choice.efforts.iter().cloned().map(plain).collect();
+                    (names, Some(at.unwrap_or_else(|| choice.default_effort())))
+                }
+                None => (Vec::new(), None),
+            },
+            Item::Method => (
+                METHODS
+                    .iter()
+                    .map(|m| (method_name(*m).to_owned(), method_about(*m)))
+                    .collect(),
+                METHODS.iter().position(|m| *m == settings.method),
+            ),
+            Item::Grant => (
+                Grant::ALL
+                    .iter()
+                    .map(|g| (g.name().to_owned(), g.about()))
+                    .collect(),
+                Grant::ALL.iter().position(|g| *g == settings.grant),
+            ),
+            Item::WhenFull => (
+                FULL.iter().map(|(_, name)| plain((*name).into())).collect(),
+                FULL.iter().position(|(to, _)| *to == settings.when_full),
+            ),
+            Item::Limit => (
+                LIMITS.iter().map(|l| plain(format!("{l}%"))).collect(),
+                LIMITS.iter().position(|l| *l == settings.full_percent),
+            ),
+            Item::Sessions => (
+                (1..=MAX_SESSIONS)
+                    .map(|n| plain(format!("{n}개")))
+                    .collect(),
+                Some(settings.sessions.clamp(1, MAX_SESSIONS) - 1),
+            ),
+            _ => (Vec::new(), None),
+        };
+        (names, now.unwrap_or(0))
+    }
+
+    fn put_setting(&mut self, item: Item, to: usize, cx: &mut Context<Self>) {
         let mut settings = self.works.settings.clone();
         match item {
             Item::Model => {
-                // 맨 앞은 자동이다.
-                let names: Vec<Option<String>> = std::iter::once(None)
-                    .chain(self.usable().iter().map(|(_, m)| Some(m.model.clone())))
-                    .collect();
-                let at = names.iter().position(|n| *n == settings.model);
-                settings.model = names[turn(at.unwrap_or(0), by, names.len())].clone();
-                settings.effort = None;
+                let usable = self.usable();
+                let model = to.checked_sub(1).and_then(|at| usable.get(at));
+                let model = model.map(|(_, m)| m.model.clone());
+                if model != settings.model {
+                    settings.effort = None;
+                }
+                settings.model = model;
             }
             Item::Effort => {
                 let Some(choice) = self.default_choice() else {
+                    self.works.warning = Some("기본 모델을 정하면 effort를 고를 수 있음".into());
+                    cx.notify();
                     return;
                 };
-                let now = settings.effort.as_ref();
-                let now = now.and_then(|e| choice.efforts.iter().position(|x| x == e));
-                let now = now.unwrap_or_else(|| choice.default_effort());
-                let next = turn(now, by, choice.efforts.len());
-                settings.effort = choice.efforts.get(next).cloned();
+                settings.effort = choice.efforts.get(to).cloned();
             }
-            Item::Method => {
-                let at = METHODS.iter().position(|m| *m == settings.method);
-                settings.method = METHODS[turn(at.unwrap_or(0), by, METHODS.len())];
-            }
-            Item::Grant => {
-                let at = Grant::ALL.iter().position(|g| *g == settings.grant);
-                settings.grant = Grant::ALL[turn(at.unwrap_or(0), by, Grant::ALL.len())];
-            }
-            Item::WhenFull => {
-                settings.when_full = match settings.when_full {
-                    WhenFull::NewSession => WhenFull::KeepGoing,
-                    WhenFull::KeepGoing => WhenFull::NewSession,
-                }
-            }
-            Item::Limit => {
-                let at = LIMITS.iter().position(|l| *l == settings.full_percent);
-                settings.full_percent = LIMITS[turn(at.unwrap_or(3), by, LIMITS.len())];
+            Item::Method => settings.method = METHODS[to],
+            Item::Grant => settings.grant = Grant::ALL[to],
+            Item::WhenFull => settings.when_full = FULL[to].0,
+            Item::Limit => settings.full_percent = LIMITS[to],
+            Item::Sessions => settings.sessions = to + 1,
+            _ => return,
+        }
+        self.works.warning = None;
+        self.keep(settings, cx);
+        // 상한을 늘렸으면 기다리던 단계를 바로 시작한다.
+        self.start_waiting(cx);
+    }
+
+    /// 값을 고르는 목록을 펴거나, 펴져 있으면 고른 값으로 바꾼다.
+    fn open_values(&mut self, item: Item, cx: &mut Context<Self>) {
+        if let Some(at) = self.works.setting_pick.take() {
+            self.put_setting(item, at, cx);
+            return;
+        }
+        let (names, now) = self.setting_values(item);
+        if names.is_empty() {
+            self.put_setting(item, 0, cx);
+        } else {
+            self.works.setting_pick = Some(now);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn leave_values(&mut self) -> bool {
+        self.works.setting_pick.take().is_some()
+    }
+
+    fn change(&mut self, item: Item, by: isize, cx: &mut Context<Self>) {
+        let mut settings = self.works.settings.clone();
+        match item {
+            Item::Model
+            | Item::Effort
+            | Item::Method
+            | Item::Grant
+            | Item::WhenFull
+            | Item::Limit
+            | Item::Sessions => {
+                let (names, now) = self.setting_values(item);
+                self.put_setting(item, turn(now, by, names.len()), cx);
+                return;
             }
             Item::Wide => settings.wide = !settings.wide,
-            Item::Sessions => {
-                let now = settings.sessions.clamp(1, MAX_SESSIONS);
-                settings.sessions = turn(now - 1, by, MAX_SESSIONS) + 1;
-            }
             Item::Provider(provider) => settings.toggle(provider),
             Item::Hidden => {
                 settings.hidden.clear();
@@ -620,57 +735,51 @@ impl Jihwi {
                 Item::GoOn => Some(settings.go_on),
                 _ => None,
             };
-            let turns = !matches!(item, Item::Hidden | Item::Sweep) && on.is_none();
+            let lists = item.lists();
+            let open = self.works.setting_pick.filter(|_| i == at && lists);
             let brand = match item {
                 Item::Provider(provider) => Some(self.render_icon(provider.name(), 24.0, theme)),
                 _ => None,
             };
             let note = note_of(*item);
-            let step = |id: &'static str, label: &'static str, sign: &'static str, by: isize| {
-                div()
-                    .id((id, i))
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .flex_none()
-                    .px(px(7.0))
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .text_color(muted)
-                    .hover(|el| el.bg(color(theme.selection)).text_color(color(theme.text)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.works.mode = Mode::Settings(i);
-                        this.step_settings(0, by, cx);
-                    }))
-                    .child(sign)
-            };
             let control = match on {
                 Some(on) => switch(on, theme).into_any_element(),
-                None if turns => div()
+                None if lists => div()
                     .flex()
                     .flex_none()
                     .items_center()
+                    .gap(px(8.0))
                     .max_w(px(330.0))
                     .h(px(30.0))
-                    .px(px(3.0))
+                    .px(px(12.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(color(theme.border))
+                    .border_color(color(if open.is_some() {
+                        theme.accent
+                    } else {
+                        theme.border
+                    }))
                     .bg(color(theme.background))
-                    .child(step("setting-back", "이전 값", "‹", -1))
                     .child(
                         div()
-                            .min_w(px(60.0))
-                            .px(px(4.0))
+                            .min_w_0()
                             .truncate()
-                            .text_center()
                             .when(
                                 *item == Item::Grant && settings.grant == Grant::Full,
                                 |el| el.text_color(color(theme.attention)),
                             )
                             .child(value.split(". ").next().unwrap_or_default().to_owned()),
                     )
-                    .child(step("setting-next", "다음 값", "›", 1))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(16.0))
+                            .text_color(muted)
+                            .child(match open {
+                                Some(_) => "▴",
+                                None => "▾",
+                            }),
+                    )
                     .into_any_element(),
                 None if *item == Item::Sweep => div()
                     .flex_none()
@@ -687,29 +796,80 @@ impl Jihwi {
                     .child(value.clone())
                     .into_any_element(),
             };
+            let values = open.map(|pick| {
+                let (names, now) = self.setting_values(*item);
+                let rows = names.into_iter().enumerate().map(|(to, (name, about))| {
+                    let label = name.clone();
+                    div()
+                        .id(("setting-value", to))
+                        .debug_selector(move || format!("value-{label}"))
+                        .role(Role::ListBoxOption)
+                        .aria_label(SharedString::from(format!("{name}. {about}")))
+                        .aria_selected(to == now)
+                        .flex()
+                        .gap(px(10.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .when(to == pick, |el| el.bg(color(theme.selection)))
+                        .hover(|el| el.bg(color(theme.selection)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.works.setting_pick = Some(to);
+                            this.press_setting(cx);
+                        }))
+                        .child(div().flex_none().w(px(14.0)).child(match to == now {
+                            true => "✓",
+                            false => "",
+                        }))
+                        .child(div().flex_none().child(name))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(muted)
+                                .child(about),
+                        )
+                });
+                div()
+                    .id("setting-values")
+                    .role(Role::ListBox)
+                    .mx(px(14.0))
+                    .mb(px(12.0))
+                    .p(px(4.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(color(theme.border))
+                    .bg(color(theme.background))
+                    .children(rows)
+            });
             let more = value.split_once(". ").map(|(_, more)| more.to_owned());
             let more = more.or_else(|| on.is_some().then(|| value.clone()));
-            div()
+            let head = div()
                 .id(("setting", i))
                 .debug_selector(|| format!("setting-{i}"))
                 .role(Role::ListBoxOption)
-                .aria_label(gpui::SharedString::from(format!("{name}, {value}")))
+                .aria_label(SharedString::from(format!("{name}, {value}")))
                 .flex()
                 .items_center()
                 .gap(px(14.0))
                 .px(px(18.0))
                 .py(px(14.0))
                 .when(i == first, |el| el.rounded_t(px(11.0)))
-                .when(i + 1 == end, |el| el.rounded_b(px(11.0)))
-                .when(i > first, |el| {
-                    el.border_t_1().border_color(color(theme.border))
+                .when(i + 1 == end && open.is_none(), |el| el.rounded_b(px(11.0)))
+                .when(i == at && open.is_none(), |el| {
+                    el.bg(color(theme.selection).opacity(0.55))
                 })
-                .when(i == at, |el| el.bg(color(theme.selection).opacity(0.55)))
                 .cursor_pointer()
+                // 스위치는 줄 어디를 눌러도 바뀌고, 고르는 값은 펴지거나 접힌다.
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    let was = matches!(this.works.mode, Mode::Settings(now) if now == i)
+                        && this.leave_values();
+                    this.works.setting_pick = None;
                     this.works.mode = Mode::Settings(i);
-                    // 스위치는 줄 어디를 눌러도 바뀐다.
-                    match turns {
+                    match was {
                         true => cx.notify(),
                         false => this.press_setting(cx),
                     }
@@ -731,7 +891,13 @@ impl Jihwi {
                                 .child(text)
                         })),
                 )
-                .child(control)
+                .child(control);
+            div()
+                .when(i > first, |el| {
+                    el.border_t_1().border_color(color(theme.border))
+                })
+                .child(head)
+                .children(values)
         });
         Some(
             div()
@@ -772,7 +938,7 @@ impl Jihwi {
                                 .mt(px(14.0))
                                 .text_size(px(12.0))
                                 .text_color(muted)
-                                .child("↑↓ 항목   ←→ 바꾸기   ↩ 누르기   esc 닫기. 바꾸면 바로 저장됩니다."),
+                                .child("↑↓ 항목   ↩ 고르기   esc 닫기. 바꾸면 바로 저장됩니다."),
                         ),
                 )
                 .with_animation(
@@ -825,6 +991,7 @@ impl Jihwi {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.works.mode = Mode::Settings(first);
+                    this.works.setting_pick = None;
                     this.works.warning = None;
                     cx.notify();
                 }))

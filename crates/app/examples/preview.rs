@@ -253,6 +253,14 @@ fn works(
         shot(cx, file)?;
     }
     press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(OpenSettings))?;
+    for _ in 0..4 {
+        press(cx, Box::new(command::MoveDown))?;
+    }
+    press(cx, Box::new(Open))?;
+    shot(cx, "settings-pick")?;
+    press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(Dismiss))?;
     window.update(cx, |view, window, cx| {
         view.type_text("로그 수집기", window, cx)
     })?;

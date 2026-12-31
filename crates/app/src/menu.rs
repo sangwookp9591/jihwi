@@ -7,6 +7,7 @@ use gpui::{
     anchored, deferred, div, prelude::*, px,
 };
 use jihwi_core::{
+    metrics::{format_bytes, format_cpu, format_since},
     plan::Pattern,
     qa::{self, Tool},
     review::Reviewer,
@@ -19,10 +20,10 @@ use crate::{
     desk::Leaf,
     frame::{Icon, icon},
     manner::{METHODS, method_about, method_name},
-    progress::short_model,
+    progress::{short_model, usage_text},
     theme::{Theme, color},
     view::{Detail, Jihwi, one_line, popup},
-    work::Mode,
+    work::{Mode, shorten},
 };
 
 const WIDTH: f32 = 320.0;
@@ -978,6 +979,7 @@ impl Jihwi {
                 cx.notify();
             }))
             .child(title)
+            .children((menu.page == Page::Root).then(|| self.render_facts(theme)))
             .child(
                 div()
                     .id("menu-list")
@@ -1008,6 +1010,65 @@ impl Jihwi {
             )
             .with_priority(1),
         )
+    }
+
+    /// 대화 머리에 두지 않는 세션의 정보
+    fn render_facts(&self, theme: Theme) -> impl IntoElement + use<> {
+        let mut facts: Vec<(&'static str, String)> = Vec::new();
+        if let Some(node) = self.selected_node() {
+            if let Some(cwd) = &node.cwd {
+                facts.push(("폴더", shorten(cwd)));
+            }
+            if let Some(work) = self.selected_work() {
+                facts.push(("방식", self.manner_of(work)));
+            }
+            if let Some(usage) = self.vital(node).usage {
+                let mut text = usage_text(usage);
+                // 모델의 컨텍스트는 1M이지만 Claude Code가 먼저 압축한다.
+                if node.agent == "claude" && usage.size == Some(400_000) {
+                    text.push_str(". 약 367k에서 자동 압축, 모델 한도는 1M");
+                }
+                facts.push(("컨텍스트", text));
+            }
+            if let Some(m) = self.metrics.sessions.get(&node.address) {
+                let mut text = format!(
+                    "CPU {} · 메모리 {}",
+                    format_cpu(m.cpu_percent),
+                    format_bytes(m.memory_bytes)
+                );
+                if m.process_count > 1 {
+                    text.push_str(&format!(" · 프로세스 {}개", m.process_count));
+                }
+                if m.start_time > 0 || m.run_time > 0 {
+                    text.push_str(&format!(" · {}", format_since(m.start_time, m.run_time)));
+                }
+                facts.push(("자원", text));
+            }
+        }
+        let rows = facts.into_iter().map(|(name, text)| {
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(48.0))
+                        .text_color(color(theme.muted))
+                        .child(name),
+                )
+                .child(div().flex_1().min_w_0().child(text))
+        });
+        div()
+            .id("session-facts")
+            .debug_selector(|| "session-facts".into())
+            .px(px(10.0))
+            .pb(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .text_size(px(12.0))
+            .line_height(px(17.0))
+            .children(rows)
     }
 
     /// 세션의 메뉴를 여는 단추

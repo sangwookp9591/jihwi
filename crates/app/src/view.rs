@@ -1058,7 +1058,7 @@ impl Jihwi {
 
     pub(crate) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         self.works.calm();
-        if self.leave_menu() {
+        if self.leave_menu() || self.leave_values() {
             cx.notify();
             return;
         }
@@ -2589,6 +2589,7 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::pick_model_panel))
             .on_action(cx.listener(Self::pick_branch_panel))
             .on_action(cx.listener(Self::pick_method_panel))
+            .on_action(cx.listener(Self::show_more))
             .on_action(cx.listener(Self::pick_grant_panel))
             .on_action(cx.listener(Self::open_snooze))
             .on_action(cx.listener(Self::toggle_chat_wide))

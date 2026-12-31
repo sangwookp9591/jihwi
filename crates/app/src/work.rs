@@ -20,7 +20,7 @@ use jihwi_core::{
     graph::Node,
     keeper,
     ledger::{self, HandoffSpec, Packet},
-    metrics::{format_bytes, format_cpu, format_since},
+    metrics::{format_bytes, format_cpu},
     model::{Certainty, Fact, LinkKind},
     plan::{Assigned, Pattern, Piece},
     planner, qa,
@@ -39,7 +39,7 @@ use jihwi_core::{
 
 use crate::{
     command::{
-        Approve, CleanUp, Connect, Delete, Deny, Dismiss, Finish, Interrupt, NewWork,
+        Approve, CleanUp, Connect, Delete, Deny, Dismiss, Finish, Interrupt, MoreOptions, NewWork,
         NextAttention, Open, PickBranch, PickFolder, PickGrant, PickMethod, PickModel, PlanWork,
         Quit, SwitchSession, ToggleChatWide, Verify,
     },
@@ -49,7 +49,7 @@ use crate::{
     manner::method_name,
     menu::Page,
     plan::Planned,
-    progress::{CheckState, Progress, RunCheck, usage_text},
+    progress::{CheckState, Progress, RunCheck},
     run::{End, Place, last_answer},
     theme::{Theme, Tone, color, tone},
     view::{ActionOf, Detail, Jihwi, LEAVE, gauge, mark, one_line, row, service},
@@ -213,6 +213,8 @@ pub(crate) struct Draft {
     /// 입력한 경로가 아직 없을 때 "+ 새 폴더 만들기"로 제안하는 경로
     create_path: Option<PathBuf>,
     pub panel: DraftPanel,
+    /// 자주 바꾸지 않는 것까지 보일지
+    pub more: bool,
     model_pick: usize,
     /// true면 지정한 브랜치 기준 새 워크트리를 만들어 시작한다.
     use_worktree: bool,
@@ -416,6 +418,8 @@ pub(crate) struct Works {
     pub(crate) saved_plan: Option<Planned>,
     /// 채팅에서 펼쳐 본 연속 명령 그룹의 시작 인덱스
     pub(crate) expanded_tools: HashSet<usize>,
+    /// 설정에서 값을 고르는 목록이 펴져 있으면 그 안의 자리
+    pub(crate) setting_pick: Option<usize>,
     quitting: bool,
 }
 
@@ -443,6 +447,7 @@ impl Default for Works {
             shown: None,
             saved_plan: None,
             expanded_tools: HashSet::new(),
+            setting_pick: None,
             quitting: false,
         }
     }
@@ -1359,6 +1364,7 @@ impl Jihwi {
             folder: 0,
             create_path: None,
             panel: DraftPanel::Folders,
+            more: false,
             model_pick: 0,
             use_worktree: self.works.settings.apart,
             branches: Vec::new(),
@@ -1430,11 +1436,14 @@ impl Jihwi {
         match panel {
             DraftPanel::Folders => vec![
                 arrows("↑↓", "폴더"),
-                ("⌘O".into(), "Finder", Some(|| Box::new(PickFolder))),
-                ("⌘M".into(), "모델", Some(|| Box::new(PickModel))),
-                ("⌘G".into(), "브랜치", Some(|| Box::new(PickBranch))),
-                ("⌘⇧M".into(), "처리 방식", Some(|| Box::new(PickMethod))),
-                ("⌘⇧P".into(), "권한", Some(|| Box::new(PickGrant))),
+                (
+                    "⌘⇧O".into(),
+                    match &self.works.mode {
+                        Mode::Draft(d) if d.more => "접기",
+                        _ => "더 보기",
+                    },
+                    Some(|| Box::new(MoreOptions)),
+                ),
                 enter(match &self.works.mode {
                     Mode::Draft(d) if d.method == Some(Pattern::Debate) => "계획 보기",
                     Mode::Draft(d) if !d.alone() => "단계 나누기",
@@ -1849,6 +1858,14 @@ impl Jihwi {
                 }
             }
             DraftPanel::Methods | DraftPanel::Grants => self.step_manner(down),
+        }
+    }
+
+    /// 자주 바꾸지 않는 선택을 펴거나 접는다.
+    pub(crate) fn show_more(&mut self, _: &MoreOptions, _: &mut Window, cx: &mut Context<Self>) {
+        if let Mode::Draft(draft) = &mut self.works.mode {
+            draft.more = !draft.more;
+            cx.notify();
         }
     }
 
@@ -3362,6 +3379,9 @@ impl Jihwi {
         // 여러 세션으로 나누면 단계마다 워크트리와 모델을 따로 쓴다.
         let alone = draft.alone();
         let has_git = alone && !draft.branches.is_empty();
+        let more = draft.more;
+        let branches = draft.panel == DraftPanel::Branches || draft.base_branch.is_some();
+        let methods = draft.panel == DraftPanel::Methods;
         let branch_label = draft
             .base_branch
             .as_deref()
@@ -3414,15 +3434,7 @@ impl Jihwi {
                             }))
                             .child(div().max_w(px(150.0)).truncate().child(folder_chip_label)),
                     )
-                    .child(
-                        chip("draft-chip-finder", false)
-                            .aria_label("Finder에서 폴더 열기")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pick_folder(&PickFolder, window, cx);
-                            }))
-                            .child(div().text_color(muted).child("Finder ⌘O")),
-                    )
-                    .when(has_git, |el| {
+                    .when(has_git && (more || draft.use_worktree || branches), |el| {
                         el.child(
                             chip("draft-chip-worktree", draft.use_worktree)
                                 .aria_label("실행 위치 전환")
@@ -3467,14 +3479,6 @@ impl Jihwi {
                             ),
                     )
                     .child(
-                        chip("draft-chip-method", draft.panel == DraftPanel::Methods)
-                            .aria_label("처리 방식 고르기")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pick_method_panel(&PickMethod, window, cx);
-                            }))
-                            .child(format!("처리: {} ⌘⇧M", method_name(draft.method))),
-                    )
-                    .child(
                         chip("draft-chip-grant", draft.panel == DraftPanel::Grants)
                             .aria_label("세션 권한 고르기")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -3483,44 +3487,79 @@ impl Jihwi {
                             .when(draft.grant == Grant::Full, |el| el.text_color(attention))
                             .child(format!("권한: {} ⌘⇧P", draft.grant.name())),
                     )
+                    .when(
+                        more || methods || draft.method != Some(Pattern::Alone),
+                        |el| {
+                            el.child(
+                                chip("draft-chip-method", draft.panel == DraftPanel::Methods)
+                                    .aria_label("처리 방식 고르기")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_method_panel(&PickMethod, window, cx);
+                                    }))
+                                    .child(format!("처리: {} ⌘⇧M", method_name(draft.method))),
+                            )
+                        },
+                    )
                     .when(alone, |el| {
                         let by = draft.review.as_ref();
                         let by = by.map_or("안 함".into(), |by| self.reviewer_name(by));
-                        el.child(
-                            chip("draft-chip-review", false)
-                                .debug_selector(|| "draft-chip-review".into())
-                                .aria_label("끝나면 할 리뷰 고르기")
-                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                                    this.open_menu(event.position(), Page::Review, cx);
-                                }))
-                                .child(format!("끝나면 리뷰: {by}")),
-                        )
-                        .child(
-                            chip("draft-chip-qa", false)
-                                .debug_selector(|| "draft-chip-qa".into())
-                                .aria_label("끝나면 할 QA 고르기")
-                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                                    this.open_menu(event.position(), Page::Qa, cx);
-                                }))
-                                .child(format!("끝나면 QA: {}", self.qa_name(draft.qa.as_ref()))),
-                        )
-                        .child(
-                            chip("draft-chip-bot", false)
-                                .debug_selector(|| "draft-chip-bot".into())
-                                .aria_label("일할 봇 고르기")
-                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                                    this.open_menu(event.position(), Page::Worker, cx);
-                                }))
-                                .child(format!(
-                                    "봇: {}",
-                                    draft
-                                        .bot
-                                        .as_ref()
-                                        .and_then(|id| self.worker(id))
-                                        .map_or_else(|| "없음".into(), |b| b.name)
-                                )),
-                        )
-                    }),
+                        let bot = draft.bot.as_ref().and_then(|id| self.worker(id));
+                        el.when(more || draft.review.is_some(), |el| {
+                            el.child(
+                                chip("draft-chip-review", false)
+                                    .debug_selector(|| "draft-chip-review".into())
+                                    .aria_label("끝나면 할 리뷰 고르기")
+                                    .on_click(cx.listener(
+                                        |this, event: &gpui::ClickEvent, _, cx| {
+                                            this.open_menu(event.position(), Page::Review, cx);
+                                        },
+                                    ))
+                                    .child(format!("끝나면 리뷰: {by}")),
+                            )
+                        })
+                        .when(more || draft.qa.is_some(), |el| {
+                            el.child(
+                                chip("draft-chip-qa", false)
+                                    .debug_selector(|| "draft-chip-qa".into())
+                                    .aria_label("끝나면 할 QA 고르기")
+                                    .on_click(cx.listener(
+                                        |this, event: &gpui::ClickEvent, _, cx| {
+                                            this.open_menu(event.position(), Page::Qa, cx);
+                                        },
+                                    ))
+                                    .child(format!(
+                                        "끝나면 QA: {}",
+                                        self.qa_name(draft.qa.as_ref())
+                                    )),
+                            )
+                        })
+                        .when(more || bot.is_some(), |el| {
+                            el.child(
+                                chip("draft-chip-bot", false)
+                                    .debug_selector(|| "draft-chip-bot".into())
+                                    .aria_label("일할 봇 고르기")
+                                    .on_click(cx.listener(
+                                        |this, event: &gpui::ClickEvent, _, cx| {
+                                            this.open_menu(event.position(), Page::Worker, cx);
+                                        },
+                                    ))
+                                    .child(format!(
+                                        "봇: {}",
+                                        bot.map_or_else(|| "없음".into(), |b| b.name.clone())
+                                    )),
+                            )
+                        })
+                    })
+                    .child(
+                        chip("draft-chip-more", false)
+                            .debug_selector(|| "draft-chip-more".into())
+                            .aria_label("자주 바꾸지 않는 것까지 보기")
+                            .text_color(muted)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(MoreOptions), cx);
+                            })
+                            .child(if more { "접기" } else { "더 보기" }),
+                    ),
             )
             .children(draft.reason.clone().filter(|_| alone).map(|reason| {
                 div()
@@ -4161,62 +4200,46 @@ impl Jihwi {
                             .child(self.progress_label(node))
                             .child(model)
                             .child(effort)
+                            .children(vital.usage.and_then(|usage| usage.percent()).map(|p| {
+                                div()
+                                    .id("context")
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .aria_label(SharedString::from(format!("컨텍스트 {p}%")))
+                                    .child(gauge(p, 56.0, theme))
+                            }))
+                            // 위험하거나 이상한 것만 여기에 남기고 나머지는 `세션 설정`에 있다.
+                            .when(
+                                work.is_some_and(|w| w.record.spec.grant == Grant::Full),
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(color(theme.attention))
+                                            .child("모두 허용"),
+                                    )
+                                },
+                            )
+                            .children(
+                                self.metrics
+                                    .sessions
+                                    .get(&node.address)
+                                    .filter(|m| m.high())
+                                    .map(|m| {
+                                        div().flex_none().text_color(color(theme.attention)).child(
+                                            format!(
+                                                "CPU {} · 메모리 {}",
+                                                format_cpu(m.cpu_percent),
+                                                format_bytes(m.memory_bytes)
+                                            ),
+                                        )
+                                    }),
+                            )
                             .child(div().flex_1())
                             .child(self.render_menu_button(theme, cx)),
                     )
-                    .children(vital.usage.map(|usage| {
-                        small()
-                            .child("컨텍스트")
-                            .children(usage.percent().map(|p| gauge(p, 80.0, theme)))
-                            .child(usage_text(usage))
-                            // 모델의 컨텍스트는 1M이지만 Claude Code가 먼저 압축한다.
-                            .when(
-                                node.agent == "claude" && usage.size == Some(400_000),
-                                |el| el.child("약 367k에서 자동 압축, 모델 한도는 1M"),
-                            )
-                    }))
-                    .children(self.metrics.sessions.get(&node.address).map(|m| {
-                        let extra = if m.process_count > 1 {
-                            format!(" (프로세스 {}개)", m.process_count)
-                        } else {
-                            String::new()
-                        };
-                        let since = if m.start_time > 0 || m.run_time > 0 {
-                            format!(" · {}", format_since(m.start_time, m.run_time))
-                        } else {
-                            String::new()
-                        };
-                        small()
-                            .text_color(color(if m.high() {
-                                theme.attention
-                            } else {
-                                theme.muted
-                            }))
-                            .child(format!(
-                                "CPU {} · 메모리 {}{extra}{since}",
-                                format_cpu(m.cpu_percent),
-                                format_bytes(m.memory_bytes)
-                            ))
-                    }))
-                    .children(
-                        node.cwd
-                            .as_deref()
-                            .map(|cwd| small().child(div().truncate().child(shorten(cwd)))),
-                    )
-                    .children(work.map(|work| {
-                        let spec = &work.record.spec;
-                        small()
-                            .id("tune")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pick_grant_panel(&PickGrant, window, cx);
-                            }))
-                            .child(self.manner_of(work))
-                            .child("⌘⇧P 바꾸기")
-                            .when(spec.grant == Grant::Full, |el| {
-                                el.text_color(color(theme.attention))
-                            })
-                    }))
                     .children(other.map(|asked| {
                         small()
                             .text_color(color(theme.attention))

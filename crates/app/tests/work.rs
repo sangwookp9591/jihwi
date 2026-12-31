@@ -3981,6 +3981,7 @@ async fn new_work_takes_the_default_review(cx: &mut TestAppContext) {
     app.keys("escape escape cmd-n");
     app.text("다음");
     app.keys("enter");
+    app.click("draft-chip-more");
     app.click("draft-chip-review");
     app.click("menu-안 함");
     app.keys("enter");
@@ -5078,6 +5079,45 @@ async fn a_hook_drops_the_old_secret_when_the_sender_changes(cx: &mut TestAppCon
     app.click("press-취소");
     app.keys("escape");
     assert_eq!(app.purpose(), Purpose::Flows);
+}
+
+#[gpui::test]
+async fn a_setting_is_picked_from_a_list(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let grant = |app: &App| app.view.read_with(&app.cx, |v, _| v.settings().grant);
+    app.click("설정");
+    // 모델, effort, 남은 모델, 처리 방식, 권한 순서다.
+    app.click("setting-4");
+    assert_eq!(grant(&app), Grant::default(), "펴기만 해서는 바뀌지 않는다");
+    app.click("value-수정 허용");
+    assert_eq!(grant(&app), Grant::Edits);
+    assert!(
+        app.cx.debug_bounds("value-수정 허용").is_none(),
+        "고르면 접힌다"
+    );
+    app.keys("enter down enter");
+    assert_eq!(grant(&app), Grant::Commands);
+    app.keys("enter down escape");
+    assert_eq!(
+        (grant(&app), app.purpose()),
+        (Grant::Commands, Purpose::Settings)
+    );
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Find);
+}
+
+#[gpui::test]
+async fn rare_choices_of_new_work_stay_folded(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let shown = |app: &mut App| app.cx.debug_bounds("draft-chip-qa").is_some();
+    app.keys("cmd-n");
+    app.text("할 일");
+    app.keys("enter");
+    assert!(!shown(&mut app));
+    app.click("draft-chip-more");
+    assert!(shown(&mut app));
+    app.keys("cmd-shift-o");
+    assert!(!shown(&mut app), "키로도 접는다");
 }
 
 #[gpui::test]
