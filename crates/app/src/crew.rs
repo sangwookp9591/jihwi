@@ -72,6 +72,8 @@ pub(crate) struct Crew {
     at: usize,
     row: usize,
     want: Want,
+    /// 적은 글을 저장하지 않았고 그 까닭이 `works.warning`에 있는지
+    refused: bool,
     pub leaf: Leaf,
     /// 장부나 기억에서 고른 줄과 단추
     pub item: usize,
@@ -998,7 +1000,9 @@ impl Jihwi {
             (Want::Work, _) => self.crew.leaf = Leaf::Setup,
             _ => {
                 self.crew.want = Want::Work;
-                self.works.warning = None;
+                if std::mem::take(&mut self.crew.refused) {
+                    self.works.warning = None;
+                }
             }
         }
         self.clear_input(window, cx);
@@ -1159,6 +1163,12 @@ impl Jihwi {
         self.in_crew() && self.crew.want != Want::Work
     }
 
+    /// 고치던 글을 저장하지 않은 까닭. 다른 알림은 맨 아랫줄에 둔다.
+    pub(crate) fn field_warning(&self) -> Option<Alert> {
+        let refused = self.crew_editing() && self.crew.refused;
+        self.works.warning.clone().filter(|_| refused)
+    }
+
     pub(crate) fn crew_takes_lines(&self) -> bool {
         self.in_crew() && matches!(self.crew.want, Want::Role | Want::Done | Want::Duty)
     }
@@ -1180,11 +1190,13 @@ impl Jihwi {
             return true;
         }
         self.works.warning = None;
+        self.crew.refused = false;
         match self.crew.want {
             Want::Work => {}
             Want::Name if text.is_empty() => {
                 self.works.warning = Some("이름을 적으세요".into());
                 cx.notify();
+                self.crew.refused = true;
                 return false;
             }
             Want::Name => self.change_bot(|bot| bot.name = one_line(text)),
@@ -1197,6 +1209,7 @@ impl Jihwi {
                             .into(),
                     );
                     cx.notify();
+                    self.crew.refused = true;
                     return false;
                 }
                 self.change_bot(|bot| bot.check = text.to_owned());
@@ -1213,6 +1226,7 @@ impl Jihwi {
                 let Some(cron) = cron::from_words(text) else {
                     self.works.warning = Some("매일 9:00, 매주 월 9:00처럼 적으세요".into());
                     cx.notify();
+                    self.crew.refused = true;
                     return false;
                 };
                 if let Some(journal) = &self.runs.journal {
@@ -1826,7 +1840,7 @@ impl Jihwi {
             .gap(px(6.0))
             .child(div().font_weight(FontWeight::MEDIUM).child(name))
             .child(self.field(true, theme))
-            .children(self.works.warning.clone().map(|text| {
+            .children(self.field_warning().map(|text| {
                 div()
                     .debug_selector(|| "field-warning".into())
                     .text_size(px(12.0))

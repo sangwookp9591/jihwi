@@ -4812,6 +4812,26 @@ async fn an_errand_of_a_closed_session_is_checked_again(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn a_field_shows_only_its_own_warning(cx: &mut TestAppContext) {
+    let repo = Repo::new("field-warning");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    let bot = keeper::templates()[0].0.clone();
+    app.library(&repo).save_bot(&bot).unwrap();
+    app.keys("cmd-shift-b");
+    let broken = repo.0.join("broken.json");
+    std::fs::write(&broken, "{").unwrap();
+    app.view.update(&mut app.cx, |v, _| v.load_settings(broken));
+    app.click("bot-이름");
+    assert!(app.view.read_with(&app.cx, |v, _| v.warning().is_some()));
+    assert!(app.cx.debug_bounds("field-warning").is_none());
+    assert!(app.cx.debug_bounds("line-warning").is_some());
+    app.keys("cmd-a backspace enter");
+    assert!(app.cx.debug_bounds("field-warning").is_some());
+    assert!(app.cx.debug_bounds("line-warning").is_none());
+}
+
+#[gpui::test]
 async fn a_renamed_bot_does_not_number_the_next_name(cx: &mut TestAppContext) {
     let repo = Repo::new("bot-name");
     let mut app = App::open(cx).await;

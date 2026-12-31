@@ -281,6 +281,8 @@ impl Jihwi {
                         .child(name)
                 });
                 line(i, end, on, label, theme)
+                    // 단추로 두면 화면 낭독기가 안의 단추를 읽지 못한다.
+                    .role(Role::ListItem)
                     .items_start()
                     .debug_selector(move || format!("desk-{i}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
