@@ -26,7 +26,7 @@ use jihwi_core::{
     worktree,
 };
 
-use crate::view::Jihwi;
+use crate::{alert::Alert, view::Jihwi};
 
 #[derive(Debug, Default)]
 pub(crate) enum Stage {
@@ -733,7 +733,7 @@ impl Jihwi {
             .runs
             .prove(&Proof::now(&task, "", what, ok, said.clone()))
         {
-            self.works.warning = Some(format!("확인 기록을 남기지 못함. {e:#}"));
+            self.works.warning = Some(Alert::failed(format!("확인 기록을 남기지 못함. {e:#}")));
         }
         let mut own = self.works.list.iter_mut();
         if let Some(work) = own.find(|w| w.record.address == address) {
@@ -821,7 +821,7 @@ impl Jihwi {
         self.stick_errand(address, &why);
         let label = self.node(address).map(|n| crate::view::one_line(&n.label));
         let label = label.unwrap_or_else(|| address.to_owned());
-        self.works.warning = Some(format!("{label}: {why}"));
+        self.works.warning = Some(format!("{label}: {why}").into());
         self.tell_person(address, why, label, cx);
         cx.notify();
     }

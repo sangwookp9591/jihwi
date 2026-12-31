@@ -5,9 +5,10 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable,
-    FontWeight, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, Role, ScrollEvent,
-    ScrollHandle, SharedString, Window, canvas, div, ease_out_quint, img, point, prelude::*, px,
+    Anchor, Animation, AnimationExt, AnyElement, App, Bounds, Context, Entity, FocusHandle,
+    Focusable, FontWeight, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, Role,
+    ScrollEvent, ScrollHandle, SharedString, Window, anchored, canvas, deferred, div,
+    ease_out_quint, img, point, prelude::*, px,
 };
 use jihwi_core::{
     budget::BudgetState,
@@ -88,6 +89,8 @@ const BOTTOM: f32 = 106.0;
 /// 봇 화면은 입력칸이 본문에 있어 아래에 키 안내만 둔다.
 const CREW_BOTTOM: f32 = 36.0;
 const DETAIL: f32 = 340.0;
+/// 한 번에 보이는 키 안내의 수
+const HINTS: usize = 3;
 /// 계획, 진행, 승인 요청을 두는 오른쪽 패널의 폭
 const SIDE_PANEL: f32 = 480.0;
 /// 대화를 읽을 수 있는 너비
@@ -180,6 +183,9 @@ pub struct Jihwi {
     pub(crate) file_cache: Option<(PathBuf, Instant, Vec<String>)>,
     pub(crate) palette: Option<usize>,
     palette_scroll: ScrollHandle,
+    pub(crate) side_scroll: ScrollHandle,
+    /// 마지막으로 보이게 한 것
+    side_at: Option<SideAt>,
     pub(crate) query: String,
     pub(crate) budgets: Vec<BudgetLine>,
     pub metrics: SystemSnapshot,
@@ -194,6 +200,8 @@ pub struct Jihwi {
     pub(crate) settings_unread: bool,
     scroll: Point<Pixels>,
     notice: Option<SharedString>,
+    /// 키 안내를 모두 펼친 화면. 다른 화면으로 가면 닫힌 것으로 본다.
+    all_hints: Option<Purpose>,
     /// 화면 견본을 찍을 때만 시스템 설정 대신 쓴다.
     pub theme: Option<Theme>,
 }
@@ -256,6 +264,8 @@ impl Jihwi {
             file_cache: None,
             palette: None,
             palette_scroll: ScrollHandle::new(),
+            side_scroll: ScrollHandle::new(),
+            side_at: None,
             query: String::new(),
             budgets: Vec::new(),
             metrics: SystemSnapshot::default(),
@@ -277,6 +287,7 @@ impl Jihwi {
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
             notice: Some("세션을 찾는 중".into()),
+            all_hints: None,
             theme: None,
         }
     }
@@ -1060,7 +1071,8 @@ impl Jihwi {
 
     pub(crate) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         self.works.calm();
-        if self.leave_menu() || self.leave_values() {
+        let hints = self.all_hints.take() == Some(self.purpose());
+        if hints || self.leave_menu() || self.leave_values() {
             cx.notify();
             return;
         }
@@ -1264,7 +1276,11 @@ impl Jihwi {
                 .min(start - MARGIN)
                 .max(start + length + MARGIN - view)
         };
-        let x = fit(self.scroll.x.into(), left, NODE_WIDTH, width);
+        // 채팅이 지도를 다 가리면 맞출 폭이 없다.
+        let x = match width > 0.0 {
+            true => fit(self.scroll.x.into(), left, NODE_WIDTH, width),
+            false => self.scroll.x.into(),
+        };
         let y = fit(self.scroll.y.into(), top, NODE_HEIGHT, height);
         self.scroll_to(x, y, window, cx);
     }
@@ -1452,7 +1468,49 @@ impl Jihwi {
         )
     }
 
-    fn side_open(&self) -> bool {
+    /// 패널을 열거나 고른 것이 바뀌면 지도의 노드와 패널의 줄이 모두 보이게 한다.
+    fn follow_side(&mut self, window: &Window, cx: &Context<Self>) {
+        let now = self.runs.now();
+        let run = self.run_now().map(|r| r.id.clone()).unwrap_or_default();
+        let (row, target) = match &self.works.mode {
+            Mode::Run => {
+                let row = now.map_or(0, |l| l.row);
+                (row, format!("{run} {row}"))
+            }
+            Mode::Runs => (self.runs.place_of_now(), run),
+            Mode::Inbox => {
+                let mut asking = self.works.asking();
+                let at = asking.position(|r| Some(&r.address) == self.selected.as_ref());
+                (at.unwrap_or(0), self.selected.clone().unwrap_or_default())
+            }
+            _ => (0, String::new()),
+        };
+        let at = self.side_open().then(|| SideAt {
+            purpose: self.purpose(),
+            target,
+            node: self.selected.clone(),
+        });
+        // 순서가 바뀌었을 뿐이면 손으로 옮겨 둔 자리를 지킨다.
+        if at == self.side_at {
+            return;
+        }
+        if let Some(at) = &at {
+            let old = self.side_at.as_ref();
+            let moved =
+                old.is_none_or(|old| (old.purpose, &old.target) != (at.purpose, &at.target));
+            if old.is_none_or(|old| old.node != at.node)
+                && let Some(index) = self.selected_index()
+            {
+                self.reveal(index, window, cx);
+            }
+            if moved {
+                self.side_scroll.scroll_to_item(row);
+            }
+        }
+        self.side_at = at;
+    }
+
+    pub(crate) fn side_open(&self) -> bool {
         matches!(
             self.works.mode,
             Mode::Plan(_)
@@ -1725,7 +1783,8 @@ impl Jihwi {
         let dim = if self.matches(placed) { 1.0 } else { 0.3 };
         let id = SharedString::from(format!("node-{}", node.address));
         let status_ink = match progress {
-            Progress::Waiting | Progress::Failed => theme.attention,
+            Progress::Waiting | Progress::Doubtful => theme.attention,
+            Progress::Failed => theme.danger,
             Progress::Working | Progress::Passed => theme.active,
             _ => theme.muted,
         };
@@ -1778,7 +1837,9 @@ impl Jihwi {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.press_node(index, event, window, cx);
-                    if event.click_count == 2 && !event.modifiers.platform && !this.asking() {
+                    // 계획이나 작업을 보는 중이면 그것을 시작하거나 여는 일이 된다.
+                    let opens = !this.asking() && !this.side_open();
+                    if event.click_count == 2 && !event.modifiers.platform && opens {
                         this.open(&Open, window, cx);
                     }
                 }),
@@ -1820,7 +1881,7 @@ impl Jihwi {
                                 el.child(
                                     div()
                                         .flex_none()
-                                        .text_size(px(11.0))
+                                        .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(color(theme.attention))
                                         .child("선택"),
@@ -2033,7 +2094,7 @@ impl Jihwi {
                     .gap(px(16.0))
                     .child(
                         div()
-                            .text_size(px(15.0))
+                            .text_size(px(16.0))
                             .line_height(px(21.0))
                             .font_weight(FontWeight::MEDIUM)
                             .child(one_line(&node.label)),
@@ -2144,7 +2205,7 @@ impl Jihwi {
                         .px(px(12.0))
                         .pt(px(if i == 0 { 4.0 } else { 12.0 }))
                         .pb(px(4.0))
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .line_height(px(16.0))
                         .text_color(muted)
                         .child(div().flex_none().child(group))
@@ -2184,7 +2245,7 @@ impl Jihwi {
                                 .border_1()
                                 .border_color(color(theme.border))
                                 .bg(color(theme.background))
-                                .text_size(px(11.0))
+                                .text_size(px(12.0))
                                 .line_height(px(18.0))
                                 .text_color(muted)
                                 .child(key),
@@ -2226,7 +2287,7 @@ impl Jihwi {
                     .py(px(13.0))
                     .border_b_1()
                     .border_color(color(theme.border))
-                    .text_size(px(15.0))
+                    .text_size(px(16.0))
                     .line_height(px(24.0))
                     .child(icon(Icon::Search, 16.0, theme.muted))
                     .child(div().flex_1().min_w_0().child(self.input.clone())),
@@ -2504,8 +2565,71 @@ impl Jihwi {
             MentionState::Picking { .. } => ("@세션 고르는 중".into(), theme.message),
             MentionState::None => ("→ Jihwi".into(), theme.muted),
         });
-        let hints = self
-            .hints()
+        let hints = self.hints();
+        let folds = hints.len() > HINTS;
+        let all = (folds && self.all_hints == Some(self.purpose())).then(|| {
+            let rows = hints.iter().enumerate();
+            let rows = rows.map(|(i, (key, label, action))| {
+                let action = *action;
+                div()
+                    .id(("all-hint", i))
+                    .debug_selector(|| format!("all-hint-{key}"))
+                    .flex()
+                    .gap(px(12.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .child(
+                        div()
+                            .w(px(56.0))
+                            .flex_none()
+                            .text_color(color(theme.muted))
+                            .child(key.clone()),
+                    )
+                    .child(*label)
+                    .when_some(action, |el, action| {
+                        el.role(Role::Button)
+                            .aria_label(*label)
+                            .cursor_pointer()
+                            .hover(|el| el.bg(color(theme.selection)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.all_hints = None;
+                                window.dispatch_action(action(), cx);
+                                cx.notify();
+                            }))
+                    })
+            });
+            let list = div()
+                .id("all-hints")
+                .debug_selector(|| "all-hints".into())
+                .occlude()
+                .min_w(px(220.0))
+                .p(px(4.0))
+                .bg(color(theme.panel))
+                .border_1()
+                .border_color(color(theme.border))
+                .rounded(px(10.0))
+                .shadow_lg()
+                .text_size(px(12.0))
+                .line_height(px(20.0))
+                .text_color(color(theme.text))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.all_hints = None;
+                    cx.notify();
+                }))
+                .children(rows);
+            // 단추를 덮어, 바깥을 눌러 닫힌 뒤에 같은 누름으로 다시 열리지 않게 한다.
+            div().absolute().left_0().bottom_0().child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::BottomLeft)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(list),
+                )
+                .with_priority(1),
+            )
+        });
+        let hints = few_hints(hints)
             .into_iter()
             .enumerate()
             .map(|(i, (key, label, action))| {
@@ -2523,8 +2647,7 @@ impl Jihwi {
                             .on_click(move |_, window, cx| window.dispatch_action(action(), cx))
                     })
             });
-        div()
-            .flex_1()
+        let line = div()
             .min_w_0()
             // 다 들어가지 않는 안내는 다음 줄로 밀려 통째로 숨는다.
             .h(px(20.0))
@@ -2554,11 +2677,68 @@ impl Jihwi {
                     .flex_none()
                     .max_w(px(640.0))
                     .truncate()
-                    .text_color(color(theme.attention))
+                    .text_color(color(text.ink(theme)))
                     .child(one_line(&text))
             }))
-            .children(hints)
+            .children(hints);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .text_size(px(12.0))
+            .text_color(color(theme.muted))
+            .child(line)
+            .when(folds, |el| {
+                el.child(
+                    div()
+                        .id("hints-more")
+                        .debug_selector(|| "hints-more".into())
+                        .role(Role::Button)
+                        .aria_label("쓸 수 있는 키 모두 보기")
+                        .flex_none()
+                        .px(px(4.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|el| el.bg(color(theme.selection)).text_color(color(theme.text)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.all_hints = Some(this.purpose());
+                            cx.notify();
+                        }))
+                        .relative()
+                        .child("모든 키")
+                        .children(all),
+                )
+            })
     }
+}
+
+/// 오른쪽 패널에서 고른 것
+#[derive(PartialEq)]
+struct SideAt {
+    purpose: Purpose,
+    /// 작업과 단계, 또는 세션
+    target: String,
+    /// 지도에서 고른 노드
+    node: Option<String>,
+}
+
+/// 늘 보일 안내. `↩`와 화살표가 아닌 것을 먼저 고르고 원래 순서로 둔다.
+fn few_hints<T>(mut hints: Vec<(String, &'static str, T)>) -> Vec<(String, &'static str, T)> {
+    let weight = |key: &str| match key {
+        "↩" | "⌘." | "⌘Y" | "⌘⇧Y" => 0,
+        "esc" => 2,
+        // 버리거나 지우는 일은 먼저 권하지 않는다.
+        "⌘⌫" => 4,
+        key if key.chars().all(|c| "↑↓←→".contains(c)) => 3,
+        _ => 1,
+    };
+    while hints.len() > HINTS {
+        let worst = (0..hints.len()).max_by_key(|&i| (weight(&hints[i].0), i));
+        hints.remove(worst.unwrap_or_default());
+    }
+    hints
 }
 
 pub(crate) type ActionOf = fn() -> Box<dyn gpui::Action>;
@@ -2622,6 +2802,7 @@ impl Render for Jihwi {
             .unwrap_or_else(|| Theme::for_appearance(window.appearance()));
         self.note_shown(cx);
         self.settle_menu();
+        self.follow_side(window, cx);
         if std::mem::take(&mut self.flows.stale) {
             self.clear_input(window, cx);
         }
@@ -2873,7 +3054,8 @@ pub(crate) fn mark(
             .bg(color(theme.active))
             .opacity(glow),
         Progress::Passed => sign("✓", theme.active),
-        Progress::Failed => sign("✕", theme.attention),
+        Progress::Doubtful => sign("!", theme.attention).font_weight(FontWeight::BOLD),
+        Progress::Failed => sign("✕", theme.danger),
         Progress::Checking => sign("…", theme.muted),
         Progress::Answered => sign("?", theme.text),
         Progress::Other if state == "run" => base.w(px(8.0)).h(px(2.0)).bg(color(theme.muted)),
@@ -2904,6 +3086,17 @@ pub(crate) fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn few_hints_keep_what_matters() {
+        let all = ["↑↓", "←→", "tab", "⌘T", "⌘.", "↩", "esc"];
+        let keys = |list: &[&str]| -> Vec<String> {
+            let hints = list.iter().map(|k| (k.to_string(), "", ())).collect();
+            few_hints(hints).into_iter().map(|h| h.0).collect()
+        };
+        assert_eq!(keys(&all), ["tab", "⌘.", "↩"]);
+        assert_eq!(keys(&["↑↓", "↩", "esc"]), ["↑↓", "↩", "esc"]);
+    }
 
     #[test]
     fn a_line_over_columns_goes_between_nodes() {

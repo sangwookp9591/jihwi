@@ -8,6 +8,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     flows::{Flows, Want},
     theme::{Theme, color},
     view::{Jihwi, MARGIN},
@@ -208,7 +209,7 @@ impl Jihwi {
             self.keep_proposal()?;
             // 단계가 없는 모습으로는 되돌릴 수 없다.
             self.flows.undo.clear();
-            self.works.warning = Some("저장함. ⌘N으로 다음 단계를 더하세요".into());
+            self.works.warning = Some(Alert::info("저장함. ⌘N으로 다음 단계를 더하세요"));
         }
         self.pick_step(at);
         Ok(())

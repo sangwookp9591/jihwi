@@ -161,7 +161,8 @@ impl Jihwi {
         let steps = run.plan.steps.iter().zip(&run.parts);
         let shapes = steps.map(|(step, part)| {
             let ink = match &part.phase {
-                Phase::Failed(_) | Phase::Doubtful(_) => theme.attention,
+                Phase::Failed(_) => theme.danger,
+                Phase::Doubtful(_) => theme.attention,
                 Phase::Passed => theme.active,
                 phase if phase.active() => theme.active,
                 _ => theme.muted,
@@ -1169,7 +1170,8 @@ impl Jihwi {
         let tune = self.render_setting(theme, cx);
         let parts = more.into_iter().map(|(name, text)| {
             let ink = match name {
-                "실패한 이유" | "사람이 정할 것" | "오류" => theme.attention,
+                "실패한 이유" | "오류" => theme.danger,
+                "사람이 정할 것" => theme.attention,
                 _ => theme.muted,
             };
             div()

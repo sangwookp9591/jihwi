@@ -7,6 +7,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     command::Proofs,
     theme::{Theme, color},
     view::{Jihwi, row, side_panel},
@@ -28,13 +29,15 @@ impl Jihwi {
         }
         match self.runs.proofs(SHOWN) {
             Ok(list) if list.is_empty() => {
-                self.works.warning = Some("아직 확인한 기록이 없음".into());
+                self.works.warning = Some(Alert::info("아직 확인한 기록이 없음"));
             }
             Ok(list) => {
                 self.works.mode = Mode::Proofs { list, row: 0 };
                 self.clear_input(window, cx);
             }
-            Err(e) => self.works.warning = Some(format!("확인 기록을 읽지 못함. {e:#}")),
+            Err(e) => {
+                self.works.warning = Some(Alert::failed(format!("확인 기록을 읽지 못함. {e:#}")))
+            }
         }
         cx.notify();
     }
@@ -81,7 +84,7 @@ impl Jihwi {
             let (sign, ink) = if proof.ok {
                 ("✓", theme.active)
             } else {
-                ("✕", theme.attention)
+                ("✕", theme.danger)
             };
             let name = if proof.step.is_empty() {
                 &proof.task

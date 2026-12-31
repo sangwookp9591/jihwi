@@ -28,6 +28,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     command::{Flows as OpenFlows, Skill},
     flow_edit::Act,
     flow_make::{Way, kind_placeholder},
@@ -323,7 +324,10 @@ impl Jihwi {
                     let fires = fires.into_iter().map(|(id, fire)| (Some(id), fire));
                     self.flows.queue = fires.collect();
                 }
-                Err(e) => self.works.warning = Some(format!("기다리던 발동을 읽지 못함. {e:#}")),
+                Err(e) => {
+                    self.works.warning =
+                        Some(Alert::failed(format!("기다리던 발동을 읽지 못함. {e:#}")))
+                }
             }
         }
         self.reload_flows();
@@ -368,10 +372,8 @@ impl Jihwi {
             !known && self.flows.offered.as_ref() != Some(name)
         });
         if let Some((_, made)) = new {
-            self.works.warning = Some(format!(
-                "워크플로우 제안이 옴: {}. ⌘R에서 확인",
-                made.flow.name
-            ));
+            self.works.warning =
+                Some(format!("워크플로우 제안이 옴: {}. ⌘R에서 확인", made.flow.name).into());
         }
         self.flows.offers = offers;
         self.flows.stamp = Some(stamp);
@@ -381,7 +383,10 @@ impl Jihwi {
         }
         self.flows.bots = bots;
         if !broken.is_empty() && (first || broken != self.flows.broken) {
-            self.works.warning = Some(format!("읽지 못한 파일: {}", broken.join(". ")));
+            self.works.warning = Some(Alert::failed(format!(
+                "읽지 못한 파일: {}",
+                broken.join(". ")
+            )));
         }
         self.flows.broken = broken;
         if let Some(shown) = shown {
@@ -457,7 +462,8 @@ impl Jihwi {
         if let Some(library) = &self.flows.library {
             for id in stale {
                 if let Err(e) = library.drop_secret(&id) {
-                    self.works.warning = Some(format!("예전 비밀값을 지우지 못함. {e:#}"));
+                    self.works.warning =
+                        Some(Alert::failed(format!("예전 비밀값을 지우지 못함. {e:#}")));
                 }
             }
         }
@@ -511,7 +517,7 @@ impl Jihwi {
             Err(e) => {
                 let error = format!("{e:#}");
                 if self.flows.hook_error.as_ref() != Some(&error) {
-                    self.works.warning = Some(error.clone());
+                    self.works.warning = Some(Alert::failed(error.clone()));
                 }
                 self.flows.hook_error = Some(error);
             }
@@ -557,7 +563,8 @@ impl Jihwi {
             }
             for (mark, _) in &marks {
                 if let Err(e) = journal.set_mark(mark, now) {
-                    self.works.warning = Some(format!("웹훅을 적어 두지 못함. {e:#}"));
+                    self.works.warning =
+                        Some(Alert::failed(format!("웹훅을 적어 두지 못함. {e:#}")));
                 }
             }
         }
@@ -580,7 +587,7 @@ impl Jihwi {
     /// 시작하지 않기로 한 이유를 남기고 부른 쪽에도 알린다.
     fn refuse(&mut self, fire: &Fire, reason: &str) {
         self.note_flow(&fire.workflow, reason);
-        self.works.warning = Some(format!("{}: {reason}", fire.workflow));
+        self.works.warning = Some(format!("{}: {reason}", fire.workflow).into());
         if let (Some(name), Some(library)) = (&fire.reply, &self.flows.library) {
             let state = serde_json::json!({"state": "refused", "reason": reason});
             library.reply(name, &state).ok();
@@ -635,7 +642,7 @@ impl Jihwi {
         if let Ok(library) = self.flows.library() {
             let (fires, broken) = library.take_inbox();
             for reason in broken {
-                self.works.warning = Some(reason);
+                self.works.warning = Some(Alert::failed(reason));
             }
             for fire in fires {
                 self.enqueue(fire);
@@ -745,6 +752,8 @@ impl Jihwi {
         }
         if let Err(e) = self.begin_flow(&fire, cx) {
             self.refuse(&fire, &format!("{e:#}"));
+            let level = Alert::from_error(&e);
+            self.works.warning = Some(level.reword(format!("{}: {e:#}", fire.workflow)));
         }
     }
 
@@ -832,7 +841,7 @@ impl Jihwi {
         if let Some(journal) = &self.runs.journal
             && let Err(e) = journal.save_flow(run, origin.trigger == BY_HAND, at)
         {
-            self.works.warning = Some(format!("실행 기록을 남기지 못함. {e:#}"));
+            self.works.warning = Some(Alert::failed(format!("실행 기록을 남기지 못함. {e:#}")));
         }
         if let (Some(name), Some(library)) = (&origin.reply, &self.flows.library) {
             let state = workflow::report(run, ended.is_some(), ended == Some(true));
@@ -858,7 +867,8 @@ impl Jihwi {
                         &format!("{} #{}", origin.name, origin.number),
                     )
                 {
-                    self.works.warning = Some(format!("봇의 기억을 남기지 못함. {e:#}"));
+                    self.works.warning =
+                        Some(Alert::failed(format!("봇의 기억을 남기지 못함. {e:#}")));
                 }
             }
         }
@@ -1120,7 +1130,7 @@ impl Jihwi {
         }
         self.flows.spot = self.spots().iter().position(|s| *s == spot);
         if linking && let Err(e) = self.finish_link() {
-            self.works.warning = Some(format!("{e:#}"));
+            self.works.warning = Some(Alert::failed(format!("{e:#}")));
         }
         cx.notify();
     }
@@ -1195,7 +1205,7 @@ impl Jihwi {
                 self.clear_input(window, cx);
                 self.fill_field(window, cx);
             }
-            Err(e) => self.works.warning = Some(format!("{e:#}")),
+            Err(e) => self.works.warning = Some(Alert::from_error(&e)),
         }
         cx.notify();
     }
@@ -1221,7 +1231,7 @@ impl Jihwi {
                 });
                 self.show_newest();
                 if !self.flows.ready {
-                    self.works.warning = Some("모델 목록을 읽는 중. 읽으면 바로 시작".into());
+                    self.works.warning = Some(Alert::info("모델 목록을 읽는 중. 읽으면 바로 시작"));
                 }
                 self.start_flows(cx);
             }
@@ -1231,7 +1241,7 @@ impl Jihwi {
                 self.flows.library()?.set_secret(&id, text.into())?;
                 self.flows.want = Want::Edit;
                 self.listen();
-                self.works.warning = Some("비밀값을 저장함".into());
+                self.works.warning = Some(Alert::info("비밀값을 저장함"));
             }
             Want::Name => self.write_flow_name(text)?,
             Want::Again(part) => {
@@ -1398,10 +1408,10 @@ impl Jihwi {
             _ => url,
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.works.warning = Some(match auth {
-            Auth::Token => "토큰이 든 호출 예시를 복사함".into(),
-            _ => "주소를 복사함. 밖에서 받으려면 이 주소로 터널을 여세요".to_owned(),
-        });
+        self.works.warning = Some(Alert::info(match auth {
+            Auth::Token => "토큰이 든 호출 예시를 복사함",
+            _ => "주소를 복사함. 밖에서 받으려면 이 주소로 터널을 여세요",
+        }));
         Ok(())
     }
 
@@ -1493,7 +1503,7 @@ impl Jihwi {
                     Err(e) => {
                         let title = "워크플로우를 그리지 못함".to_owned();
                         this.tell_person("flow-draft", title, format!("{e:#}"), cx);
-                        this.works.warning = Some(format!("그리지 못함. {e:#}"));
+                        this.works.warning = Some(Alert::failed(format!("그리지 못함. {e:#}")));
                     }
                 }
                 cx.notify();
@@ -1566,7 +1576,7 @@ impl Jihwi {
         self.reload_flows();
         self.flows.select_flow(&id);
         self.load_entries();
-        self.works.warning = Some("저장함".into());
+        self.works.warning = Some(Alert::info("저장함"));
         Ok(())
     }
 
@@ -1578,7 +1588,7 @@ impl Jihwi {
             _ => f.enabled = !f.enabled,
         });
         if let Err(e) = changed {
-            self.works.warning = Some(format!("{e:#}"));
+            self.works.warning = Some(Alert::failed(format!("{e:#}")));
         }
         cx.notify();
     }
@@ -1623,7 +1633,10 @@ impl Jihwi {
         let written = std::fs::create_dir_all(&folder)
             .and_then(|()| std::fs::write(&file, flow.skill()))
             .map(|()| format!("스킬을 만듦: {}", shorten(&file.display().to_string())));
-        self.works.warning = Some(written.unwrap_or_else(|e| format!("스킬을 만들지 못함. {e}")));
+        self.works.warning = Some(match written {
+            Ok(done) => Alert::info(done),
+            Err(e) => Alert::failed(format!("스킬을 만들지 못함. {e}")),
+        });
         cx.notify();
     }
 
@@ -1644,14 +1657,14 @@ impl Jihwi {
                 cx.background_spawn(async move { child.wait().ok() })
                     .detach();
             }
-            Err(e) => self.works.warning = Some(format!("파일을 열지 못함. {e}")),
+            Err(e) => self.works.warning = Some(Alert::failed(format!("파일을 열지 못함. {e}"))),
         }
         cx.notify();
     }
 
     pub(crate) fn delete_in_flows(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Err(e) = self.remove_spot(window, cx) {
-            self.works.warning = Some(format!("{e:#}"));
+            self.works.warning = Some(Alert::failed(format!("{e:#}")));
         }
         cx.notify();
     }
@@ -1731,8 +1744,8 @@ impl Jihwi {
         self.works.mode = self.asked_from();
         self.flows.spot = None;
         self.works.warning = Some(match removed {
-            Ok(()) => "지움".into(),
-            Err(e) => format!("지우지 못함. {e:#}"),
+            Ok(()) => Alert::info("지움"),
+            Err(e) => Alert::failed(format!("지우지 못함. {e:#}")),
         });
         self.reload_flows();
         self.flows.select(|_, _| false);
@@ -1786,20 +1799,20 @@ impl Jihwi {
             Want::Step { kind, .. } => kind_placeholder(kind).into(),
             Want::Field(field) => field.name(self.picked_kind()).into(),
             Want::Edit if self.flows.linking.is_some() => {
-                "다음에 할 단계를 고르고 ↩. 이미 이었으면 끊습니다".into()
+                "다음에 할 단계를 고르세요. 이미 이었으면 끊습니다".into()
             }
             Want::Edit if self.picked_field().is_some() => match self.picked_field() {
-                Some(field) if !field.typed() => "↩ 다음 값으로".into(),
-                _ => "↩ 고치기".into(),
+                Some(field) if !field.typed() => "누를 때마다 다음 값으로 바뀝니다".into(),
+                _ => "고른 줄을 그 자리에서 고칩니다".into(),
             },
             Want::Edit
                 if matches!(self.flows.item(), Some(Item::Offer(_)))
                     && self.flows.proposal.is_none() =>
             {
-                "↩ 제안을 그래프로 보기".into()
+                "밖에서 온 제안입니다. 그래프로 보고 저장하세요".into()
             }
             Want::Edit if self.picked_step().is_some() => {
-                "↩ 직접 고치기. 말로 적으면 모델이 이 단계를 고칩니다".into()
+                "말로 적으면 모델이 이 단계를 고칩니다".into()
             }
             Want::Secret => "보내는 서비스의 비밀값. Sentry는 Client Secret".into(),
             Want::Name => "워크플로우의 이름".into(),
@@ -1807,14 +1820,14 @@ impl Jihwi {
                 let run = self.shown_flow_run();
                 let title = run.and_then(|r| Some(r.plan.steps.get(part)?.title.clone()));
                 format!(
-                    "↩ {}부터 다시. 앞 결과는 그대로 씁니다",
+                    "{}부터 다시 합니다. 앞 결과는 그대로 씁니다",
                     title.unwrap_or_default()
                 )
             }
             Want::Edit if self.flows.proposal.is_some() => {
-                "↩ 저장, esc 버리기. 더 고칠 것을 적어도 됩니다".into()
+                "아직 저장하지 않았습니다. 더 고칠 것을 적어도 됩니다".into()
             }
-            Want::Edit if self.flows.history => "실행 기록. tab으로 흐름 보기".into(),
+            Want::Edit if self.flows.history => "지난 실행을 골라 보세요".into(),
             Want::Edit => "고칠 것을 말로 적으면 모델이 고칩니다".into(),
         }
     }

@@ -18,6 +18,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     command::{Dismiss, OpenSettings},
     crew_map::is_group,
     frame::{COLUMN, Icon, card, entry},
@@ -194,12 +195,14 @@ impl Jihwi {
             Ok(settings) => self.works.settings = settings,
             Err(e) => {
                 self.settings_unread = true;
-                self.works.warning = Some(format!("{e:#}. 기본값을 씁니다"));
+                self.works.warning = Some(Alert::failed(format!("{e:#}. 기본값을 씁니다")));
             }
         }
         match Rules::load(&path.with_file_name("routing.toml")) {
             Ok(rules) => self.works.rules = rules,
-            Err(e) => self.works.warning = Some(format!("{e:#}. 기본 규칙을 씁니다")),
+            Err(e) => {
+                self.works.warning = Some(Alert::failed(format!("{e:#}. 기본 규칙을 씁니다")))
+            }
         }
         self.settings_file = Some(path);
     }
@@ -379,19 +382,19 @@ impl Jihwi {
         let own = self.works.list.iter().map(|w| w.record.spec.cwd.clone());
         let busy: Vec<PathBuf> = seen.chain(own).collect();
         let grounds = self.runs.grounds();
-        self.works.warning = Some("워크트리를 살펴보는 중".into());
+        self.works.warning = Some(Alert::info("워크트리를 살펴보는 중"));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let swept = cx
                 .background_spawn(async move { worktree::sweep(&grounds, &busy) })
                 .await;
             this.update(cx, |this, cx| {
-                this.works.warning = Some(match (swept.removed, swept.kept) {
-                    (0, 0) => "만들어 둔 워크트리가 없음".into(),
+                this.works.warning = Some(Alert::info(match (swept.removed, swept.kept) {
+                    (0, 0) => "만들어 둔 워크트리가 없음".to_owned(),
                     (removed, kept) => format!(
                         "워크트리 {removed}개를 지움. 쓰는 중이거나 합치지 않은 {kept}개는 남김"
                     ),
-                });
+                }));
                 cx.notify();
             })
             .ok();
@@ -569,7 +572,7 @@ impl Jihwi {
 
     pub(crate) fn store(&mut self, settings: Settings) {
         if let Err(e) = self.save_settings(&settings) {
-            self.works.warning = Some(format!("{e:#}"));
+            self.works.warning = Some(Alert::failed(format!("{e:#}")));
         }
         self.works.settings = settings;
     }
@@ -581,7 +584,7 @@ impl Jihwi {
         if self.settings_unread {
             if let Some(kept) = Settings::set_aside(path)? {
                 let name = kept.file_name().unwrap_or_default().to_string_lossy();
-                self.works.warning = Some(format!("읽지 못한 설정 파일은 {name}으로 남김"));
+                self.works.warning = Some(format!("읽지 못한 설정 파일은 {name}으로 남김").into());
             }
             self.settings_unread = false;
         }
@@ -943,8 +946,8 @@ impl Jihwi {
                         .children(self.works.warning.clone().map(|text| {
                             div()
                                 .mt(px(12.0))
-                                .text_color(color(theme.attention))
-                                .child(text)
+                                .text_color(color(text.ink(theme)))
+                                .child(text.to_string())
                         }))
                         .child(
                             div()
@@ -978,7 +981,7 @@ impl Jihwi {
                 window.dispatch_action(Box::new(Dismiss), cx);
             }))
             .child(div().flex_1().child("설정 닫기"))
-            .child(div().text_size(px(11.0)).child("esc"));
+            .child(div().text_size(px(12.0)).child("esc"));
         div()
             .px(px(8.0))
             .flex()
@@ -992,7 +995,7 @@ impl Jihwi {
                         .px(px(10.0))
                         .pt(px(16.0))
                         .pb(px(4.0))
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .text_color(color(theme.muted))
                         .child(part.group)
                         .into_any_element()

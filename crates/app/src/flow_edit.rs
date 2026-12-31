@@ -11,6 +11,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     command::{Agents, Undo},
     flows::{Flows, Gone, Item, Spot, Want},
     view::Jihwi,
@@ -223,7 +224,7 @@ impl Jihwi {
         if let Some(at) = self.flows.flow().and_then(|f| f.place(&key)) {
             self.pick_step(at);
         }
-        self.works.warning = Some(if on { "이음" } else { "끊음" }.into());
+        self.works.warning = Some(Alert::info(if on { "이음" } else { "끊음" }));
         Ok(())
     }
 
@@ -245,7 +246,7 @@ impl Jihwi {
         self.flows.field = None;
         self.flows.want = Want::Edit;
         if let Err(e) = self.link_steps(from, to) {
-            self.works.warning = Some(format!("{e:#}"));
+            self.works.warning = Some(Alert::failed(format!("{e:#}")));
         }
         cx.notify();
     }
@@ -279,8 +280,8 @@ impl Jihwi {
         self.flows.spot = self.flows.spot.and_then(|s| Some(s.min(last?)));
         self.clear_input(window, cx);
         self.works.warning = Some(match put {
-            Ok(()) => "되돌림".into(),
-            Err(e) => format!("되돌리지 못함. {e:#}"),
+            Ok(()) => Alert::info("되돌림"),
+            Err(e) => Alert::failed(format!("되돌리지 못함. {e:#}")),
         });
         cx.notify();
     }
@@ -311,7 +312,7 @@ impl Jihwi {
         self.reload_flows();
         self.flows.select(|_, _| false);
         self.load_entries();
-        self.works.warning = Some("제안을 지움".into());
+        self.works.warning = Some(Alert::info("제안을 지움"));
         Ok(true)
     }
 
@@ -324,7 +325,7 @@ impl Jihwi {
         if !self.can_wire() {
             return;
         }
-        self.works.warning = Some("CLI의 연결을 살펴보는 중".into());
+        self.works.warning = Some(Alert::info("CLI의 연결을 살펴보는 중"));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let found = cx.background_spawn(async { connect::status() }).await;
@@ -394,7 +395,7 @@ impl Jihwi {
 
     pub(crate) fn do_wire(&mut self, wire: Wire, cx: &mut Context<Self>) {
         self.works.mode = Mode::Flows;
-        self.works.warning = Some("연결을 바꾸는 중".into());
+        self.works.warning = Some(Alert::info("연결을 바꾸는 중"));
         cx.spawn(async move |this, cx| {
             let work = move || {
                 let home = std::env::home_dir().context("HOME이 없음")?;
@@ -409,8 +410,8 @@ impl Jihwi {
             let done: Result<&str> = cx.background_spawn(async move { work() }).await;
             this.update(cx, |this, cx| {
                 this.works.warning = Some(match done {
-                    Ok(done) => done.into(),
-                    Err(e) => format!("{e:#}"),
+                    Ok(done) => Alert::info(done),
+                    Err(e) => Alert::failed(format!("{e:#}")),
                 });
                 cx.notify();
             })

@@ -12,6 +12,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     run::Place,
     theme::{Theme, color},
     view::{Jihwi, popup, row},
@@ -175,9 +176,9 @@ impl Jihwi {
             stay.cut = fell;
         }
         if cut > 0 {
-            self.works.warning = Some(format!(
-                "하던 중에 끊긴 세션이 {cut}개 있음. 열어서 ↩를 누르면 이어 합니다"
-            ));
+            self.works.warning = Some(
+                format!("하던 중에 끊긴 세션이 {cut}개 있음. 열어서 ↩를 누르면 이어 합니다").into(),
+            );
         }
         self.refresh(cx);
     }
@@ -218,7 +219,9 @@ impl Jihwi {
             }
         }
         if count > 0 {
-            self.works.warning = Some(format!("하던 중에 끊긴 세션 {count}개를 이어서 진행"));
+            self.works.warning = Some(Alert::info(format!(
+                "하던 중에 끊긴 세션 {count}개를 이어서 진행"
+            )));
             self.wake(cx);
         }
     }
@@ -240,7 +243,7 @@ impl Jihwi {
         if let Some(awake) = &mut self.awake
             && let Err(e) = awake.set(on)
         {
-            self.works.warning = Some(format!("{e:#}"));
+            self.works.warning = Some(Alert::failed(format!("{e:#}")));
         }
     }
 
@@ -359,7 +362,7 @@ impl Jihwi {
         match (stay.keep)(&kept) {
             Ok(()) => stay.kept = kept,
             Err(e) => {
-                self.works.warning = Some(format!("세션 목록을 적지 못함. {e:#}"));
+                self.works.warning = Some(Alert::failed(format!("세션 목록을 적지 못함. {e:#}")));
             }
         }
     }
@@ -539,16 +542,13 @@ impl Jihwi {
                     .push(Line::Tool(format!("{why}: {}", ask.title)));
             }
         }
-        self.works.warning = Some(
-            if later {
-                "지금 하는 차례가 끝나면 바뀝니다"
-            } else if fresh {
-                "바꿈. 다음 메시지부터 같은 대화에 적용됩니다"
-            } else {
-                "바꿈. 지금부터 적용됩니다"
-            }
-            .into(),
-        );
+        self.works.warning = Some(Alert::info(if later {
+            "지금 하는 차례가 끝나면 바뀝니다"
+        } else if fresh {
+            "바꿈. 다음 메시지부터 같은 대화에 적용됩니다"
+        } else {
+            "바꿈. 지금부터 적용됩니다"
+        }));
         self.refresh(cx);
         cx.notify();
     }

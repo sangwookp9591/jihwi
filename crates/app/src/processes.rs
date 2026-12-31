@@ -432,7 +432,7 @@ impl Jihwi {
                                                 .px(px(5.0))
                                                 .rounded(px(3.0))
                                                 .bg(color(theme.background))
-                                                .text_size(px(11.0))
+                                                .text_size(px(12.0))
                                                 .text_color(muted)
                                                 .child("세션"),
                                         )
@@ -567,7 +567,7 @@ impl Jihwi {
                             .bg(color(theme.background))
                             .text_size(px(12.0))
                             .line_height(px(18.0))
-                            .text_color(color(theme.attention))
+                            .text_color(color(theme.danger))
                             .child(if model.is_empty() {
                                 message.clone()
                             } else {

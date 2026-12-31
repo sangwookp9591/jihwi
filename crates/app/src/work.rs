@@ -38,6 +38,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     command::{
         Approve, CleanUp, Connect, Delete, Deny, Dismiss, Finish, Interrupt, MoreOptions, NewWork,
         NextAttention, Open, PickBranch, PickFolder, PickGrant, PickMethod, PickModel, PlanWork,
@@ -399,7 +400,7 @@ pub(crate) struct Works {
     /// 앞 세션의 결과를 뒤 세션에 넘긴다.
     pub(crate) links: Vec<(usize, usize)>,
     pub mode: Mode,
-    pub warning: Option<String>,
+    pub(crate) warning: Option<Alert>,
     pub settings: Settings,
     pub rules: Rules,
     pub(crate) split: SplitTask,
@@ -532,7 +533,7 @@ impl Works {
                 .filter(|w| w.record.state != State::Failed)
                 .map(|w| (w.record.address.clone(), w.task.clone()))
             else {
-                self.warning = Some("연결된 세션이 끝나 결과를 넘기지 못함".into());
+                self.warning = Some(Alert::failed("연결된 세션이 끝나 결과를 넘기지 못함"));
                 continue;
             };
             let (message, packet) =
@@ -927,7 +928,7 @@ impl Jihwi {
     }
 
     pub(crate) fn can_toggle_chat_wide(&self) -> bool {
-        self.detail == Detail::Open && self.chats()
+        self.detail == Detail::Open && self.chats() && !self.side_open()
     }
 
     pub(crate) fn can_browse_history(&self) -> bool {
@@ -1192,17 +1193,17 @@ impl Jihwi {
                     "모델·프로바이더 검색 (예: claude, opus, codex, gemini)".into()
                 }
                 Mode::Draft(d) if matches!(d.panel, DraftPanel::Methods | DraftPanel::Grants) => {
-                    "↑↓로 고르고 ↩".into()
+                    "아래에서 고르세요".into()
                 }
                 Mode::Draft(d) if d.panel == DraftPanel::Branches => {
                     "로컬·원격 브랜치 검색 (예: main, origin/)".into()
                 }
-                _ => "폴더 찾기, ~/경로 입력 (없는 경로는 새로 생성), ⌘O Finder".into(),
+                _ => "폴더 찾기, 또는 ~/경로 (없으면 새로 만듭니다)".into(),
             },
             Purpose::Answer | Purpose::Inbox => {
                 match self.selected_ask().and_then(|a| a.risk.as_deref()) {
                     Some(risk) => risk.into(),
-                    None => "⌘Y 허용, ⌘⇧Y 거부".into(),
+                    None => "허용하거나 거부하세요".into(),
                 }
             }
             Purpose::Instruct if self.selected_work().is_none() => {
@@ -1213,34 +1214,38 @@ impl Jihwi {
                     .selected_work()
                     .is_some_and(|w| w.record.state == State::Cut) =>
             {
-                "↩ 멈춘 곳부터 이어서 진행, 또는 메시지 입력".into()
+                "메시지 입력. 비우고 보내면 멈춘 곳부터 이어서 진행합니다".into()
             }
             Purpose::Instruct => "메시지 입력".into(),
             Purpose::Check => "완료를 확인할 명령. 예: cargo test".into(),
             Purpose::Connect => "결과를 받을 세션 찾기".into(),
-            Purpose::Settings | Purpose::Tune => "↑↓ 고르기, ←→ 바꾸기".into(),
-            Purpose::Menu => "메뉴에서 고르세요. esc를 누르면 닫습니다".into(),
-            Purpose::Snooze => "↑↓ 언제까지 미룰지 고르기".into(),
+            Purpose::Settings | Purpose::Tune => "위에서 고르세요".into(),
+            Purpose::Menu => "메뉴에서 고르세요".into(),
+            Purpose::Snooze => "언제까지 미룰지 고르세요".into(),
             Purpose::Planning => "단계를 나누는 중".into(),
             Purpose::Plan => "시작하기 전에 모두 바꿀 수 있습니다".into(),
             Purpose::EditStep => self.edit_placeholder().into(),
             Purpose::EditCheck => "완료를 확인할 명령. 비우면 명령을 없앱니다".into(),
-            Purpose::Proofs | Purpose::Runs => "↑↓ 고르기".into(),
+            Purpose::Proofs | Purpose::Runs => "오른쪽 목록에서 고르세요".into(),
             Purpose::Flows => self.flows_placeholder(),
             Purpose::Crew => self.crew_placeholder(),
             Purpose::Guide => "예: npm run dev, http://localhost:3000/cart. 비우면 지웁니다".into(),
             Purpose::Processes => "프로세스 이름이나 PID로 찾기".into(),
             Purpose::Bot => "세션 전체에 대해 묻기. @를 치면 그 세션에 바로 보냅니다".into(),
             Purpose::Run if self.doubtful_row().is_some() => {
-                "⌘Y 받아들이기, tab 다시 맡기기".into()
+                let agent = self.run_now().zip(self.doubtful_row());
+                match agent.is_some_and(|(run, part)| crate::flows::by_agent(run, part)) {
+                    true => "확인할 단계입니다. 받아들이거나 다시 맡기세요",
+                    false => "확인할 단계입니다. 받아들이거나 거절하세요",
+                }
+                .into()
             }
             Purpose::Run => "남은 단계는 도는 중에도 바꿀 수 있습니다".into(),
             Purpose::Confirm => match &self.works.mode {
                 Mode::Confirm(Confirm {
                     word: Some(word), ..
                 }) => (*word).into(),
-                _ if self.empty_clean() => "tab 쉬는 세션도 포함, esc 취소".into(),
-                _ => "↩ 진행, esc 취소".into(),
+                _ => "확인창에서 고르세요".into(),
             },
         }
     }
@@ -1550,7 +1555,8 @@ impl Jihwi {
                             draft.branch_pick = 0;
                         }
                         Err(e) => {
-                            this.works.warning = Some(format!("원격 브랜치 새로고침 실패: {e:#}"));
+                            this.works.warning =
+                                Some(Alert::failed(format!("원격 브랜치 새로고침 실패: {e:#}")));
                         }
                     }
                     cx.notify();
@@ -1726,7 +1732,7 @@ impl Jihwi {
 
     fn create_draft_folder(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(e) = std::fs::create_dir_all(&path) {
-            self.works.warning = Some(format!("폴더를 만들지 못함: {e}"));
+            self.works.warning = Some(Alert::failed(format!("폴더를 만들지 못함: {e}")));
             cx.notify();
             return;
         }
@@ -1992,10 +1998,10 @@ impl Jihwi {
         let grounds = self.runs.grounds();
         let source_cwd = spec.cwd.clone();
         let fresh = self.works.settings.fresh;
-        self.works.warning = Some(match fresh {
-            true => "원격의 최신 커밋을 받아 워크트리 만드는 중".into(),
+        self.works.warning = Some(Alert::info(match fresh {
+            true => "원격의 최신 커밋을 받아 워크트리 만드는 중".to_owned(),
             false => format!("{base_ref} 기준 워크트리 만드는 중"),
-        });
+        }));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -2017,11 +2023,12 @@ impl Jihwi {
                         let key = this.launch(wt_spec, auto, window, cx);
                         this.begin_after(key, after, cx);
                         if note.is_some() {
-                            this.works.warning = note;
+                            this.works.warning = note.map(Alert::from);
                         }
                     }
                     Err(e) => {
-                        this.works.warning = Some(format!("워크트리를 만들지 못함: {e:#}"));
+                        this.works.warning =
+                            Some(Alert::failed(format!("워크트리를 만들지 못함: {e:#}")));
                     }
                 }
                 cx.notify();
@@ -2093,7 +2100,7 @@ impl Jihwi {
         let agent = match (works.launch)(&spec, sink) {
             Ok(agent) => agent,
             Err(e) => {
-                works.warning = Some(format!("시작하지 못함: {e:#}"));
+                works.warning = Some(Alert::failed(format!("시작하지 못함: {e:#}")));
                 cx.notify();
                 return None;
             }
@@ -2409,17 +2416,17 @@ impl Jihwi {
             self.follow();
         }
         if stopped {
-            self.works.warning = Some("넘기기를 멈춤. 마지막 메시지는 보내지 않음".into());
+            self.works.warning = Some(Alert::info("넘기기를 멈춤. 마지막 메시지는 보내지 않음"));
         }
         if lost {
-            self.works.warning =
-                Some("세션이 끝나 마지막 메시지를 넘기지 못함. 글은 그 세션의 대화에 있음".into());
+            self.works.warning = Some(Alert::failed(
+                "세션이 끝나 마지막 메시지를 넘기지 못함. 글은 그 세션의 대화에 있음",
+            ));
         }
         if undelivered {
-            self.works.warning = Some(
-                "세션이 시작하지 못해 미리 보낸 지시를 전달하지 못함. 글은 그 세션의 대화에 있음"
-                    .into(),
-            );
+            self.works.warning = Some(Alert::failed(
+                "세션이 시작하지 못해 미리 보낸 지시를 전달하지 못함. 글은 그 세션의 대화에 있음",
+            ));
         }
         if relays {
             let ledger_root = self.runs.ledger_root();
@@ -2522,7 +2529,7 @@ impl Jihwi {
             return;
         };
         let Some(cwd) = node.cwd.as_ref().map(PathBuf::from) else {
-            self.works.warning = Some("폴더를 알 수 없어 이어받지 못함".into());
+            self.works.warning = Some(Alert::failed("폴더를 알 수 없어 이어받지 못함"));
             return;
         };
         let address = node.address.clone();
@@ -2619,8 +2626,9 @@ impl Jihwi {
             self.works.warning = Some("다른 앱에서 일하는 중. 멈추려면 그 앱에서 멈추세요".into());
         } else {
             self.detail = Detail::Closed;
-            self.works.warning =
-                Some("다른 앱이 연 세션이라 화면에서만 뺐습니다. 다시 일하면 나타납니다".into());
+            self.works.warning = Some(Alert::info(
+                "다른 앱이 연 세션이라 화면에서만 뺐습니다. 다시 일하면 나타납니다",
+            ));
             self.hide(vec![address], cx);
         }
         cx.notify();
@@ -2666,8 +2674,8 @@ impl Jihwi {
             .iter()
             .map(|n| {
                 let progress = self.progress(&n.node);
-                use Progress::{Checking, Failed, Waiting, Working};
-                matches!(progress, Working | Waiting | Checking | Failed)
+                use Progress::{Checking, Doubtful, Failed, Waiting, Working};
+                matches!(progress, Working | Waiting | Checking | Failed | Doubtful)
                     || self.troubles.contains_key(&n.node.address)
                     || self.on_duty(&n.node.address)
             })
@@ -3020,7 +3028,7 @@ impl Jihwi {
         }) = &self.works.mode
             && text != *word
         {
-            self.works.warning = Some(format!("{word}라고 입력해야 진행됩니다"));
+            self.works.warning = Some(format!("{word}라고 입력해야 진행됩니다").into());
             return;
         }
         if self.empty_clean() {
@@ -3035,8 +3043,8 @@ impl Jihwi {
         self.clear_input(window, cx);
         if confirm.forget {
             self.works.warning = Some(match self.runs.forget_proofs() {
-                Ok(()) => "확인 기록을 지움".into(),
-                Err(e) => format!("확인 기록을 지우지 못함. {e:#}"),
+                Ok(()) => Alert::info("확인 기록을 지움"),
+                Err(e) => Alert::failed(format!("확인 기록을 지우지 못함. {e:#}")),
             });
             return;
         }
@@ -3086,7 +3094,7 @@ impl Jihwi {
         if confirm.jobs.is_empty() {
             return;
         }
-        self.works.warning = Some(format!("{} 진행 중", confirm.title));
+        self.works.warning = Some(Alert::info(format!("{} 진행 중", confirm.title)));
         let perform = self.works.perform.clone();
         cx.spawn_in(window, async move |this, cx| {
             // 쓰고 있는 기록을 지우지 않도록 끝날 때까지 기다린다.
@@ -3127,7 +3135,10 @@ impl Jihwi {
                 this.works.calm();
                 match (result, confirm.resume) {
                     (Err(e), _) => {
-                        this.works.warning = Some(format!("{}: 하지 못함. {e:#}", confirm.title));
+                        this.works.warning = Some(Alert::failed(format!(
+                            "{}: 하지 못함. {e:#}",
+                            confirm.title
+                        )));
                     }
                     (Ok(()), Some(spec)) => {
                         let key = this.launch(spec, false, window, cx);
@@ -3217,7 +3228,8 @@ impl Jihwi {
             && self.can_answer()
             && text != risk.to_lowercase()
         {
-            self.works.warning = Some(format!("되돌리기 어려운 명령입니다. {risk} 입력 후 ⌘Y"));
+            self.works.warning =
+                Some(format!("되돌리기 어려운 명령입니다. {risk} 입력 후 ⌘Y").into());
             cx.notify();
             return;
         }
@@ -3310,9 +3322,8 @@ impl Jihwi {
             return true;
         }
         self.works.quitting = true;
-        self.works.warning = Some(format!(
-            "도는 세션 {working}개도 멈춥니다. 끝내려면 한 번 더"
-        ));
+        self.works.warning =
+            Some(format!("도는 세션 {working}개도 멈춥니다. 끝내려면 한 번 더").into());
         cx.notify();
         false
     }
@@ -3412,7 +3423,7 @@ impl Jihwi {
                 div()
                     .px(px(10.0))
                     .pb(px(6.0))
-                    .text_size(px(15.0))
+                    .text_size(px(16.0))
                     .line_height(px(22.0))
                     .line_clamp(4)
                     .child(draft.prompt.clone()),
@@ -3916,12 +3927,12 @@ impl Jihwi {
                 .py(px(1.0))
                 .rounded(px(4.0))
                 .cursor_pointer()
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .text_color(muted)
                 .hover(|el| el.text_color(color(theme.text)).bg(color(theme.selection)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
-                    this.works.warning = Some("클립보드에 복사함".into());
+                    this.works.warning = Some(Alert::info("클립보드에 복사함"));
                     cx.notify();
                 }))
                 .child("복사")
@@ -3944,7 +3955,7 @@ impl Jihwi {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .text_color(muted)
                             .child("나")
                             .child(copy_btn(
@@ -3982,7 +3993,7 @@ impl Jihwi {
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
-                                                .text_size(px(11.0))
+                                                .text_size(px(12.0))
                                                 .text_color(muted)
                                                 .child(label.to_owned())
                                                 .child(copy_btn(
@@ -4015,7 +4026,7 @@ impl Jihwi {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .text_size(px(11.0))
+                                .text_size(px(12.0))
                                 .text_color(muted)
                                 .child(service(&node.agent).to_owned())
                                 .child(copy_btn(
@@ -4028,7 +4039,7 @@ impl Jihwi {
                         .into_any_element()
                 }
                 ChatItem::Single(Line::Error(text)) => div()
-                    .text_color(color(theme.attention))
+                    .text_color(color(theme.danger))
                     .child(text.clone())
                     .into_any_element(),
                 ChatItem::Tools(tools) => {
@@ -4074,7 +4085,7 @@ impl Jihwi {
                                     div()
                                         .pl(px(12.0))
                                         .font_family(MONO)
-                                        .text_size(px(11.0))
+                                        .text_size(px(12.0))
                                         .text_color(muted)
                                         .truncate()
                                         .child(t.replace('\n', " "))
@@ -4115,12 +4126,12 @@ impl Jihwi {
             let (ink, result, output) = match &check.state {
                 CheckState::Running(_) => (theme.muted, "실행 중".to_owned(), ""),
                 CheckState::Stale => (theme.muted, "응답이 끝나면 다시 실행".into(), ""),
-                CheckState::Broken(e) => (theme.attention, e.clone(), ""),
+                CheckState::Broken(e) => (theme.danger, e.clone(), ""),
                 CheckState::Done(o) if o.passed() => (theme.active, "성공".into(), ""),
                 CheckState::Done(o) => {
                     let code = o.code.map_or("없음".into(), |c| c.to_string());
                     (
-                        theme.attention,
+                        theme.danger,
                         format!("실패, 종료 코드 {code}"),
                         o.output.as_str(),
                     )
@@ -4189,7 +4200,7 @@ impl Jihwi {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(15.0))
+                                        .text_size(px(16.0))
                                         .line_height(px(21.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .child(
@@ -4290,7 +4301,7 @@ impl Jihwi {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .text_size(px(14.0))
+                    .text_size(px(13.0))
                     .line_height(px(22.0))
                     .children(rendered_lines)
                     .when(empty, |el| {

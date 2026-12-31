@@ -27,6 +27,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     crew::last_said,
     view::{Detail, Jihwi, one_line},
     work::Mode,
@@ -84,12 +85,12 @@ impl Jihwi {
         let done = edit(journal);
         match journal.errands(SHOWN) {
             Ok(list) => self.errands.list = list,
-            Err(e) => self.works.warning = Some(format!("장부를 읽지 못함. {e:#}")),
+            Err(e) => self.works.warning = Some(Alert::failed(format!("장부를 읽지 못함. {e:#}"))),
         }
         match done {
             Ok(done) => Some(done),
             Err(e) => {
-                self.works.warning = Some(format!("장부에 적지 못함. {e:#}"));
+                self.works.warning = Some(Alert::failed(format!("장부에 적지 못함. {e:#}")));
                 None
             }
         }
@@ -265,10 +266,13 @@ impl Jihwi {
             let count = self.runs.journal.as_ref();
             let count = count.and_then(|j| j.scheduled_today(&bot.id, second).ok());
             if count.is_none_or(|n| n >= PER_DAY) {
-                self.works.warning = Some(format!(
-                    "{}: 하루 상한 {PER_DAY}번을 다 써서 시작하지 않음",
-                    bot.name
-                ));
+                self.works.warning = Some(
+                    format!(
+                        "{}: 하루 상한 {PER_DAY}번을 다 써서 시작하지 않음",
+                        bot.name
+                    )
+                    .into(),
+                );
                 continue;
             }
             let task = Task {
@@ -398,7 +402,7 @@ impl Jihwi {
             wide: self.works.settings.wide,
         };
         let Some((_, address)) = self.open_session(spec, false, cx) else {
-            let why = self.works.warning.clone().unwrap_or_default();
+            let why = self.works.warning.as_deref().unwrap_or_default().to_owned();
             self.book(|j| j.release_errand(errand.id, STARTING, &why));
             return Ok(());
         };
@@ -487,7 +491,7 @@ impl Jihwi {
         let ok = mark == Mark::Pass;
         let proof = Proof::now(&one_line(errand.title()), "", "완료 기준", ok, text.clone());
         if let Err(e) = self.runs.prove(&proof) {
-            self.works.warning = Some(format!("확인 기록을 남기지 못함. {e:#}"));
+            self.works.warning = Some(Alert::failed(format!("확인 기록을 남기지 못함. {e:#}")));
         }
         self.note(address, &format!("완료 기준 확인\n{text}"));
         let second = now();

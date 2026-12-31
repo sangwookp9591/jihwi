@@ -305,8 +305,8 @@ impl Jihwi {
             .children(self.works.warning.clone().map(|text| {
                 div()
                     .text_size(px(12.0))
-                    .text_color(color(theme.attention))
-                    .child(text)
+                    .text_color(color(text.ink(theme)))
+                    .child(text.to_string())
             }))
             .child(
                 div()

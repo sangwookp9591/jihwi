@@ -18,6 +18,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     crew_map::is_group,
     theme::{Tone, state_label, tone},
     view::Jihwi,
@@ -51,6 +52,8 @@ pub enum Progress {
     Answered,
     Checking,
     Passed,
+    /// 실패는 아니지만 사람이 보고 정해야 한다.
+    Doubtful,
     Failed,
     Other,
 }
@@ -67,7 +70,7 @@ impl Jihwi {
         }
         // 명령이 통과했어도 단계의 판정이 남았으면 완료로 보이지 않는다.
         match self.verdict(&node.address) {
-            Some(Phase::Doubtful(_)) => return Progress::Failed,
+            Some(Phase::Doubtful(_)) => return Progress::Doubtful,
             Some(Phase::Reviewing) => return Progress::Checking,
             Some(Phase::Accepted) => return Progress::Answered,
             _ => {}
@@ -78,16 +81,21 @@ impl Jihwi {
         if self.errand_passed(&node.address) {
             return Progress::Passed;
         }
+        let check = self.checks.get(&node.address).map(|c| &c.state);
+        match check {
+            Some(CheckState::Done(outcome)) if !outcome.passed() => return Progress::Failed,
+            Some(CheckState::Broken(_)) => return Progress::Failed,
+            _ => {}
+        }
         // 봇이 뒤에 본 것은 실패가 아니라 제안이다.
         if self.care_label(&node.address).is_none()
             && self.review_label(&node.address).is_some_and(|(_, bad)| bad)
         {
-            return Progress::Failed;
+            return Progress::Doubtful;
         }
-        match self.checks.get(&node.address).map(|c| &c.state) {
+        match check {
             Some(CheckState::Running(_)) => Progress::Checking,
-            Some(CheckState::Done(outcome)) if outcome.passed() => Progress::Passed,
-            Some(CheckState::Done(_) | CheckState::Broken(_)) => Progress::Failed,
+            Some(CheckState::Done(_)) => Progress::Passed,
             _ if self.answered.contains(&node.address) => Progress::Answered,
             _ => Progress::Other,
         }
@@ -128,7 +136,11 @@ impl Jihwi {
         let failed = self
             .checks
             .get(&node.address)
-            .is_some_and(|c| matches!(&c.state, CheckState::Done(o) if !o.passed()));
+            .is_some_and(|c| match &c.state {
+                CheckState::Done(outcome) => !outcome.passed(),
+                CheckState::Broken(_) => true,
+                _ => false,
+            });
         if !matches!(progress, Progress::Working | Progress::Waiting)
             && !failed
             && let Some(label) = self
@@ -145,6 +157,7 @@ impl Jihwi {
             Progress::Answered => "응답 끝남, 확인 전",
             Progress::Checking => "완료 확인 중",
             Progress::Passed => "완료 확인됨",
+            Progress::Doubtful => "확인 필요",
             Progress::Failed => "완료 확인 실패",
             Progress::Waiting | Progress::Other => state_label(&node.state),
         };
@@ -316,7 +329,7 @@ impl Jihwi {
         };
         let proof = Proof::now(&task, "", "완료 명령", ok, detail);
         if let Err(e) = self.runs.prove(&proof) {
-            self.works.warning = Some(format!("확인 기록을 남기지 못함. {e:#}"));
+            self.works.warning = Some(Alert::failed(format!("확인 기록을 남기지 못함. {e:#}")));
         }
     }
 

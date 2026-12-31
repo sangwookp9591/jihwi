@@ -856,7 +856,7 @@ impl Jihwi {
                 .gap(px(6.0))
                 .px(px(10.0))
                 .h(px(26.0))
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .text_color(muted)
         };
         let title: AnyElement = match menu.page {
@@ -999,7 +999,7 @@ impl Jihwi {
                     .px(px(10.0))
                     .pt(px(6.0))
                     .pb(px(4.0))
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .line_height(px(16.0))
                     .text_color(muted)
                     .child(note)

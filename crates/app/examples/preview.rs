@@ -374,9 +374,9 @@ fn works(
         sink(Update::Idle);
     }
     shot(cx, "answered")?;
-    // 채팅의 `세션 설정` 단추를 누른다.
-    let at = gpui::point(px(1125.0), px(84.0));
-    for down in [true, false] {
+    // `모든 키`를 누르고 닫은 뒤, 채팅의 `세션 설정` 단추를 누른다.
+    let presses = [(721.0, 776.0), (1125.0, 84.0)].map(|(x, y)| gpui::point(px(x), px(y)));
+    for (at, down) in presses.into_iter().flat_map(|at| [(at, true), (at, false)]) {
         let (button, modifiers, click_count) = (gpui::MouseButton::Left, Default::default(), 1);
         let event = match down {
             true => gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
@@ -394,6 +394,10 @@ fn works(
             }),
         };
         cx.update_window(any, |_, window, cx| window.dispatch_event(event, cx))?;
+        if at == presses[0] && !down {
+            shot(cx, "hints")?;
+            press(cx, Box::new(Dismiss))?;
+        }
     }
     shot(cx, "menu")?;
     for _ in 0..4 {

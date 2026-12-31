@@ -20,6 +20,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     command::{Delete, Dismiss, MoveRight, NextAttention, Open, PlanWork, Verify},
     progress::short_model,
     theme::{Theme, color},
@@ -156,7 +157,7 @@ impl Jihwi {
                     self.show_plan(plan, draft, cwd);
                     self.clear_input(window, cx);
                 }
-                Err(e) => self.works.warning = Some(format!("{e:#}")),
+                Err(e) => self.works.warning = Some(Alert::failed(format!("{e:#}"))),
             }
             return;
         }
@@ -212,13 +213,13 @@ impl Jihwi {
                                 "나눈 단계가 {}에 맞지 않아 {}로 정함",
                                 method.name(),
                                 plan.pattern.name()
-                            ));
+                            ).into());
                         }
                         this.show_plan(plan, draft, cwd);
                     }
                     Err(e) => {
                         this.works.mode = Mode::Draft(draft);
-                        this.works.warning = Some(format!("단계를 나누지 못함. {e:#}"));
+                        this.works.warning = Some(Alert::failed(format!("단계를 나누지 못함. {e:#}")));
                     }
                 }
                 this.clear_input(window, cx);
@@ -265,8 +266,9 @@ impl Jihwi {
             Mode::Plan(planned) => {
                 let draft = planned.draft.clone();
                 self.works.saved_plan = Some(planned);
-                self.works.warning =
-                    Some("계획을 임시 저장했습니다. ⌘P로 다시 열 수 있습니다".into());
+                self.works.warning = Some(Alert::info(
+                    "계획을 임시 저장했습니다. ⌘P로 다시 열 수 있습니다",
+                ));
                 Mode::Draft(draft)
             }
             Mode::Planning { draft, .. } => Mode::Draft(draft),

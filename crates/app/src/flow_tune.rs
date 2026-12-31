@@ -13,6 +13,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     command::{Delete, Dismiss, NewWork, Open, Verify},
     dialog::{Look, press, press_with},
     flow_view::auto_help,
@@ -259,7 +260,7 @@ impl Jihwi {
             Want::Step { .. } | Want::New => Ok(()),
         };
         if let Err(e) = kept {
-            self.works.warning = Some(format!("{e:#}"));
+            self.works.warning = Some(Alert::from_error(&e));
             cx.notify();
             return false;
         }
@@ -316,7 +317,10 @@ impl Jihwi {
     }
 
     fn tune(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Workflow)) {
-        self.works.warning = self.change_flow(change).err().map(|e| format!("{e:#}"));
+        self.works.warning = self
+            .change_flow(change)
+            .err()
+            .map(|e| Alert::failed(format!("{e:#}")));
         cx.notify();
     }
 
@@ -370,7 +374,7 @@ impl Jihwi {
             return;
         }
         if had {
-            self.works.warning = Some("보내는 쪽이 바뀌어 예전 비밀값을 지움".into());
+            self.works.warning = Some(Alert::info("보내는 쪽이 바뀌어 예전 비밀값을 지움"));
         }
     }
 
@@ -419,7 +423,7 @@ impl Jihwi {
                 self.flows.spot = spots.position(|s| s == Spot::Trigger(at));
                 self.reveal_spot();
                 if enabled {
-                    self.works.warning = Some("꺼 둔 채로 더함. 고른 뒤 켜세요".into());
+                    self.works.warning = Some(Alert::info("꺼 둔 채로 더함. 고른 뒤 켜세요"));
                 }
             }
         }
@@ -454,7 +458,7 @@ impl Jihwi {
             chip(&name, now == Some(to), theme, cx, move |this, _, cx| {
                 let bots = this.flows.all_bots();
                 let done = this.edit_steps(|f| f.choose(at, field, to, &bots));
-                this.works.warning = done.err().map(|e| format!("{e:#}"));
+                this.works.warning = done.err().map(|e| Alert::failed(format!("{e:#}")));
                 cx.notify();
             })
         });

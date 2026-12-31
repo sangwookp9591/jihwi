@@ -1,4 +1,5 @@
 mod after;
+mod alert;
 mod bot;
 pub mod command;
 mod crew;

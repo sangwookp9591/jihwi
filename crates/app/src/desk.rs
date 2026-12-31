@@ -4,6 +4,7 @@ use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, pre
 use jihwi_core::{errand::Status, memory};
 
 use crate::{
+    alert::Alert,
     crew::{line, words},
     theme::{Theme, color},
     view::{Jihwi, one_line},
@@ -183,7 +184,7 @@ impl Jihwi {
         self.works.warning = None;
         let mut memory = |edit: &dyn Fn(&jihwi_core::workflow::Library) -> anyhow::Result<()>| {
             if let Err(e) = self.flows.library().and_then(edit) {
-                self.works.warning = Some(format!("{e:#}"));
+                self.works.warning = Some(Alert::failed(format!("{e:#}")));
             }
         };
         match act {
@@ -211,7 +212,7 @@ impl Jihwi {
                 self.works.warning = None;
                 self.clear_input(window, cx);
             }
-            Err(e) => self.works.warning = Some(format!("{e:#}")),
+            Err(e) => self.works.warning = Some(Alert::failed(format!("{e:#}"))),
         }
         cx.notify();
     }

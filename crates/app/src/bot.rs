@@ -261,7 +261,7 @@ impl Jihwi {
             Some((address, tag, at))
         });
         let Some((address, resolved_tag, idx)) = found else {
-            self.works.warning = Some(format!("@{tag} 세션을 찾을 수 없음"));
+            self.works.warning = Some(format!("@{tag} 세션을 찾을 수 없음").into());
             cx.notify();
             return;
         };
@@ -457,7 +457,7 @@ impl Jihwi {
                 .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .text_color(muted)
                         .child(format!("Jihwi · {}", ago_at(turn.at))),
                 )

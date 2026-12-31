@@ -28,6 +28,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    alert::Alert,
     command::{
         Approve, Delete, Deny, Dismiss, Inbox, Interrupt, MoveRight, NextAttention, Open, PlanWork,
         Verify,
@@ -61,7 +62,7 @@ pub(crate) struct Place {
 }
 
 /// 끝맺지 않은 작업 하나와 그 작업이 뒤에서 하는 일
-struct Live {
+pub(crate) struct Live {
     run: Run,
     /// 확인 중인 세션의 주소와 단계
     checking: HashMap<String, usize>,
@@ -69,7 +70,7 @@ struct Live {
     pending: usize,
     /// 도는 검토를 멈추는 표시
     reviews: Vec<Arc<AtomicBool>>,
-    row: usize,
+    pub(crate) row: usize,
     /// 선택한 단계의 완료 명령을 고치는 중인지
     editing: bool,
     /// 앱이 스스로 끝맺어 봤는지. 안 되면 되풀이하지 않고 사람에게 맡긴다.
@@ -121,7 +122,7 @@ impl Runs {
         self.list.iter_mut().find(|l| l.run.id == id)
     }
 
-    fn now(&self) -> Option<&Live> {
+    pub(crate) fn now(&self) -> Option<&Live> {
         let shown = self.shown.as_ref().and_then(|id| self.get(id));
         shown.or(self.list.first())
     }
@@ -158,10 +159,18 @@ impl Runs {
         self.now().is_some_and(|l| l.editing)
     }
 
+    /// 목록에서 지금 작업의 자리
+    pub(crate) fn place_of_now(&self) -> usize {
+        let now = self.now().map(|l| &l.run.id);
+        let order = self.order();
+        let at = order.iter().position(|l| Some(&l.run.id) == now);
+        at.unwrap_or(0)
+    }
+
     /// 목록에 보이는 순서. 사람이 봐야 하는 작업을 앞에 놓는다.
     fn order(&self) -> Vec<&Live> {
         let mut order: Vec<&Live> = self.list.iter().collect();
-        order.sort_by_key(|l| !summary(&l.run).1);
+        order.sort_by_key(|l| summary(&l.run).1 == Need::None);
         order
     }
 
@@ -364,8 +373,26 @@ fn few(names: &[String]) -> String {
     }
 }
 
+/// 사람이 그 작업을 봐야 하는지. 뒤로 갈수록 급하다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Need {
+    None,
+    Look,
+    Failed,
+}
+
+impl Need {
+    fn ink(self, calm: u32, theme: Theme) -> u32 {
+        match self {
+            Need::None => calm,
+            Need::Look => theme.attention,
+            Need::Failed => theme.danger,
+        }
+    }
+}
+
 /// 지금 작업이 어디까지 왔는지 한 줄로
-fn summary(run: &Run) -> (String, bool) {
+fn summary(run: &Run) -> (String, Need) {
     let done = run.parts.iter().filter(|p| p.phase.done()).count();
     let failed = run
         .parts
@@ -375,23 +402,20 @@ fn summary(run: &Run) -> (String, bool) {
         .parts
         .iter()
         .any(|p| matches!(p.phase, Phase::Doubtful(_)));
-    let (state, attention) = if run.done() && run.clash.is_some() {
-        ("모두 끝남, 충돌해서 합치지 못함", true)
+    let (state, need) = if run.done() && run.clash.is_some() {
+        ("모두 끝남, 충돌해서 합치지 못함", Need::Look)
     } else if run.done() {
-        ("모두 끝남, 합치기 전", true)
+        ("모두 끝남, 합치기 전", Need::Look)
     } else if run.halted {
-        ("멈춤", true)
+        ("멈춤", Need::Look)
     } else if doubtful {
-        ("확인할 단계 있음", true)
+        ("확인할 단계 있음", Need::Look)
     } else if failed {
-        ("실패한 단계 있음", true)
+        ("실패한 단계 있음", Need::Failed)
     } else {
-        ("진행 중", false)
+        ("진행 중", Need::None)
     };
-    (
-        format!("작업 {done}/{} {state}", run.parts.len()),
-        attention,
-    )
+    (format!("작업 {done}/{} {state}", run.parts.len()), need)
 }
 
 impl Jihwi {
@@ -408,7 +432,7 @@ impl Jihwi {
         let (runs, broken) = match loaded {
             Ok(loaded) => loaded,
             Err(e) => {
-                self.works.warning = Some(format!("{e:#}"));
+                self.works.warning = Some(Alert::failed(format!("{e:#}")));
                 return;
             }
         };
@@ -434,7 +458,7 @@ impl Jihwi {
             notes.push(format!("저장된 작업 {broken}개를 해석할 수 없음"));
         }
         if !notes.is_empty() {
-            self.works.warning = Some(notes.join(". "));
+            self.works.warning = Some(notes.join(". ").into());
         }
         // 세션이 남아 있을 수 있으면 `load_sessions`가 확인한 뒤에 정한다.
         let runs = runs.into_iter();
@@ -568,7 +592,7 @@ impl Jihwi {
                         Some(old) => format!("{old}. {note}"),
                         None => note.into(),
                     });
-                    this.works.warning = Some(note.into());
+                    this.works.warning = Some(Alert::info(note));
                 }
                 this.runs.list.push(Live::new(run));
                 this.runs.shown = Some(id.clone());
@@ -687,13 +711,13 @@ impl Jihwi {
         let proofs = self.runs.get_mut(id).map(|l| l.run.take_proofs());
         for proof in proofs.unwrap_or_default() {
             if let Err(e) = self.runs.prove(&proof) {
-                self.works.warning = Some(format!("확인 기록을 남기지 못함. {e:#}"));
+                self.works.warning = Some(Alert::failed(format!("확인 기록을 남기지 못함. {e:#}")));
             }
         }
         if let (Some(journal), Some(live)) = (&self.runs.journal, self.runs.get(id))
             && let Err(e) = journal.save(&live.run)
         {
-            self.works.warning = Some(format!("작업을 저장하지 못함. {e:#}"));
+            self.works.warning = Some(Alert::failed(format!("작업을 저장하지 못함. {e:#}")));
         }
         if let Some(run) = self.runs.get(id).map(|l| &l.run)
             && run.origin.is_some()
@@ -816,7 +840,7 @@ impl Jihwi {
                     self.works.seat(key, place(seat, who));
                     return Vec::new();
                 }
-                let reason = self.works.warning.clone().unwrap_or_default();
+                let reason = self.works.warning.as_deref().unwrap_or_default().to_owned();
                 let live = self.runs.get_mut(&id);
                 live.map(|l| l.run.exited(seat, who, reason, false))
                     .unwrap_or_default()
@@ -1457,7 +1481,7 @@ impl Jihwi {
         if end == End::Discard {
             closing = self.close_seats(&id);
         }
-        self.works.warning = Some("작업을 끝맺는 중".into());
+        self.works.warning = Some(Alert::info("작업을 끝맺는 중"));
         cx.spawn(async move |this, cx| {
             if end == End::Merge
                 && let Some(repo) = repo.clone()
@@ -1473,7 +1497,7 @@ impl Jihwi {
                         Err(e) => format!("{e:#}"),
                     };
                     this.runs.busy = false;
-                    this.works.warning = Some(reason);
+                    this.works.warning = Some(Alert::failed(reason));
                     cx.notify();
                     true
                 });
@@ -1516,12 +1540,12 @@ impl Jihwi {
                     .with_context(|| format!("작업용 폴더가 남음: {}", left.display()))
                     .and(closed.transpose().map(drop));
                 this.works.warning = Some(match (result, end) {
-                    (Err(e), _) => format!("{e:#}"),
-                    (Ok(()), End::Merge) => "작업을 끝맺음".into(),
+                    (Err(e), _) => Alert::failed(format!("{e:#}")),
+                    (Ok(()), End::Merge) => Alert::info("작업을 끝맺음"),
                     (Ok(()), _) if run.as_ref().is_some_and(|r| r.done() && !r.changed()) => {
-                        "바꾼 것 없이 끝남".into()
+                        Alert::info("바꾼 것 없이 끝남")
                     }
-                    (Ok(()), _) => "작업을 버림".into(),
+                    (Ok(()), _) => Alert::info("작업을 버림"),
                 });
                 if let Some(run) = run {
                     this.flow_ended(&run, end == End::Merge, cx);
@@ -1650,23 +1674,20 @@ impl Jihwi {
 
     /// 창 위쪽에 늘 보이는 작업 상태. 누르면 작업 화면이 열린다.
     pub(crate) fn render_run_line(&self, theme: Theme) -> Option<impl IntoElement + use<>> {
-        let (text, attention) = match &self.runs.list[..] {
+        let (text, need) = match &self.runs.list[..] {
             [] => return None,
             [live] => summary(&live.run),
             list => {
-                let needy = list.iter().filter(|l| summary(&l.run).1).count();
+                let needs = || list.iter().map(|l| summary(&l.run).1);
+                let needy = needs().filter(|n| *n != Need::None).count();
                 let text = match needy {
                     0 => format!("작업 {}개 진행 중", list.len()),
                     _ => format!("작업 {}개, 확인할 것 {needy}개", list.len()),
                 };
-                (text, needy > 0)
+                (text, needs().max().unwrap_or(Need::None))
             }
         };
-        let ink = if attention {
-            theme.attention
-        } else {
-            theme.text
-        };
+        let ink = need.ink(theme.text, theme);
         Some(
             div()
                 .id("run-line")
@@ -1690,7 +1711,7 @@ impl Jihwi {
         let live = self.runs.now()?;
         let run = &live.run;
         let muted = color(theme.muted);
-        let (state, attention) = summary(run);
+        let (state, need) = summary(run);
         let together = run.together();
         let head = row(theme, live.row == 0)
             .id(("run", 0_usize))
@@ -1726,7 +1747,8 @@ impl Jihwi {
                 .and_then(|w| self.troubles.get(&w.record.address));
             let (label, ink) = match &part.phase {
                 _ if asks => ("승인 대기", theme.attention),
-                Phase::Failed(_) | Phase::Doubtful(_) => (part.phase.label(), theme.attention),
+                Phase::Failed(_) => (part.phase.label(), theme.danger),
+                Phase::Doubtful(_) => (part.phase.label(), theme.attention),
                 Phase::Passed => (part.phase.label(), theme.active),
                 phase if phase.active() => (phase.label(), theme.active),
                 phase => (phase.label(), theme.muted),
@@ -1834,11 +1856,7 @@ impl Jihwi {
                         .child(
                             div()
                                 .flex_none()
-                                .text_color(color(if attention {
-                                    theme.attention
-                                } else {
-                                    theme.muted
-                                }))
+                                .text_color(color(need.ink(theme.muted, theme)))
                                 .child(state),
                         ),
                 )
@@ -1848,6 +1866,7 @@ impl Jihwi {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(&self.side_scroll)
                         .flex()
                         .flex_col()
                         .child(head)
@@ -1885,7 +1904,7 @@ impl Jihwi {
         for (at, live) in self.runs.order().into_iter().enumerate() {
             let run = &live.run;
             let id = run.id.clone();
-            let (state, attention) = summary(run);
+            let (state, need) = summary(run);
             let state = if run.waits_for_room() && run.sessions() == 0 {
                 "자리를 기다림".to_owned()
             } else {
@@ -1917,11 +1936,7 @@ impl Jihwi {
                     .child(
                         div()
                             .flex_none()
-                            .text_color(color(if attention {
-                                theme.attention
-                            } else {
-                                theme.active
-                            }))
+                            .text_color(color(need.ink(theme.active, theme)))
                             .child(state),
                     ),
             );
@@ -1953,6 +1968,7 @@ impl Jihwi {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(&self.side_scroll)
                         .flex()
                         .flex_col()
                         .children(rows),
@@ -2098,6 +2114,7 @@ impl Jihwi {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(&self.side_scroll)
                         .flex()
                         .flex_col()
                         .children(rows),

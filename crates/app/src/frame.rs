@@ -249,10 +249,10 @@ impl Jihwi {
                         .rounded_full()
                         .bg(color(theme.attention))
                         .text_color(color(theme.panel))
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .child(count.to_string()),
                     None => div()
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .text_color(color(theme.muted))
                         .child(match key {
                             "" => String::new(),
@@ -265,7 +265,7 @@ impl Jihwi {
                 this.go(|| Box::new(OpenSettings), window, cx);
             }))
             .child(div().flex_1().child("설정"))
-            .child(div().text_size(px(11.0)).child(command::key_label("cmd-,")));
+            .child(div().text_size(px(12.0)).child(command::key_label("cmd-,")));
         shell
             .child(
                 div()
@@ -323,7 +323,7 @@ impl Jihwi {
                 .h(px(24.0))
                 .flex()
                 .items_center()
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .text_color(color(theme.muted))
         };
         let empty = folders.is_empty() && resting == 0;
@@ -516,7 +516,7 @@ impl Jihwi {
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .text_size(px(11.0))
+            .text_size(px(12.0))
             .line_height(px(14.0))
             .children(lines)
     }
@@ -594,7 +594,7 @@ impl Jihwi {
             None => "무엇을 맡길까요?".into(),
         };
         let about = match self.works.mode {
-            Mode::Draft(_) => "폴더, 모델, 처리 방식, 권한을 확인하고 시작하세요",
+            Mode::Draft(_) => "폴더, 모델, 권한을 확인하고 시작하세요",
             _ => "할 일을 적으면 폴더와 모델을 고르는 화면으로 넘어갑니다",
         };
         Some(
@@ -684,7 +684,7 @@ impl Jihwi {
             .gap(px(8.0))
             .child(
                 div()
-                    .text_size(px(15.0))
+                    .text_size(px(16.0))
                     .line_height(px(24.0))
                     // 명령 창이나 확인창이 떠 있으면 입력줄은 그 안에 있다.
                     .map(|el| match self.field_lifted() {
@@ -692,7 +692,10 @@ impl Jihwi {
                             .h(px(24.0))
                             .text_color(color(theme.muted))
                             .when(self.field_in_ask(), |el| {
-                                el.child("위에서 허용하거나 거부하세요")
+                                el.child(match self.works.mode {
+                                    Mode::Inbox => "오른쪽 목록에서 허용하거나 거부하세요",
+                                    _ => "위에서 허용하거나 거부하세요",
+                                })
                             })
                             .when(self.field_in_flow(), |el| el.child(self.flow_field_note())),
                         false => el.child(self.input.clone()),

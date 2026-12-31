@@ -29,6 +29,7 @@ use jihwi_core::{
 
 use crate::{
     after::Care,
+    alert::Alert,
     command::{Bot as AskAll, Crew as OpenCrew, Dismiss, Open},
     crew_map::is_group,
     desk::Leaf,
@@ -222,7 +223,9 @@ impl Jihwi {
                 self.works.warning = Some("비밀번호나 토큰처럼 보이는 기억을 남기지 않음".into());
             }
             Ok(_) => {}
-            Err(e) => self.works.warning = Some(format!("봇의 기억을 남기지 못함. {e:#}")),
+            Err(e) => {
+                self.works.warning = Some(Alert::failed(format!("봇의 기억을 남기지 못함. {e:#}")))
+            }
         }
     }
 
@@ -383,7 +386,7 @@ impl Jihwi {
         };
         let proof = Proof::now(&task, "", "봇의 판단", order.act != Act::Person, detail);
         if let Err(e) = self.runs.prove(&proof) {
-            self.works.warning = Some(format!("확인 기록을 남기지 못함. {e:#}"));
+            self.works.warning = Some(Alert::failed(format!("확인 기록을 남기지 못함. {e:#}")));
         }
         self.note(address, &said);
         let auto = self.works.settings.groups.get(&bot.id);
@@ -819,7 +822,7 @@ impl Jihwi {
         edit(&mut bot);
         let saved = self.flows.library().and_then(|l| l.save_bot(&bot));
         if let Err(e) = saved {
-            self.works.warning = Some(format!("봇을 저장하지 못함. {e:#}"));
+            self.works.warning = Some(Alert::failed(format!("봇을 저장하지 못함. {e:#}")));
         }
         self.reload_flows();
     }
@@ -891,7 +894,7 @@ impl Jihwi {
                     _ => None,
                 };
                 if let Some(missing) = missing {
-                    self.works.warning = Some(format!("{missing}을(를) 먼저 정하세요"));
+                    self.works.warning = Some(format!("{missing}을(를) 먼저 정하세요").into());
                     return;
                 }
                 self.works.warning = None;
@@ -1007,7 +1010,7 @@ impl Jihwi {
         debug_assert!(valid_id(&bot.id));
         let blank = bot.role.is_empty();
         if let Err(e) = self.flows.library().and_then(|l| l.save_bot(&bot)) {
-            self.works.warning = Some(format!("봇을 만들지 못함. {e:#}"));
+            self.works.warning = Some(Alert::failed(format!("봇을 만들지 못함. {e:#}")));
             cx.notify();
             return;
         }
@@ -1082,7 +1085,8 @@ impl Jihwi {
             .map(|f| f.name.as_str())
             .collect();
         if !used.is_empty() {
-            self.works.warning = Some(format!("이 봇을 쓰는 워크플로우: {}", used.join(", ")));
+            self.works.warning =
+                Some(format!("이 봇을 쓰는 워크플로우: {}", used.join(", ")).into());
             cx.notify();
             return;
         }
@@ -1293,8 +1297,8 @@ impl Jihwi {
                         .children(self.works.warning.clone().map(|text| {
                             div()
                                 .mt(px(12.0))
-                                .text_color(color(theme.attention))
-                                .child(text)
+                                .text_color(color(text.ink(theme)))
+                                .child(text.to_string())
                         })),
                 ),
         )

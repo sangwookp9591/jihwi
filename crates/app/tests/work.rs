@@ -1301,7 +1301,7 @@ async fn a_weakened_test_waits_for_a_person(cx: &mut TestAppContext) {
     assert_eq!(app.phases()[1], Phase::Waiting);
     assert_eq!(
         app.progress("claude:0"),
-        Progress::Failed,
+        Progress::Doubtful,
         "그래프에서도 완료로 보이지 않는다"
     );
     app.keys("cmd-y");
@@ -3873,7 +3873,7 @@ async fn review_goes_back_once_then_calls_the_person(cx: &mut TestAppContext) {
     assert_eq!(reviews.lock().unwrap().0.len(), 2);
     assert!(app.calls().is_empty());
     assert_eq!(app.label("claude:a"), "리뷰에서 문제 1개");
-    assert_eq!(app.progress("claude:a"), Progress::Failed);
+    assert_eq!(app.progress("claude:a"), Progress::Doubtful);
     assert!(app.warning().contains("멈춤"), "{}", app.warning());
 
     // 사람이 다시 시키면 새로 센다.
@@ -4015,6 +4015,14 @@ async fn session_from_a_terminal_is_reviewed_but_not_told(cx: &mut TestAppContex
     app.wait(100);
     assert_eq!(reviews.lock().unwrap().0.len(), 1);
     assert_eq!(app.label("claude:out"), "리뷰에서 문제 1개");
+    assert_eq!(app.progress("claude:out"), Progress::Doubtful);
+    // 완료 명령까지 실패했으면 리뷰보다 그것이 먼저다.
+    app.log.lock().unwrap().code = 1;
+    app.keys("cmd-t");
+    app.text("make check");
+    app.keys("enter");
+    assert_eq!(app.progress("claude:out"), Progress::Failed);
+    assert_eq!(app.label("claude:out"), "완료 확인 실패");
     assert!(
         app.log.lock().unwrap().specs.is_empty(),
         "마음대로 이어받지 않는다"
@@ -5253,4 +5261,35 @@ async fn turning_off_a_default_stays_visible(cx: &mut TestAppContext) {
     app.click("draft-chip-review");
     app.click("menu-안 함");
     assert!(app.cx.debug_bounds("draft-chip-review").is_some());
+}
+
+#[gpui::test]
+async fn the_side_panel_keeps_the_picked_session_on_the_map(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("승인받을 일", "ask-1");
+    app.event(0, asking("명령", Wants::Command));
+    app.keys("escape escape cmd-i");
+    assert_eq!(app.purpose(), Purpose::Inbox);
+    let address = app
+        .view
+        .read_with(&app.cx, |v, _| v.selected().map(str::to_owned))
+        .unwrap();
+    let name: &'static str = Box::leak(format!("node-{address}").into_boxed_str());
+    let node = app.cx.debug_bounds(name).expect("지도에 보인다");
+    assert!(node.left() >= gpui::px(200.0), "{node:?}");
+}
+
+#[gpui::test]
+async fn every_key_can_be_pressed_from_the_full_list(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("일", "claude:keys");
+    app.click("hints-more");
+    assert!(app.cx.debug_bounds("all-hints").is_some());
+    app.keys("escape");
+    assert!(app.cx.debug_bounds("all-hints").is_none());
+    assert_eq!(app.purpose(), Purpose::Instruct, "목록만 닫힌다");
+    app.click("hints-more");
+    app.click("all-hint-⌘M");
+    assert!(app.cx.debug_bounds("all-hints").is_none());
+    assert_eq!(app.purpose(), Purpose::Tune);
 }
