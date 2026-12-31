@@ -148,7 +148,7 @@ pub struct Spec {
 
 impl Spec {
     /// 승인을 모두 끄고 띄울지. 읽기만 하는 세션은 늘 막아 둔다.
-    pub(crate) fn unchecked(&self) -> bool {
+    pub fn unchecked(&self) -> bool {
         self.grant == Grant::Full && !self.read_only
     }
 

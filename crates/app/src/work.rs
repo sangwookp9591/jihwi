@@ -1133,6 +1133,7 @@ impl Jihwi {
     pub fn set_models(&mut self, models: Vec<Choice>, cx: &mut Context<Self>) {
         // 고르는 중에 목록이 바뀌어도 같은 모델을 가리키게 한다.
         let works = &mut self.works;
+        works.setting_pick = None;
         let chosen = works.models.get(works.model).map(|m| m.model.clone());
         works.model = models
             .iter()
@@ -3379,6 +3380,8 @@ impl Jihwi {
         // 여러 세션으로 나누면 단계마다 워크트리와 모델을 따로 쓴다.
         let alone = draft.alone();
         let has_git = alone && !draft.branches.is_empty();
+        // 기본값과 다르게 고른 것은 끈 것이라도 보인다.
+        let settings = &self.works.settings;
         let more = draft.more;
         let branches = draft.panel == DraftPanel::Branches || draft.base_branch.is_some();
         let methods = draft.panel == DraftPanel::Methods;
@@ -3434,36 +3437,39 @@ impl Jihwi {
                             }))
                             .child(div().max_w(px(150.0)).truncate().child(folder_chip_label)),
                     )
-                    .when(has_git && (more || draft.use_worktree || branches), |el| {
-                        el.child(
-                            chip("draft-chip-worktree", draft.use_worktree)
-                                .aria_label("실행 위치 전환")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Mode::Draft(draft) = &mut this.works.mode {
-                                        draft.use_worktree = !draft.use_worktree;
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(if draft.use_worktree {
-                                    "새 워크트리"
-                                } else {
-                                    "현재 폴더"
-                                }),
-                        )
-                        .child(
-                            chip("draft-chip-branch", draft.panel == DraftPanel::Branches)
-                                .aria_label("기준 브랜치 선택")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.pick_branch_panel(&PickBranch, window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .max_w(px(180.0))
-                                        .truncate()
-                                        .child(format!("From: {branch_label} ⌘G")),
-                                ),
-                        )
-                    })
+                    .when(
+                        has_git && (more || draft.use_worktree || settings.apart || branches),
+                        |el| {
+                            el.child(
+                                chip("draft-chip-worktree", draft.use_worktree)
+                                    .aria_label("실행 위치 전환")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Mode::Draft(draft) = &mut this.works.mode {
+                                            draft.use_worktree = !draft.use_worktree;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(if draft.use_worktree {
+                                        "새 워크트리"
+                                    } else {
+                                        "현재 폴더"
+                                    }),
+                            )
+                            .child(
+                                chip("draft-chip-branch", draft.panel == DraftPanel::Branches)
+                                    .aria_label("기준 브랜치 선택")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_branch_panel(&PickBranch, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .max_w(px(180.0))
+                                            .truncate()
+                                            .child(format!("From: {branch_label} ⌘G")),
+                                    ),
+                            )
+                        },
+                    )
                     .child(
                         chip("draft-chip-model", draft.panel == DraftPanel::Models)
                             .aria_label("모델 검색")
@@ -3488,7 +3494,7 @@ impl Jihwi {
                             .child(format!("권한: {} ⌘⇧P", draft.grant.name())),
                     )
                     .when(
-                        more || methods || draft.method != Some(Pattern::Alone),
+                        more || methods || !alone || settings.method != Some(Pattern::Alone),
                         |el| {
                             el.child(
                                 chip("draft-chip-method", draft.panel == DraftPanel::Methods)
@@ -3504,19 +3510,22 @@ impl Jihwi {
                         let by = draft.review.as_ref();
                         let by = by.map_or("안 함".into(), |by| self.reviewer_name(by));
                         let bot = draft.bot.as_ref().and_then(|id| self.worker(id));
-                        el.when(more || draft.review.is_some(), |el| {
-                            el.child(
-                                chip("draft-chip-review", false)
-                                    .debug_selector(|| "draft-chip-review".into())
-                                    .aria_label("끝나면 할 리뷰 고르기")
-                                    .on_click(cx.listener(
-                                        |this, event: &gpui::ClickEvent, _, cx| {
-                                            this.open_menu(event.position(), Page::Review, cx);
-                                        },
-                                    ))
-                                    .child(format!("끝나면 리뷰: {by}")),
-                            )
-                        })
+                        el.when(
+                            more || draft.review.is_some() || settings.review.is_some(),
+                            |el| {
+                                el.child(
+                                    chip("draft-chip-review", false)
+                                        .debug_selector(|| "draft-chip-review".into())
+                                        .aria_label("끝나면 할 리뷰 고르기")
+                                        .on_click(cx.listener(
+                                            |this, event: &gpui::ClickEvent, _, cx| {
+                                                this.open_menu(event.position(), Page::Review, cx);
+                                            },
+                                        ))
+                                        .child(format!("끝나면 리뷰: {by}")),
+                                )
+                            },
+                        )
                         .when(more || draft.qa.is_some(), |el| {
                             el.child(
                                 chip("draft-chip-qa", false)
@@ -4194,50 +4203,61 @@ impl Jihwi {
                         )
                     })
                     .child(
-                        small()
+                        div()
                             .mt(px(6.0))
-                            .child(mark(progress, &node.state, self.glow, theme))
-                            .child(self.progress_label(node))
-                            .child(model)
-                            .child(effort)
-                            .children(vital.usage.and_then(|usage| usage.percent()).map(|p| {
-                                div()
-                                    .id("context")
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .aria_label(SharedString::from(format!("컨텍스트 {p}%")))
-                                    .child(gauge(p, 56.0, theme))
-                            }))
-                            // 위험하거나 이상한 것만 여기에 남기고 나머지는 `세션 설정`에 있다.
-                            .when(
-                                work.is_some_and(|w| w.record.spec.grant == Grant::Full),
-                                |el| {
-                                    el.child(
-                                        div()
-                                            .flex_none()
-                                            .text_color(color(theme.attention))
-                                            .child("모두 허용"),
-                                    )
-                                },
-                            )
-                            .children(
-                                self.metrics
-                                    .sessions
-                                    .get(&node.address)
-                                    .filter(|m| m.high())
-                                    .map(|m| {
-                                        div().flex_none().text_color(color(theme.attention)).child(
-                                            format!(
-                                                "CPU {} · 메모리 {}",
-                                                format_cpu(m.cpu_percent),
-                                                format_bytes(m.memory_bytes)
-                                            ),
+                            .flex()
+                            .items_start()
+                            .gap(px(8.0))
+                            .child(
+                                small()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h(px(26.0))
+                                    .flex_wrap()
+                                    .child(mark(progress, &node.state, self.glow, theme))
+                                    .child(self.progress_label(node))
+                                    .child(model)
+                                    .child(effort)
+                                    .children(vital.usage.and_then(|usage| usage.percent()).map(
+                                        |p| {
+                                            div()
+                                                .id("context")
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .aria_label(SharedString::from(format!(
+                                                    "컨텍스트 {p}%"
+                                                )))
+                                                .child(gauge(p, 56.0, theme))
+                                        },
+                                    ))
+                                    // 위험하거나 이상한 것만 여기에 남기고 나머지는 `세션 설정`에 있다.
+                                    .when(work.is_some_and(|w| w.record.spec.unchecked()), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(color(theme.attention))
+                                                .child("모두 허용"),
                                         )
-                                    }),
+                                    })
+                                    .children(
+                                        self.metrics
+                                            .sessions
+                                            .get(&node.address)
+                                            .filter(|m| m.high())
+                                            .map(|m| {
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(color(theme.attention))
+                                                    .child(format!(
+                                                        "CPU {} · 메모리 {}",
+                                                        format_cpu(m.cpu_percent),
+                                                        format_bytes(m.memory_bytes)
+                                                    ))
+                                            }),
+                                    ),
                             )
-                            .child(div().flex_1())
                             .child(self.render_menu_button(theme, cx)),
                     )
                     .children(other.map(|asked| {

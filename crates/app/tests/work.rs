@@ -5215,3 +5215,42 @@ async fn a_schedule_being_picked_does_not_start(cx: &mut TestAppContext) {
         app.warning()
     );
 }
+
+#[gpui::test]
+async fn an_open_list_never_saves_what_was_not_picked(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let grant = |app: &App| app.view.read_with(&app.cx, |v, _| v.settings().grant);
+    app.click("설정");
+    app.click("setting-4");
+    app.keys("down left");
+    assert_eq!(grant(&app), Grant::default(), "←는 접기만 한다");
+    // 편 채로 명령 창을 열어도 esc 한 번에 명령 창이 닫힌다.
+    app.keys("enter cmd-k escape");
+    assert_eq!(app.purpose(), Purpose::Find);
+    app.keys("cmd-, enter");
+    app.click("설정 닫기");
+    assert_eq!(app.purpose(), Purpose::Find);
+    // 편 동안 모델 목록이 바뀌면 접는다.
+    app.keys("cmd-, enter down");
+    let models = Vec::new();
+    app.view
+        .update(&mut app.cx, |v, cx| v.set_models(models, cx));
+    app.keys("enter");
+    let model = |app: &App| {
+        app.view
+            .read_with(&app.cx, |v, _| v.settings().model.clone())
+    };
+    assert_eq!(model(&app), None);
+}
+
+#[gpui::test]
+async fn turning_off_a_default_stays_visible(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.edit_settings(|s| s.review = Some(jihwi_core::review::Reviewer::Auto));
+    app.keys("cmd-n");
+    app.text("할 일");
+    app.keys("enter");
+    app.click("draft-chip-review");
+    app.click("menu-안 함");
+    assert!(app.cx.debug_bounds("draft-chip-review").is_some());
+}

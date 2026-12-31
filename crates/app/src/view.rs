@@ -88,6 +88,8 @@ const BOTTOM: f32 = 106.0;
 /// 봇 화면은 입력칸이 본문에 있어 아래에 키 안내만 둔다.
 const CREW_BOTTOM: f32 = 36.0;
 const DETAIL: f32 = 340.0;
+/// 계획, 진행, 승인 요청을 두는 오른쪽 패널의 폭
+const SIDE_PANEL: f32 = 480.0;
 /// 대화를 읽을 수 있는 너비
 const CHAT: f32 = 520.0;
 /// 작업 중 표시가 한 번 밝아졌다 어두워지는 시간. 시선을 끌지 않게 숨 쉬는 속도로 둔다.
@@ -1130,6 +1132,7 @@ impl Jihwi {
     }
 
     fn show_commands(&mut self, _: &ShowCommands, window: &mut Window, cx: &mut Context<Self>) {
+        self.works.setting_pick = None;
         // 적은 글과 나눈 계획을 잃지 않게 한다. 쓸 수 있는 키는 아래에 모두 나온다.
         let typing = matches!(
             self.purpose(),
@@ -1206,7 +1209,9 @@ impl Jihwi {
 
     fn canvas_size(&self, window: &Window, cx: &Context<Self>) -> (f32, f32) {
         let size = window.viewport_size();
-        let detail = if self.detail == Detail::Open {
+        let detail = if self.side_open() {
+            SIDE_PANEL
+        } else if self.detail == Detail::Open {
             self.detail_width(window)
         } else {
             0.0
@@ -1378,7 +1383,9 @@ impl Jihwi {
                 .children(self.render_dialog(theme, cx))
                 .children(self.render_palette(theme, cx));
         }
-        let covered = self.detail != Detail::Closed && self.chats() && self.chat_wide;
+        let side = self.render_side(theme, cx);
+        let covered =
+            side.is_none() && self.detail != Detail::Closed && self.chats() && self.chat_wide;
         let bottom = self.bottom_height(cx);
         shell
             .child(div().flex_1().min_h_0().flex().map(|el| {
@@ -1394,7 +1401,10 @@ impl Jihwi {
                         .when(!covered, |el| {
                             el.child(self.render_graph(theme, window, cx))
                         })
-                        .children(self.render_detail(theme, window, cx)),
+                        .map(|el| match side {
+                            Some(side) => el.child(side),
+                            None => el.children(self.render_detail(theme, window, cx)),
+                        }),
                 }
             }))
             .child(
@@ -1418,22 +1428,48 @@ impl Jihwi {
             .children(self.render_palette(theme, cx))
     }
 
+    /// 지도를 가리지 않게 오른쪽에 두는 계획, 진행, 승인 요청, 확인 기록
+    fn render_side(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let body = match &self.works.mode {
+            Mode::Plan(_) | Mode::Planning { .. } => {
+                self.render_plan(theme, cx)?.into_any_element()
+            }
+            Mode::Run => self.render_run(theme, cx)?.into_any_element(),
+            Mode::Runs => self.render_runs(theme, cx)?.into_any_element(),
+            Mode::Inbox => self.render_inbox(theme, cx)?.into_any_element(),
+            Mode::Proofs { .. } => self.render_proofs(theme, cx)?.into_any_element(),
+            _ => return None,
+        };
+        Some(
+            div()
+                .w(px(SIDE_PANEL))
+                .h_full()
+                .flex_none()
+                .border_l_1()
+                .border_color(color(theme.border))
+                .child(body)
+                .into_any_element(),
+        )
+    }
+
+    fn side_open(&self) -> bool {
+        matches!(
+            self.works.mode,
+            Mode::Plan(_)
+                | Mode::Planning { .. }
+                | Mode::Run
+                | Mode::Runs
+                | Mode::Inbox
+                | Mode::Proofs { .. }
+        )
+    }
+
     /// 입력 카드 위에 뜨는 목록과 확인창
     fn over(&mut self, bottom: Pixels, theme: Theme, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let shown: Vec<AnyElement> = [
             self.render_file_mention_popup(theme, cx)
                 .map(IntoElement::into_any_element),
             self.render_mention_popup(theme, cx)
-                .map(IntoElement::into_any_element),
-            self.render_plan(theme, cx)
-                .map(IntoElement::into_any_element),
-            self.render_run(theme, cx)
-                .map(IntoElement::into_any_element),
-            self.render_runs(theme, cx)
-                .map(IntoElement::into_any_element),
-            self.render_inbox(theme, cx)
-                .map(IntoElement::into_any_element),
-            self.render_proofs(theme, cx)
                 .map(IntoElement::into_any_element),
             self.render_processes(theme, cx)
                 .map(IntoElement::into_any_element),
@@ -1534,6 +1570,11 @@ impl Jihwi {
             Stroke::new(theme.text, 0.9, 1.5, true),
             Stroke::new(theme.message, 1.0, 1.75, false),
         ];
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        for node in &self.layout.nodes {
+            rows.resize_with(rows.len().max(node.depth + 1), Vec::new);
+            rows[node.depth].push(self.on_screen(node).1);
+        }
         for (link, recent) in self.layout.links.iter().zip(&self.recent) {
             let (from, to) = (&self.layout.nodes[link.from], &self.layout.nodes[link.to]);
             let (a, b) = (self.on_screen(from), self.on_screen(to));
@@ -1554,9 +1595,24 @@ impl Jihwi {
                 (false, true) => 4 + usize::from(dashed),
                 (false, false) => usize::from(dashed),
             };
-            strokes[style]
-                .curves
-                .push(curve(link, from.depth, to.depth, a, b));
+            let first = curve(link, from.depth, to.depth, a, b);
+            let between = from.depth.min(to.depth) + 1..from.depth.max(to.depth);
+            if between.is_empty() {
+                strokes[style].curves.push(first);
+                continue;
+            }
+            // 사이에 있는 노드 뒤로 지나가지 않게 노드 사이의 빈 줄로 돌아간다.
+            // 멀리 있는 노드는 길에 걸리지 않는다.
+            let reach = (a.1.min(b.1) - ROW * 2.0)..(a.1.max(b.1) + ROW * 2.0);
+            let columns = &rows[between.clone()];
+            let tops: Vec<f32> = columns
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|top| reach.contains(top))
+                .collect();
+            let columns = between.len() as f32;
+            strokes[style].curves.extend(around(first, &tops, columns));
         }
         strokes
     }
@@ -2530,6 +2586,19 @@ pub(crate) fn popup(
         .text_size(px(13.0))
 }
 
+/// 오른쪽 패널의 틀. 목록이 남은 높이를 쓰고 그 안에서 스크롤한다.
+pub(crate) fn side_panel(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .aria_label(label)
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .p(px(10.0))
+        .text_size(px(13.0))
+}
+
 pub(crate) fn row(theme: Theme, current: bool) -> gpui::Div {
     div()
         .flex()
@@ -2703,6 +2772,42 @@ fn curve(
     [p(start, ay), p(half, ay), p(half, by), p(end, by)]
 }
 
+/// 여러 열을 건너는 선을 `tops`에 있는 노드들 사이로 지나게 나눈다.
+fn around(
+    [start, .., end]: [Point<Pixels>; 4],
+    tops: &[f32],
+    columns: f32,
+) -> [[Point<Pixels>; 4]; 3] {
+    let gap = ROW - NODE_HEIGHT;
+    let (left, right) = match start.x < end.x {
+        true => (start, end),
+        false => (end, start),
+    };
+    let (from, to) = (f32::from(left.y), f32::from(right.y));
+    let free = |y: f32| {
+        let mut tops = tops.iter();
+        !tops.any(|top| y > top - gap / 3.0 && y < top + NODE_HEIGHT + gap / 3.0)
+    };
+    let beside = tops
+        .iter()
+        .flat_map(|top| [top - gap / 2.0, top + NODE_HEIGHT + gap / 2.0]);
+    let far = |y: f32| (y - from).abs() + (y - to).abs();
+    let lane = [from, to]
+        .into_iter()
+        .chain(beside)
+        .filter(|y| free(*y))
+        .min_by(|a, b| far(*a).total_cmp(&far(*b)))
+        .unwrap_or(to);
+    let near = left.x + px(COLUMN - NODE_WIDTH);
+    let away = near + px(COLUMN * columns - (COLUMN - NODE_WIDTH));
+    let bend = |a: Point<Pixels>, b: Point<Pixels>| {
+        let half = (a.x + b.x) / 2.0;
+        [a, point(half, a.y), point(half, b.y), b]
+    };
+    let (enter, leave) = (point(near, px(lane)), point(away, px(lane)));
+    [bend(left, enter), bend(enter, leave), bend(leave, right)]
+}
+
 /// 상태를 색과 모양으로 함께 구분한다.
 /// 에이전트 이름에서 서비스를 고른다. 하위 에이전트도 같은 서비스다.
 pub(crate) fn service(agent: &str) -> &str {
@@ -2799,6 +2904,29 @@ pub(crate) fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_over_columns_goes_between_nodes() {
+        let p = |x: f32, y: f32| point(px(x), px(y));
+        // 가운데 열에 노드 둘이 위아래로 붙어 있고, 그 뒤를 지나려 한다.
+        let tops = [0.0, ROW];
+        let (from, to) = (p(NODE_WIDTH, 30.0), p(COLUMN * 2.0, ROW + 30.0));
+        for ends in [[from, to], [to, from]] {
+            let [a, b, c] = around([ends[0], from, to, ends[1]], &tops, 1.0);
+            assert_eq!((a[0], c[3]), (from, to), "양끝은 그대로다");
+            assert_eq!((a[3], b[3]), (b[0], c[0]), "끊기지 않는다");
+            let lane = f32::from(b[0].y);
+            assert_eq!(b[0].y, b[3].y);
+            assert!(
+                lane > NODE_HEIGHT && lane < ROW,
+                "노드 사이로 지난다: {lane}"
+            );
+            assert_eq!(b[0].x, px(COLUMN));
+            assert_eq!(b[3].x, px(COLUMN + NODE_WIDTH));
+        }
+        let [_, clear, _] = around([from, from, to, to], &[300.0], 1.0);
+        assert_eq!(clear[0].y, from.y, "비어 있으면 곧게 간다");
+    }
 
     #[test]
     fn working_light_changes_gently_and_never_goes_out() {

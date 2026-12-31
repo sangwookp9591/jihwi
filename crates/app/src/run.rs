@@ -36,7 +36,7 @@ use crate::{
     plan::{turn_effort, turn_model},
     progress::short_model,
     theme::{Theme, color},
-    view::{ActionOf, Detail, Jihwi, LEAVE, popup, row},
+    view::{ActionOf, Detail, Jihwi, LEAVE, row, side_panel},
     work::{Confirm, EXIT_LIMIT, Mode, Purpose, full_percent, shorten},
 };
 
@@ -1819,7 +1819,7 @@ impl Jihwi {
             steps.push(element);
         }
         Some(
-            popup("run-panel", "작업 진행", 760.0, theme)
+            side_panel("run-panel", "작업 진행")
                 .role(Role::ListBox)
                 .child(
                     row(theme, false)
@@ -1845,7 +1845,8 @@ impl Jihwi {
                 .child(
                     div()
                         .id("run-rows")
-                        .max_h(px(480.0))
+                        .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
@@ -1926,7 +1927,7 @@ impl Jihwi {
             );
         }
         Some(
-            popup("runs", "나눈 작업", 760.0, theme)
+            side_panel("runs", "나눈 작업")
                 .role(Role::ListBox)
                 .child(
                     row(theme, false)
@@ -1949,7 +1950,8 @@ impl Jihwi {
                 .child(
                     div()
                         .id("run-list")
-                        .max_h(px(480.0))
+                        .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
@@ -2083,9 +2085,8 @@ impl Jihwi {
             );
         }
         Some(
-            popup("inbox", "승인 요청", 760.0, theme)
+            side_panel("inbox", "승인 요청")
                 .role(Role::ListBox)
-                .border_color(color(theme.attention))
                 .child(
                     row(theme, false)
                         .font_weight(FontWeight::MEDIUM)
@@ -2094,7 +2095,8 @@ impl Jihwi {
                 .child(
                     div()
                         .id("inbox-rows")
-                        .max_h(px(480.0))
+                        .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()

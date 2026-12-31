@@ -343,13 +343,14 @@ impl Jihwi {
         };
         if let Some(pick) = self.works.setting_pick {
             let count = self.setting_values(ITEMS[at]).0.len();
-            if right == 0 {
+            if right < 0 {
+                self.works.setting_pick = None;
+            } else {
                 let next = pick.saturating_add_signed(down).min(count.max(1) - 1);
                 self.works.setting_pick = Some(next);
-                cx.notify();
-                return;
             }
-            self.works.setting_pick = None;
+            cx.notify();
+            return;
         }
         let at = at.saturating_add_signed(down).min(ITEMS.len() - 1);
         self.works.mode = Mode::Settings(at);
@@ -399,10 +400,10 @@ impl Jihwi {
     }
 
     /// 펼쳐서 고를 수 있는 값과 설명, 지금 값의 자리. 켜고 끄는 항목은 비어 있다.
-    fn setting_values(&self, item: Item) -> (Vec<(String, &'static str)>, usize) {
+    fn setting_values(&self, item: Item) -> (Vec<(String, &'static str)>, Option<usize>) {
         let settings = &self.works.settings;
         let plain = |name: String| (name, "");
-        let (names, now) = match item {
+        match item {
             Item::Model => {
                 let usable = self.usable();
                 let auto = ("자동".to_owned(), "할 일과 남은 사용량에 맞춤");
@@ -413,7 +414,8 @@ impl Jihwi {
                     .iter()
                     .position(|(_, m)| Some(&m.model) == settings.model.as_ref());
                 let names: Vec<_> = std::iter::once(auto).chain(names).collect();
-                (names, at.map(|at| at + 1))
+                let known = at.map(|at| at + 1);
+                (names, known.or(settings.model.is_none().then_some(0)))
             }
             Item::Effort => match self.default_choice() {
                 Some(choice) => {
@@ -453,8 +455,7 @@ impl Jihwi {
                 Some(settings.sessions.clamp(1, MAX_SESSIONS) - 1),
             ),
             _ => (Vec::new(), None),
-        };
-        (names, now.unwrap_or(0))
+        }
     }
 
     fn put_setting(&mut self, item: Item, to: usize, cx: &mut Context<Self>) {
@@ -462,7 +463,12 @@ impl Jihwi {
         match item {
             Item::Model => {
                 let usable = self.usable();
-                let model = to.checked_sub(1).and_then(|at| usable.get(at));
+                let model = to.checked_sub(1).map(|at| usable.get(at));
+                // 고르는 사이에 목록이 줄었으면 바꾸지 않는다.
+                if model == Some(None) {
+                    return;
+                }
+                let model = model.flatten();
                 let model = model.map(|(_, m)| m.model.clone());
                 if model != settings.model {
                     settings.effort = None;
@@ -500,13 +506,14 @@ impl Jihwi {
         if names.is_empty() {
             self.put_setting(item, 0, cx);
         } else {
-            self.works.setting_pick = Some(now);
+            self.works.setting_pick = Some(now.unwrap_or(0));
         }
         cx.notify();
     }
 
     pub(crate) fn leave_values(&mut self) -> bool {
-        self.works.setting_pick.take().is_some()
+        let open = self.works.setting_pick.take().is_some();
+        open && matches!(self.works.mode, Mode::Settings(_))
     }
 
     fn change(&mut self, item: Item, by: isize, cx: &mut Context<Self>) {
@@ -520,7 +527,13 @@ impl Jihwi {
             | Item::Limit
             | Item::Sessions => {
                 let (names, now) = self.setting_values(item);
-                self.put_setting(item, turn(now, by, names.len()), cx);
+                // 지금 값이 목록에 없으면 처음이나 끝에서 시작한다.
+                let to = match now {
+                    Some(now) => turn(now, by, names.len()),
+                    None if by < 0 => names.len().saturating_sub(1),
+                    None => 0,
+                };
+                self.put_setting(item, to, cx);
                 return;
             }
             Item::Wide => settings.wide = !settings.wide,
@@ -805,7 +818,7 @@ impl Jihwi {
                         .debug_selector(move || format!("value-{label}"))
                         .role(Role::ListBoxOption)
                         .aria_label(SharedString::from(format!("{name}. {about}")))
-                        .aria_selected(to == now)
+                        .aria_selected(now == Some(to))
                         .flex()
                         .gap(px(10.0))
                         .px(px(10.0))
@@ -819,7 +832,7 @@ impl Jihwi {
                             this.works.setting_pick = Some(to);
                             this.press_setting(cx);
                         }))
-                        .child(div().flex_none().w(px(14.0)).child(match to == now {
+                        .child(div().flex_none().w(px(14.0)).child(match now == Some(to) {
                             true => "✓",
                             false => "",
                         }))
@@ -960,7 +973,10 @@ impl Jihwi {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let back = entry("settings-back", Icon::Close, "설정 닫기", false, theme)
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(Dismiss), cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.leave_values();
+                window.dispatch_action(Box::new(Dismiss), cx);
+            }))
             .child(div().flex_1().child("설정 닫기"))
             .child(div().text_size(px(11.0)).child("esc"));
         div()

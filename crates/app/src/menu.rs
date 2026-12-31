@@ -972,6 +972,9 @@ impl Jihwi {
         };
         let panel = popup("session-menu", "세션 메뉴", WIDTH, theme)
             .role(Role::Menu)
+            .max_h(window.viewport_size().height - px(16.0))
+            .flex()
+            .flex_col()
             .font_family(".SystemUIFont")
             .text_color(color(theme.text))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -984,7 +987,7 @@ impl Jihwi {
                 div()
                     .id("menu-list")
                     .track_scroll(&menu.scroll)
-                    .max_h(window.viewport_size().height - px(150.0))
+                    .min_h_0()
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
@@ -1060,6 +1063,7 @@ impl Jihwi {
         });
         div()
             .id("session-facts")
+            .flex_none()
             .debug_selector(|| "session-facts".into())
             .px(px(10.0))
             .pb(px(6.0))

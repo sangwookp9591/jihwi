@@ -9,7 +9,7 @@ use jihwi_core::{
 use crate::{
     command::Proofs,
     theme::{Theme, color},
-    view::{Jihwi, popup, row},
+    view::{Jihwi, row, side_panel},
     work::{Confirm, Mode},
 };
 
@@ -140,7 +140,7 @@ impl Jihwi {
         });
         let rows: Vec<_> = rows.collect();
         Some(
-            popup("proofs", "확인 기록", 760.0, theme)
+            side_panel("proofs", "확인 기록")
                 .role(Role::ListBox)
                 .child(
                     row(theme, false)
@@ -160,7 +160,8 @@ impl Jihwi {
                 .child(
                     div()
                         .id("proof-rows")
-                        .max_h(px(480.0))
+                        .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&self.runs.scroll)
                         .flex()

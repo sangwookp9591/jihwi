@@ -23,7 +23,7 @@ use crate::{
     command::{Delete, Dismiss, MoveRight, NextAttention, Open, PlanWork, Verify},
     progress::short_model,
     theme::{Theme, color},
-    view::{ActionOf, Jihwi, LEAVE, popup, row},
+    view::{ActionOf, Jihwi, LEAVE, row, side_panel},
     work::{Draft, Mode, Purpose, shorten},
 };
 
@@ -453,7 +453,7 @@ impl Jihwi {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let muted = color(theme.muted);
-        let shell = popup("plan", "실행 계획", 760.0, theme);
+        let shell = side_panel("plan", "실행 계획");
         let enter = |el: gpui::Stateful<gpui::Div>| {
             el.with_animation(
                 "plan-enter",
@@ -624,7 +624,8 @@ impl Jihwi {
                 .child(
                     div()
                         .id("plan-rows")
-                        .max_h(px(480.0))
+                        .flex_1()
+.min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&planned.scroll)
                         .flex()
