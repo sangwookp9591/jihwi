@@ -45,9 +45,9 @@ impl Stay {
 pub(crate) struct Tune {
     key: usize,
     row: usize,
-    grant: Grant,
-    model: Option<String>,
-    effort: Option<String>,
+    pub(crate) grant: Grant,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
 }
 
 const ROWS: usize = 3;
@@ -419,6 +419,25 @@ impl Jihwi {
         });
         self.clear_input(window, cx);
         cx.notify();
+    }
+
+    /// 메뉴에서 고른 값을 바로 적용한다.
+    pub(crate) fn tune_now(
+        &mut self,
+        edit: impl FnOnce(&mut Tune),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 적던 글은 그대로 둔다.
+        let typed = self.input_query().to_owned();
+        self.open_tune(0, window, cx);
+        if let Mode::Tune(tune) = &mut self.works.mode {
+            edit(tune);
+            self.finish_tune(cx);
+            if !typed.is_empty() {
+                self.type_text(&typed, window, cx);
+            }
+        }
     }
 
     /// 같은 대화를 이을 수 있는 모델. 다른 구독은 대화를 읽지 못한다.

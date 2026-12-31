@@ -23,7 +23,7 @@ use crate::{
     planner::{self, Request, object},
     routing::{Duty, Rules, Topic},
     run::{Auto, Origin, Phase, Run, clip},
-    session::{Choice, Provider, risk},
+    session::{Choice, Grant, Provider, risk},
 };
 
 /// 사람이 직접 시작하지 않은 실행의 하루 상한. 잘못 만든 발동이 구독을 다 쓰지 않게 한다.
@@ -280,6 +280,13 @@ pub struct Bot {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// 봇이 직접 일하는 세션에 줄 권한. 워크플로우의 단계는 워크플로우에서 정한 범위를 따른다.
+    #[serde(default, skip_serializing_if = "is_ask")]
+    pub grant: Grant,
+}
+
+fn is_ask(grant: &Grant) -> bool {
+    *grant == Grant::Ask
 }
 
 /// 시작해 달라는 요청 하나

@@ -17,11 +17,13 @@ use jihwi_core::{
     budget::BudgetState,
     control::{self, Job},
     graph::Node,
+    keeper,
     ledger::{self, HandoffSpec, Packet},
     metrics::{format_bytes, format_cpu, format_since},
     model::{Certainty, Fact, LinkKind},
     plan::{Assigned, Pattern, Piece},
-    planner,
+    planner, qa,
+    review::Reviewer,
     review::{self, Verdict},
     routing::Rules,
     run::Proof,
@@ -43,6 +45,7 @@ use crate::{
     flow_edit::Act,
     frame::{COLUMN, Icon, card, icon},
     manner::method_name,
+    menu::Page,
     plan::Planned,
     progress::{CheckState, Progress, RunCheck, usage_text},
     run::{End, Place, last_answer},
@@ -219,12 +222,24 @@ pub(crate) struct Draft {
     /// 비어 있으면 단계를 나눈 뒤 맞는 방식을 고른다.
     pub method: Option<Pattern>,
     pub grant: Grant,
+    /// 세션 하나로 할 때 끝나면 할 리뷰
+    pub review: Option<Reviewer>,
+    pub qa: Option<qa::Plan>,
+    /// 이 일을 할 봇
+    pub bot: Option<String>,
     fetching_branches: bool,
     branches_for: Option<PathBuf>,
     /// 모델을 앱이 골랐으면 그 이유. 사람이 바꾸면 비운다.
     reason: Option<String>,
     /// 앱이 고를 수 있는 모델이 없는지. 사람이 고르기 전에는 시작하지 않는다.
     unfit: bool,
+}
+
+/// 새 작업을 띄운 뒤 그 세션에 정할 것
+struct After {
+    review: Option<Reviewer>,
+    qa: Option<qa::Plan>,
+    bot: Option<String>,
 }
 
 impl Draft {
@@ -328,6 +343,10 @@ pub(crate) enum Mode {
     Bot {
         pick: usize,
     },
+    /// 봇을 만들고 세션을 맡긴다.
+    Crew,
+    /// 이 폴더의 QA에 알려 줄 것을 적는다.
+    Guide(String),
     Check {
         address: String,
         cwd: PathBuf,
@@ -351,6 +370,8 @@ pub enum Purpose {
     Settings,
     Tune,
     Snooze,
+    /// 오른쪽 클릭 메뉴
+    Menu,
     Planning,
     Plan,
     EditStep,
@@ -361,6 +382,8 @@ pub enum Purpose {
     Proofs,
     Processes,
     Bot,
+    Crew,
+    Guide,
     Flows,
 }
 
@@ -374,6 +397,7 @@ pub(crate) struct Works {
     pub rules: Rules,
     pub(crate) split: SplitTask,
     pub(crate) review: ReviewTask,
+    pub(crate) decide: crate::crew::DecideTask,
     pub models: Vec<Choice>,
     pub(crate) launch: Launch,
     perform: Perform,
@@ -403,6 +427,7 @@ impl Default for Works {
             rules: Rules::default(),
             split: Arc::new(planner::split),
             review: Arc::new(review::review),
+            decide: crate::crew::default_decide(),
             models,
             launch: Box::new(|spec, sink| Ok(Box::new(Session::start(spec, sink)?))),
             perform: Arc::new(control::perform),
@@ -570,6 +595,94 @@ impl Works {
 }
 
 impl Jihwi {
+    /// 세션에 정한 리뷰와 QA, 맡은 봇과 그 결과
+    fn render_review(
+        &self,
+        node: &Node,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let muted = color(theme.muted);
+        let address = &node.address;
+        let testing = self.shows_qa(address);
+        let state = self.review_label(address);
+        let line = |name: &'static str, by: String, state: Option<(String, bool)>| {
+            let (label, bad) = state.unwrap_or(("일을 마치면 시작".into(), false));
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(div().flex_none().text_color(muted).child(name))
+                .child(div().truncate().child(by))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(color(if bad { theme.attention } else { theme.muted }))
+                        .child(label),
+                )
+        };
+        let link = |id: &'static str, name: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(|| id.into())
+                .role(Role::Button)
+                .aria_label(name)
+                .flex_none()
+                .cursor_pointer()
+                .text_color(color(theme.accent))
+                .child(name)
+        };
+        let rule = self.rule_of(address).map(|r| self.reviewer_name(&r.by));
+        let plan = self.qa_of(address).map(|p| self.qa_name(Some(p)));
+        let fix = self.fix_text(address).map(|text| {
+            link("review-fix", "고쳐 달라고 적기").on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.type_text(&text, window, cx);
+                },
+            ))
+        });
+        let see = self.tester_of(address).map(|tester| {
+            link("qa-see", "QA 세션 보기").on_click(cx.listener(move |this, _, window, cx| {
+                let mut nodes = this.layout.nodes.iter();
+                if let Some(at) = nodes.position(|n| n.node.address == tester) {
+                    this.select(at, window, cx);
+                }
+            }))
+        });
+        // 결과는 지금 단계의 줄에만 붙인다. 앞 단계는 지나온 것이다.
+        let passed = || Some(("통과".to_owned(), false));
+        let review = rule.map(|by| match testing && plan.is_some() {
+            true => line("리뷰", by, passed()),
+            false => line("리뷰", by, state.clone()),
+        });
+        let test = plan.map(|by| line("QA", by, state.clone().filter(|_| testing)).children(see));
+        let care = self.render_care(address, theme, cx);
+        if review.is_none() && test.is_none() && care.is_none() {
+            return None;
+        }
+        Some(
+            div()
+                .mt(px(6.0))
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .children(review)
+                .children(test)
+                .children(fix)
+                .children(self.review_detail(address).map(|text| {
+                    div()
+                        .id("review-detail")
+                        .mt(px(4.0))
+                        .p(px(8.0))
+                        .max_h(px(150.0))
+                        .overflow_y_scroll()
+                        .rounded(px(6.0))
+                        .bg(color(theme.background))
+                        .child(text)
+                }))
+                .children(care)
+                .into_any_element(),
+        )
+    }
+
     /// 테스트와 화면 견본에서 실제 CLI를 부르지 않게 한다.
     pub fn replace_backend(
         &mut self,
@@ -586,6 +699,10 @@ impl Jihwi {
 
     pub fn replace_review(&mut self, review: ReviewTask) {
         self.works.review = review;
+    }
+
+    pub fn replace_decide(&mut self, decide: crate::crew::DecideTask) {
+        self.works.decide = decide;
     }
 
     pub fn replace_split(&mut self, split: SplitTask) {
@@ -606,7 +723,7 @@ impl Jihwi {
         }
     }
 
-    pub(crate) fn record(&self, address: &str) -> Option<&Record> {
+    pub fn record(&self, address: &str) -> Option<&Record> {
         let own = self.works.list.iter().map(|w| &w.record);
         own.into_iter().find(|r| r.address == address)
     }
@@ -757,6 +874,9 @@ impl Jihwi {
         if self.palette.is_some() {
             return Purpose::Command;
         }
+        if self.menu.is_some() {
+            return Purpose::Menu;
+        }
         match self.works.mode {
             Mode::Compose => Purpose::Compose,
             Mode::Draft(_) => Purpose::Folder,
@@ -777,6 +897,8 @@ impl Jihwi {
             Mode::Processes { .. } => Purpose::Processes,
             Mode::Bot { .. } => Purpose::Bot,
             Mode::Flows => Purpose::Flows,
+            Mode::Crew => Purpose::Crew,
+            Mode::Guide(_) => Purpose::Guide,
             Mode::Browse if self.detail != Detail::Open => Purpose::Find,
             Mode::Browse => self.purpose_in_chat(),
         }
@@ -1057,6 +1179,7 @@ impl Jihwi {
             Purpose::Settings
             | Purpose::Tune
             | Purpose::Snooze
+            | Purpose::Menu
             | Purpose::Proofs
             | Purpose::Plan
             | Purpose::Run
@@ -1064,6 +1187,7 @@ impl Jihwi {
             | Purpose::Planning
             | Purpose::Inbox => false,
             Purpose::Flows => self.flows_take_text(),
+            Purpose::Crew => self.crew_takes_text(),
             Purpose::Confirm => matches!(
                 self.works.mode,
                 Mode::Confirm(Confirm { word: Some(_), .. })
@@ -1117,6 +1241,7 @@ impl Jihwi {
             Purpose::Check => "완료를 확인할 명령. 예: cargo test".into(),
             Purpose::Connect => "결과를 받을 세션 찾기".into(),
             Purpose::Settings | Purpose::Tune => "↑↓ 고르기, ←→ 바꾸기".into(),
+            Purpose::Menu => "메뉴에서 고르세요. esc를 누르면 닫습니다".into(),
             Purpose::Snooze => "↑↓ 언제까지 미룰지 고르기".into(),
             Purpose::Planning => "단계를 나누는 중".into(),
             Purpose::Plan => "시작하기 전에 모두 바꿀 수 있습니다".into(),
@@ -1124,6 +1249,8 @@ impl Jihwi {
             Purpose::EditCheck => "완료를 확인할 명령. 비우면 명령을 없앱니다".into(),
             Purpose::Proofs | Purpose::Runs => "↑↓ 고르기".into(),
             Purpose::Flows => self.flows_placeholder(),
+            Purpose::Crew => self.crew_placeholder(),
+            Purpose::Guide => "예: npm run dev, http://localhost:3000/cart. 비우면 지웁니다".into(),
             Purpose::Processes => "프로세스 이름이나 PID로 찾기".into(),
             Purpose::Bot => "감독 봇에게 질문, 또는 @세션명 메시지".into(),
             Purpose::Run if self.doubtful_row().is_some() => {
@@ -1159,6 +1286,8 @@ impl Jihwi {
             Purpose::Processes => self.pick_process(window, cx),
             Purpose::Bot => self.submit_bot(window, cx),
             Purpose::Flows => self.submit_flows(&text, window, cx),
+            Purpose::Crew => self.submit_crew(&text, window, cx),
+            Purpose::Guide => self.finish_guide(&text, window, cx),
             Purpose::Run => self.enter_run(window, cx),
             Purpose::Runs => self.open_run(cx),
             Purpose::Instruct if text.is_empty() => {
@@ -1174,6 +1303,7 @@ impl Jihwi {
             Purpose::Settings => self.press_setting(cx),
             Purpose::Tune => self.finish_tune(cx),
             Purpose::Snooze => self.finish_snooze(cx),
+            Purpose::Menu => {}
             Purpose::Planning => {}
             Purpose::Plan => self.enter_plan(window, cx),
             Purpose::EditStep => self.finish_edit(&text, window, cx),
@@ -1187,6 +1317,10 @@ impl Jihwi {
             self.new_flow(window, cx);
             return;
         }
+        if self.in_crew() {
+            self.new_bot(window, cx);
+            return;
+        }
         if !self.browsing() {
             return;
         }
@@ -1195,6 +1329,8 @@ impl Jihwi {
             self.draft(text, window, cx);
         } else {
             self.works.mode = Mode::Compose;
+            self.method_next = None;
+            self.bot_next = None;
             let unsent = std::mem::take(&mut self.unsent);
             self.type_text(&unsent, window, cx);
         }
@@ -1215,7 +1351,7 @@ impl Jihwi {
         }
     }
 
-    fn draft(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn draft(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.next_model(0, 0).is_none() {
             self.works.warning = Some("연결된 구독이 없음. ⌘,에서 연결하세요".into());
             return;
@@ -1243,6 +1379,7 @@ impl Jihwi {
                 push_dir(path);
             }
         }
+        let method = self.method_next.take();
         self.works.mode = Mode::Draft(Draft {
             prompt,
             folders: known.clone(),
@@ -1256,7 +1393,10 @@ impl Jihwi {
             base_branch: None,
             branch_pick: 0,
             option_pick: 0,
-            method: self.works.settings.method,
+            method: method.unwrap_or(self.works.settings.method),
+            review: self.works.settings.review.clone(),
+            qa: None,
+            bot: None,
             grant: self.works.settings.grant,
             fetching_branches: false,
             branches_for: None,
@@ -1264,8 +1404,44 @@ impl Jihwi {
             unfit: false,
         });
         self.pick_model(&task);
+        if let Some(id) = self.bot_next.take() {
+            self.hire(Some(id));
+        }
         self.clear_input(window, cx);
         self.load_draft_branches(cx);
+    }
+
+    /// 새 작업을 봇이 하게 한다. 봇에 정한 모델과 권한을 따른다.
+    pub(crate) fn hire(&mut self, id: Option<String>) {
+        let bot = id.and_then(|id| self.worker(&id));
+        let models = &self.works.models;
+        let at = bot.as_ref().and_then(|b| {
+            let model = b.model.as_ref()?;
+            models.iter().position(|m| m.model == *model)
+        });
+        let grant = bot.as_ref().map_or(self.works.settings.grant, |b| b.grant);
+        if let Some(at) = at {
+            let effort = bot.as_ref().and_then(|b| b.effort.clone());
+            let choice = &self.works.models[at];
+            let found = choice
+                .efforts
+                .iter()
+                .position(|e| Some(e) == effort.as_ref());
+            self.works.effort = found.unwrap_or(choice.default_effort());
+            self.works.model = at;
+        }
+        let Mode::Draft(draft) = &mut self.works.mode else {
+            return;
+        };
+        if at.is_some() {
+            draft.reason = None;
+            draft.unfit = false;
+        }
+        if bot.is_some() {
+            draft.method = Some(Pattern::Alone);
+        }
+        draft.grant = grant;
+        draft.bot = bot.map(|b| b.id);
     }
 
     pub(crate) fn draft_hints(&self) -> Vec<(String, &'static str, Option<ActionOf>)> {
@@ -1770,7 +1946,7 @@ impl Jihwi {
             self.plan_work(&PlanWork, window, cx);
             return;
         }
-        let (spec, auto, use_worktree, base_ref) = {
+        let (mut spec, auto, use_worktree, base_ref, after) = {
             let works = &mut self.works;
             let Mode::Draft(draft) = &works.mode else {
                 return;
@@ -1802,18 +1978,28 @@ impl Jihwi {
             // 브랜치를 다 읽기 전에 시작하면 저장소가 아닌 폴더일 수 있다.
             let apart = draft.use_worktree
                 && (!draft.branches.is_empty() || worktree::Repo::find(cwd).is_some());
-            (spec, auto, apart, base_ref)
+            let after = After {
+                review: draft.review.clone(),
+                qa: draft.qa.clone(),
+                bot: draft.bot.clone(),
+            };
+            (spec, auto, apart, base_ref, after)
         };
+        let hint = spec.prompt.clone();
+        if let Some(bot) = after.bot.as_ref().and_then(|id| self.worker(id)) {
+            let memory = self.flows.memory(&bot.id);
+            spec.prompt = keeper::job(&bot, &memory, &hint);
+        }
         let mut settings = self.works.settings.clone();
         settings.remember_folder(&spec.cwd);
         self.keep(settings, cx);
         if !use_worktree {
-            self.launch(spec, auto, window, cx);
+            let key = self.launch(spec, auto, window, cx);
+            self.begin_after(key, after, cx);
             return;
         }
         let grounds = self.runs.grounds();
         let source_cwd = spec.cwd.clone();
-        let hint = spec.prompt.clone();
         let fresh = self.works.settings.fresh;
         self.works.warning = Some(match fresh {
             true => "원격의 최신 커밋을 받아 워크트리 만드는 중".into(),
@@ -1837,7 +2023,8 @@ impl Jihwi {
                     Ok((wt_cwd, note)) => {
                         let mut wt_spec = spec;
                         wt_spec.cwd = wt_cwd;
-                        this.launch(wt_spec, auto, window, cx);
+                        let key = this.launch(wt_spec, auto, window, cx);
+                        this.begin_after(key, after, cx);
                         if note.is_some() {
                             this.works.warning = note;
                         }
@@ -1851,6 +2038,22 @@ impl Jihwi {
             .ok();
         })
         .detach();
+    }
+
+    fn begin_after(&mut self, key: Option<usize>, after: After, cx: &mut Context<Self>) {
+        let address = key.and_then(|key| Some(self.works.by_key(key)?.record.address.clone()));
+        let Some(address) = address else {
+            return;
+        };
+        if after.review.is_some() {
+            self.set_review(&address, after.review, cx);
+        }
+        if after.qa.is_some() {
+            self.set_qa(&address, after.qa, cx);
+        }
+        if let Some(bot) = after.bot {
+            self.set_hand(&address, &bot);
+        }
     }
 
     pub(crate) fn launch(
@@ -2065,6 +2268,7 @@ impl Jihwi {
         if let Some(check) = self.checks.remove(&old) {
             self.checks.insert(address.clone(), check);
         }
+        self.move_review(&old, &address);
         if let Some(work) = self.works.remove(key) {
             work.agent.close();
         }
@@ -2144,6 +2348,12 @@ impl Jihwi {
             }
         }
         let address = work.record.address.clone();
+        if address != old {
+            self.move_review(&old, &address);
+        }
+        let Some(work) = self.works.by_key_mut(key) else {
+            return;
+        };
         if address != old
             && let Some(check) = self.checks.remove(&old)
         {
@@ -2155,7 +2365,15 @@ impl Jihwi {
         let handoff = if ended { work.handoff.take() } else { None };
         let stopped = work.interrupted && handoff.is_some();
         let handoff = handoff.filter(|_| !work.interrupted);
-        let relays = ended && !work.interrupted && handoff.is_none();
+        let over = ended || work.record.state == State::Failed;
+        let judged = over && self.session_judged(key, cx);
+        let Some(work) = self.works.by_key_mut(key) else {
+            return;
+        };
+        if judged {
+            self.judged.insert(work.record.address.clone());
+        }
+        let relays = ended && !work.interrupted && handoff.is_none() && !judged;
         let changed = work.record.fact() != before;
         let answered = work
             .seat
@@ -2230,7 +2448,7 @@ impl Jihwi {
             self.seat_left(&seat, reason, false, cx);
         }
         // 글이 흐르는 동안에는 그래프를 다시 계산하지 않는다.
-        if changed || relays {
+        if changed || relays || judged {
             self.refresh(cx);
         }
         cx.notify();
@@ -2259,6 +2477,7 @@ impl Jihwi {
         else {
             return false;
         };
+        self.person_spoke(address);
         let settings = self.works.settings.clone();
         if let Some(work) = self.works.by_key_mut(key) {
             work.send(text, &settings);
@@ -2281,6 +2500,9 @@ impl Jihwi {
             self.drafts.remove(&addr);
         }
         self.record_sent(&text);
+        if let Some(address) = self.selected.clone() {
+            self.person_spoke(&address);
+        }
         if let Some(key) = self.selected_work().map(|w| w.key) {
             let settings = self.works.settings.clone();
             if let Some(work) = self.works.by_key_mut(key) {
@@ -2418,6 +2640,10 @@ impl Jihwi {
         }
         if self.purpose() == Purpose::Proofs {
             self.ask_forget(cx);
+            return;
+        }
+        if self.in_crew() {
+            self.ask_remove_bot(window, cx);
             return;
         }
         if self.is_flow_purpose() {
@@ -2840,6 +3066,12 @@ impl Jihwi {
         }
         if confirm.resume.is_none() {
             self.detail = Detail::Closed;
+            let own = closing.iter().map(|w| w.record.address.clone());
+            let jobs = confirm.jobs.iter().filter_map(|job| match job {
+                Job::End { address, .. } | Job::Delete { address } => Some(address.clone()),
+                Job::CheckResume { .. } => None,
+            });
+            self.end_reviews(&own.chain(jobs).collect::<Vec<_>>());
         }
         self.refresh(cx);
         if confirm.jobs.is_empty() {
@@ -2937,7 +3169,17 @@ impl Jihwi {
             self.works.warning = Some("Jihwi에서 시작했거나 이어받은 세션만 연결할 수 있음".into());
             return;
         };
-        if self.connected_to_selected() {
+        if !self.link(from, to) {
+            return;
+        }
+        self.works.mode = Mode::Browse;
+        self.clear_input(window, cx);
+        self.refresh(cx);
+    }
+
+    /// 이어져 있으면 끊고, 아니면 잇는다. 이을 수 없으면 `false`다.
+    pub(crate) fn link(&mut self, from: usize, to: usize) -> bool {
+        if self.works.links.contains(&(from, to)) {
             self.works.links.retain(|link| *link != (from, to));
         } else if self.works.reaches(to, from) {
             self.works.warning = Some(if from == to {
@@ -2945,13 +3187,11 @@ impl Jihwi {
             } else {
                 "서로 되돌아오는 연결은 끝없이 돌 수 있어 만들지 않음".into()
             });
-            return;
+            return false;
         } else {
             self.works.links.push((from, to));
         }
-        self.works.mode = Mode::Browse;
-        self.clear_input(window, cx);
-        self.refresh(cx);
+        true
     }
 
     pub(crate) fn approve(&mut self, _: &Approve, window: &mut Window, cx: &mut Context<Self>) {
@@ -3298,7 +3538,45 @@ impl Jihwi {
                             }))
                             .when(draft.grant == Grant::Full, |el| el.text_color(attention))
                             .child(format!("권한: {} ⌘⇧P", draft.grant.name())),
-                    ),
+                    )
+                    .when(alone, |el| {
+                        let by = draft.review.as_ref();
+                        let by = by.map_or("안 함".into(), |by| self.reviewer_name(by));
+                        el.child(
+                            chip("draft-chip-review", false)
+                                .debug_selector(|| "draft-chip-review".into())
+                                .aria_label("끝나면 할 리뷰 고르기")
+                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                    this.open_menu(event.position(), Page::Review, cx);
+                                }))
+                                .child(format!("끝나면 리뷰: {by}")),
+                        )
+                        .child(
+                            chip("draft-chip-qa", false)
+                                .debug_selector(|| "draft-chip-qa".into())
+                                .aria_label("끝나면 할 QA 고르기")
+                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                    this.open_menu(event.position(), Page::Qa, cx);
+                                }))
+                                .child(format!("끝나면 QA: {}", self.qa_name(draft.qa.as_ref()))),
+                        )
+                        .child(
+                            chip("draft-chip-bot", false)
+                                .debug_selector(|| "draft-chip-bot".into())
+                                .aria_label("일할 봇 고르기")
+                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                    this.open_menu(event.position(), Page::Worker, cx);
+                                }))
+                                .child(format!(
+                                    "봇: {}",
+                                    draft
+                                        .bot
+                                        .as_ref()
+                                        .and_then(|id| self.worker(id))
+                                        .map_or_else(|| "없음".into(), |b| b.name)
+                                )),
+                        )
+                    }),
             )
             .children(draft.reason.clone().filter(|_| alone).map(|reason| {
                 div()
@@ -3894,6 +4172,7 @@ impl Jihwi {
                     )
                 })
         });
+        let review = self.render_review(node, theme, cx);
         div()
             .size_full()
             .flex()
@@ -3939,7 +4218,9 @@ impl Jihwi {
                             .child(mark(progress, &node.state, self.glow, theme))
                             .child(self.progress_label(node))
                             .child(model)
-                            .child(effort),
+                            .child(effort)
+                            .child(div().flex_1())
+                            .child(self.render_menu_button(theme, cx)),
                     )
                     .children(vital.usage.map(|usage| {
                         small()
@@ -4008,7 +4289,8 @@ impl Jihwi {
                             .child(trouble.advice())
                     }))
                     .children(links)
-                    .children(check),
+                    .children(check)
+                    .children(review),
             )
             .child(
                 div()

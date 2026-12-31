@@ -88,6 +88,16 @@ pub enum Grant {
 impl Grant {
     pub const ALL: [Self; 4] = [Self::Ask, Self::Edits, Self::Commands, Self::Full];
 
+    /// 둘 가운데 좁은 쪽
+    pub fn least(self, other: Self) -> Self {
+        let place = |g: Self| Self::ALL.iter().position(|a| *a == g);
+        if place(self) <= place(other) {
+            self
+        } else {
+            other
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Ask => "모두 묻기",
@@ -211,6 +221,8 @@ pub enum Wants {
     #[default]
     Other,
     Command,
+    /// 읽을 파일. claude는 작업 폴더 밖의 파일만 묻는다.
+    Read(String),
     /// 고칠 파일
     Edit(Vec<String>),
 }
@@ -224,6 +236,12 @@ impl Ask {
         }
         match &self.wants {
             Wants::Other => false,
+            // 캡처한 화면을 볼 때마다 묻지 않도록 임시 폴더까지는 읽게 한다.
+            Wants::Read(file) => {
+                inside(folder, file)
+                    || inside(&std::env::temp_dir(), file)
+                    || inside(Path::new("/tmp"), file)
+            }
             Wants::Command => auto == Auto::Commands || self.only_reads(folder),
             Wants::Edit(files) => !files.is_empty() && files.iter().all(|f| inside(folder, f)),
         }

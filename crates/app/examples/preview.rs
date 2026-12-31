@@ -245,7 +245,7 @@ fn works(
     };
     press(cx, Box::new(OpenSettings))?;
     shot(cx, "settings")?;
-    for (down, file) in [(13, "settings-worktree"), (2, "settings-keep")] {
+    for (down, file) in [(14, "settings-worktree"), (2, "settings-keep")] {
         for _ in 0..down {
             press(cx, Box::new(command::MoveDown))?;
         }
@@ -365,6 +365,41 @@ fn works(
         sink(Update::Idle);
     }
     shot(cx, "answered")?;
+    // 채팅의 `세션 설정` 단추를 누른다.
+    let at = gpui::point(px(1125.0), px(84.0));
+    for down in [true, false] {
+        let (button, modifiers, click_count) = (gpui::MouseButton::Left, Default::default(), 1);
+        let event = match down {
+            true => gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            }),
+            false => gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count,
+            }),
+        };
+        cx.update_window(any, |_, window, cx| window.dispatch_event(event, cx))?;
+    }
+    shot(cx, "menu")?;
+    for _ in 0..4 {
+        press(cx, Box::new(MoveDown))?;
+    }
+    press(cx, Box::new(MoveRight))?;
+    shot(cx, "menu-review")?;
+    press(cx, Box::new(Dismiss))?;
+    for _ in 0..5 {
+        press(cx, Box::new(MoveDown))?;
+    }
+    press(cx, Box::new(MoveRight))?;
+    shot(cx, "menu-qa")?;
+    press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(Dismiss))?;
     press(cx, Box::new(command::PickGrant))?;
     shot(cx, "tune")?;
     press(cx, Box::new(Dismiss))?;
@@ -641,6 +676,23 @@ fn flows(
     window.update(cx, |view, _, cx| {
         view.load_flows(root.join("empty"), None, cx)
     })?;
+    // 봇을 만들고 맡길 세션을 고른다.
+    let mut crew = |keys: &[fn() -> Box<dyn gpui::Action>], file: &str| -> anyhow::Result<()> {
+        for key in keys {
+            cx.update_window(any, |_, window, cx| window.dispatch_action(key(), cx))?;
+            cx.run_until_parked();
+        }
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+        Ok(())
+    };
+    let go: fn() -> Box<dyn gpui::Action> = || Box::new(Open);
+    let next: fn() -> Box<dyn gpui::Action> = || Box::new(MoveDown);
+    crew(&[|| Box::new(command::Crew)], "bots-new")?;
+    crew(&[go, next, next, go, go, next, go], "bots-group")?;
+    crew(&[|| Box::new(command::Dismiss)], "bots")?;
+    crew(&[next; 6], "bots-last")?;
+    crew(&[|| Box::new(command::Dismiss)], "bots-left")?;
     let steps: [(&str, &str); 4] = [
         ("", "flow-new"),
         ("문서 링크 점검", "flow-first"),

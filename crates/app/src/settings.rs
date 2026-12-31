@@ -9,6 +9,7 @@ use gpui::{
 use jihwi_core::{
     budget::BudgetState,
     model::Fact,
+    review::Reviewer,
     routing::{Need, ResourceContext, Route, Rules},
     session::{Choice, Grant, Provider},
     settings::{Settings, WhenFull},
@@ -35,6 +36,7 @@ enum Item {
     Method,
     Grant,
     Apart,
+    Review,
     WhenFull,
     Limit,
     Wide,
@@ -47,13 +49,14 @@ enum Item {
     Hidden,
 }
 
-const ITEMS: [Item; 18] = [
+const ITEMS: [Item; 19] = [
     Item::Model,
     Item::Effort,
     Item::Spare,
     Item::Method,
     Item::Grant,
     Item::Apart,
+    Item::Review,
     Item::WhenFull,
     Item::Limit,
     Item::Wide,
@@ -141,7 +144,7 @@ fn part_of(at: usize) -> usize {
         .unwrap_or(0)
 }
 
-fn switch(on: bool, theme: Theme) -> impl IntoElement {
+pub(crate) fn switch(on: bool, theme: Theme) -> impl IntoElement {
     div()
         .flex_none()
         .w(px(34.0))
@@ -412,6 +415,12 @@ impl Jihwi {
             }
             Item::Spare => settings.spare = !settings.spare,
             Item::Apart => settings.apart = !settings.apart,
+            Item::Review => {
+                settings.review = match settings.review {
+                    Some(_) => None,
+                    None => Some(Reviewer::Auto),
+                }
+            }
             Item::Fresh => settings.fresh = !settings.fresh,
             Item::Awake => settings.awake = !settings.awake,
             Item::GoOn => settings.go_on = !settings.go_on,
@@ -565,6 +574,14 @@ impl Jihwi {
                     }
                     .into(),
                 ),
+                Item::Review => (
+                    "끝나면 리뷰".into(),
+                    match settings.review {
+                        Some(_) => "다른 구독의 모델이 바뀐 파일을 보고, 문제가 있으면 돌려보냄",
+                        None => "작업이나 세션마다 직접 켬",
+                    }
+                    .into(),
+                ),
                 Item::Fresh => (
                     "원격의 최신 커밋에서 시작".into(),
                     match settings.fresh {
@@ -596,6 +613,7 @@ impl Jihwi {
                 Item::Provider(provider) => Some(settings.connected(*provider)),
                 Item::Spare => Some(settings.spare),
                 Item::Apart => Some(settings.apart),
+                Item::Review => Some(settings.review.is_some()),
                 Item::Fresh => Some(settings.fresh),
                 Item::Awake => Some(settings.awake),
                 Item::GoOn => Some(settings.go_on),
@@ -829,6 +847,9 @@ fn note_of(item: Item) -> &'static str {
             "해제하면 Jihwi가 이 구독을 읽거나 쓰지 않습니다. CLI 로그인은 그대로입니다."
         }
         Item::Spare => "기본 모델을 정해 둔 경우에만 씁니다.",
+        Item::Review => {
+            "혼자 하는 새 작업부터 씁니다. 변경 내용이 리뷰하는 구독의 회사에 전달됩니다. 세션을 오른쪽 클릭하면 따로 정할 수 있습니다."
+        }
         Item::Apart => "새 작업마다 ⌘G로 바꿀 수 있습니다.",
         Item::Fresh => {
             "올리지 않은 커밋이 있으면 빠뜨리지 않도록 이 컴퓨터의 커밋에서 시작하고 알려 줍니다."

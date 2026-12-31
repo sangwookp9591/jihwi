@@ -121,6 +121,16 @@ pub struct Jihwi {
     /// 서비스 이름과 아이콘 파일
     pub icons: HashMap<&'static str, PathBuf>,
     pub(crate) checks: HashMap<String, Check>,
+    pub(crate) reviews: HashMap<String, crate::after::Review>,
+    /// 방금 다른 세션을 리뷰한 세션
+    pub(crate) judged: HashSet<String>,
+    /// 오른쪽 클릭으로 연 메뉴
+    pub(crate) menu: Option<crate::menu::Menu>,
+    /// 메뉴에서 고른, 다음 새 작업의 처리 방식
+    pub(crate) method_next: Option<Option<jihwi_core::plan::Pattern>>,
+    /// 다음 새 작업을 할 봇
+    pub(crate) bot_next: Option<String>,
+    pub(crate) crew: crate::crew::Crew,
     /// 앱을 켠 뒤로 응답이 끝난 세션
     pub(crate) answered: HashSet<String>,
     /// 밖에서 시작한 세션마다 마지막으로 본 답
@@ -245,6 +255,12 @@ impl Jihwi {
             settings_file: None,
             stay: None,
             awake: None,
+            reviews: HashMap::new(),
+            judged: HashSet::new(),
+            menu: None,
+            method_next: None,
+            bot_next: None,
+            crew: Default::default(),
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
             notice: Some("세션을 찾는 중".into()),
@@ -335,7 +351,9 @@ impl Jihwi {
 
     /// 사람이 봐야 하는 세션인지
     fn needs_person(&self, node: &graph::Node) -> bool {
-        tone(&node.state) == Tone::Attention || self.troubles.contains_key(&node.address)
+        tone(&node.state) == Tone::Attention
+            || self.troubles.contains_key(&node.address)
+            || self.care_waits(&node.address)
     }
 
     fn breathe(&mut self, elapsed: Duration, cx: &mut Context<Self>) -> bool {
@@ -472,6 +490,7 @@ impl Jihwi {
             || !self.query.is_empty()
             || !self.picked.is_empty()
             || self.aimed
+            || self.menu.is_some()
     }
 
     pub(crate) fn can_toggle_pick(&self) -> bool {
@@ -514,13 +533,14 @@ impl Jihwi {
             | Purpose::Settings
             | Purpose::Tune
             | Purpose::Snooze
+            | Purpose::Menu
             | Purpose::Run
             | Purpose::Runs
             | Purpose::Inbox
             | Purpose::Proofs
             | Purpose::Processes
             | Purpose::Bot => true,
-            Purpose::Flows => false,
+            Purpose::Flows | Purpose::Crew | Purpose::Guide => false,
         }
     }
 
@@ -793,7 +813,7 @@ impl Jihwi {
         )
     }
 
-    fn step(&mut self, step: Step, window: &Window, cx: &mut Context<Self>) {
+    fn step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(current) = self.palette {
             let last = self.entries().len().saturating_sub(1);
             self.palette = Some(match step {
@@ -888,6 +908,27 @@ impl Jihwi {
             }
             return;
         }
+        if self.purpose() == Purpose::Crew {
+            match step {
+                Step::Up => self.step_crew(-1, 0, cx),
+                Step::Down => self.step_crew(1, 0, cx),
+                Step::Left => self.step_crew(0, -1, cx),
+                Step::Right => self.step_crew(0, 1, cx),
+            }
+            return;
+        }
+        if self.purpose() == Purpose::Menu {
+            match step {
+                Step::Up => self.step_menu(-1, cx),
+                Step::Down => self.step_menu(1, cx),
+                Step::Left => {
+                    self.leave_menu();
+                    cx.notify();
+                }
+                Step::Right => self.enter_menu(window, cx),
+            }
+            return;
+        }
         if self.purpose() == Purpose::Snooze {
             match step {
                 Step::Up => self.step_snooze(-1, cx),
@@ -918,6 +959,7 @@ impl Jihwi {
             self.purpose(),
             Purpose::Confirm
                 | Purpose::Check
+                | Purpose::Guide
                 | Purpose::Planning
                 | Purpose::EditStep
                 | Purpose::EditCheck
@@ -959,7 +1001,9 @@ impl Jihwi {
     }
 
     pub(crate) fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.palette {
+        if self.menu.is_some() {
+            self.press_menu_now(window, cx);
+        } else if let Some(index) = self.palette {
             let entry = self.entries().get(index).copied();
             self.palette = None;
             self.clear_input(window, cx);
@@ -987,6 +1031,13 @@ impl Jihwi {
 
     pub(crate) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         self.works.calm();
+        if self.leave_menu() {
+            cx.notify();
+            return;
+        }
+        if self.leave_crew_edit(window, cx) {
+            return;
+        }
         if self.leave_plan(window, cx) {
             return;
         }
@@ -998,7 +1049,7 @@ impl Jihwi {
         }
         // 지우지 않기로 했으면 보던 화면으로 돌아간다.
         if matches!(&self.works.mode, Mode::Confirm(c) if c.act.is_some()) {
-            self.works.mode = Mode::Flows;
+            self.works.mode = self.asked_from();
             self.clear_input(window, cx);
             cx.notify();
             return;
@@ -1080,6 +1131,10 @@ impl Jihwi {
         }
         if self.purpose() == Purpose::Run {
             self.turn_run(cx);
+            return;
+        }
+        if self.purpose() == Purpose::Crew {
+            self.turn_crew(window, cx);
             return;
         }
         if self.purpose() == Purpose::Flows {
@@ -1284,6 +1339,9 @@ impl Jihwi {
         let bottom = self.bottom_height(cx);
         shell
             .child(div().flex_1().min_h_0().flex().map(|el| {
+                if let Some(crew) = self.render_crew(theme, cx) {
+                    return el.child(crew);
+                }
                 match self.render_flows(theme, window, cx) {
                     Some(flows) => el.child(flows),
                     None => el
@@ -1336,6 +1394,7 @@ impl Jihwi {
             self.render_confirm(theme)
                 .map(IntoElement::into_any_element),
             self.render_check(theme).map(IntoElement::into_any_element),
+            self.render_guide(theme).map(IntoElement::into_any_element),
             self.render_tune(theme, cx)
                 .map(IntoElement::into_any_element),
             self.render_snooze(theme, cx)
@@ -1484,10 +1543,17 @@ impl Jihwi {
     }
 
     /// 그 세션에 할 수 있는 일을 모두 보여준다.
-    pub(crate) fn menu_of(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index < self.layout.nodes.len() && self.can_show_commands() {
+    pub(crate) fn menu_of(
+        &mut self,
+        index: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index < self.layout.nodes.len() && self.browsing() {
             self.select(index, window, cx);
-            self.show_commands(&ShowCommands, window, cx);
+            self.aimed = true;
+            self.open_menu(at, crate::menu::Page::Root, cx);
         }
     }
 
@@ -1618,7 +1684,9 @@ impl Jihwi {
             // 오른쪽 클릭은 그 세션에 할 수 있는 일을 모두 보여준다.
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, window, cx| this.menu_of(index, window, cx)),
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.menu_of(index, event.position, window, cx)
+                }),
             )
             .child(self.render_icon(&node.agent, 24.0, theme))
             .child(
@@ -2139,6 +2207,16 @@ impl Jihwi {
                 return hints;
             }
             Purpose::Check => return vec![enter("실행"), close],
+            Purpose::Guide => return vec![enter("저장"), close],
+            Purpose::Crew => {
+                return vec![
+                    arrows("↑↓", "항목"),
+                    arrows("←→", "바꾸기"),
+                    ("tab".into(), "다음 봇", Some(|| Box::new(NextAttention))),
+                    enter("누르기"),
+                    close,
+                ];
+            }
             Purpose::Planning => return vec![close],
             Purpose::EditStep | Purpose::EditCheck => return vec![enter("고치기"), close],
             Purpose::Plan => return self.plan_hints(),
@@ -2183,6 +2261,14 @@ impl Jihwi {
             Purpose::Tune => {
                 let turn = arrows("←→", "바꾸기");
                 return vec![arrows("↑↓", "항목"), turn, enter("적용"), close];
+            }
+            Purpose::Menu => {
+                return vec![
+                    arrows("↑↓", "고르기"),
+                    arrows("←→", "앞, 안쪽"),
+                    enter("선택"),
+                    close,
+                ];
             }
             Purpose::Snooze => {
                 return vec![arrows("↑↓", "때"), enter("미루기"), close];
@@ -2391,6 +2477,7 @@ impl Render for Jihwi {
             .theme
             .unwrap_or_else(|| Theme::for_appearance(window.appearance()));
         self.note_shown(cx);
+        self.settle_menu();
         let placeholder = self.placeholder();
         let show_cursor = self.accepts_text();
         let multiline = matches!(
@@ -2436,6 +2523,7 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::open_proofs))
             .on_action(cx.listener(Self::open_processes))
             .on_action(cx.listener(Self::open_bot))
+            .on_action(cx.listener(Self::open_crew))
             .on_action(cx.listener(Self::open_flows))
             .on_action(cx.listener(Self::export_skill))
             .on_action(cx.listener(Self::undo))
@@ -2456,6 +2544,7 @@ impl Render for Jihwi {
             .text_color(color(theme.text))
             .child(self.render_sidebar(theme, cx))
             .child(self.render_main(theme, window, cx))
+            .children(self.render_menu(theme, window, cx))
     }
 }
 

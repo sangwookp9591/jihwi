@@ -6,7 +6,7 @@ use std::{
 };
 
 use jihwi_core::worktree::{
-    Repo, Swept, create_session_worktree, fetch, latest, list_branches, sweep,
+    Repo, Swept, changes, create_session_worktree, fetch, latest, list_branches, sweep,
 };
 
 struct TempDir(PathBuf);
@@ -276,4 +276,23 @@ fn sweep_removes_only_merged_and_unused() {
         3
     );
     assert_eq!(sweep(&temp.0.join("없음"), &[]), Swept::default());
+}
+
+#[test]
+fn changes_cover_commits_edits_and_new_files_without_touching_the_index() {
+    let temp = TempDir::new("changes");
+    let (a, _) = cloned(&temp);
+    let base = said(&a, &["rev-parse", "HEAD"]);
+    assert_eq!(changes(&a, Some(&base)).unwrap(), "");
+    commit(&a, "committed");
+    fs::write(a.join("one"), "edited").unwrap();
+    fs::write(a.join("fresh"), "new").unwrap();
+    let before = said(&a, &["status", "--porcelain"]);
+    let diff = changes(&a, Some(&base)).unwrap();
+    for name in ["committed", "one", "fresh"] {
+        assert!(diff.contains(&format!("b/{name}")), "{name}: {diff}");
+    }
+    assert!(!changes(&a, None).unwrap().contains("b/committed"));
+    assert_eq!(said(&a, &["status", "--porcelain"]), before);
+    assert!(changes(&temp.0, None).is_err());
 }

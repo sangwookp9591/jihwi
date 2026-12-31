@@ -29,7 +29,7 @@ pub const MAX_ATTEMPTS: u32 = 3;
 /// 토론에서 의견을 내는 횟수. 그 뒤 한 세션이 결론을 쓴다.
 pub const ROUNDS: u32 = 2;
 /// 한 단계를 다른 모델에게 검토시키는 횟수. 그래도 문제가 남으면 사람이 정한다.
-const MAX_REVIEWS: u32 = 2;
+pub const MAX_REVIEWS: u32 = 2;
 const RESULT_LIMIT: usize = 6000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1165,11 +1165,7 @@ impl Run {
         if self.parts[part].reviews >= MAX_REVIEWS || last {
             return self.hold(part, said);
         }
-        // 검토도 틀릴 수 있으므로 반박할 길을 남긴다.
-        let evidence = format!(
-            "다른 모델이 변경을 검토해 찾은 문제입니다. 코드로 확인해서 맞으면 고치고, 틀린 지적이면 고치지 말고 이유를 답하세요.\n{}",
-            list(&verdict.problems)
-        );
+        let evidence = review::send_back(&verdict.problems);
         self.retry_or_fail(part, evidence, false)
     }
 

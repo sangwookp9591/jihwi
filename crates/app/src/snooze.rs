@@ -31,6 +31,12 @@ fn choices(now: &Zoned) -> Vec<(&'static str, Zoned)> {
     .collect()
 }
 
+/// 메뉴에 보일 이름과 시각
+pub(crate) fn times() -> Vec<(&'static str, String)> {
+    let list = choices(&Zoned::now()).into_iter();
+    list.map(|(name, at)| (name, clock(&at))).collect()
+}
+
 fn clock(at: &Zoned) -> String {
     let days = ["월", "화", "수", "목", "금", "토", "일"];
     let day = days[at.weekday().to_monday_zero_offset() as usize];
@@ -74,6 +80,11 @@ impl Jihwi {
         let Mode::Snooze { address, row } = std::mem::take(&mut self.works.mode) else {
             return;
         };
+        self.snooze(address, row, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn snooze(&mut self, address: String, row: usize, cx: &mut Context<Self>) {
         if let Some((_, at)) = choices(&Zoned::now()).get(row) {
             let mut settings = self.works.settings.clone();
             let at = at.timestamp().as_millisecond();

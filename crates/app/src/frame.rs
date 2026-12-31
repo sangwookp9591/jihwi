@@ -7,7 +7,7 @@ use gpui::{
 use jihwi_core::{budget::BudgetState, session::Provider};
 
 use crate::{
-    command::{self, Bot, Dismiss, Flows, Inbox, NewWork, Open, OpenSettings, ShowCommands},
+    command::{self, Bot, Crew, Dismiss, Flows, Inbox, NewWork, Open, OpenSettings, ShowCommands},
     theme::{Theme, Tone, color, tone},
     view::{ActionOf, Detail, Jihwi, mark, one_line},
     work::{Mode, Purpose},
@@ -184,7 +184,7 @@ impl Jihwi {
         }
         let asks: usize = self.works.list.iter().map(|w| w.record.asks.len()).sum();
         let home = self.browsing() && self.detail != Detail::Open && self.palette.is_none();
-        let menu: [(Icon, &'static str, &'static str, bool, Option<ActionOf>); 6] = [
+        let menu: [(Icon, &'static str, &'static str, bool, Option<ActionOf>); 7] = [
             (
                 Icon::New,
                 "새 작업",
@@ -210,7 +210,10 @@ impl Jihwi {
                 matches!(self.works.mode, Mode::Inbox),
                 Some(|| Box::new(Inbox)),
             ),
-            (Icon::Bot, "감독 봇", "cmd-b", self.bot_open(), {
+            (Icon::Bot, "봇", "cmd-shift-b", self.in_crew(), {
+                Some(|| Box::new(Crew))
+            }),
+            (Icon::Eye, "감독 봇", "cmd-b", self.bot_open(), {
                 Some(|| Box::new(Bot))
             }),
         ];
@@ -409,7 +412,12 @@ impl Jihwi {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, window, cx| this.menu_of(index, window, cx)),
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if !this.browsing() {
+                        this.go_home(window, cx);
+                    }
+                    this.menu_of(index, event.position, window, cx)
+                }),
             )
             .child(self.render_icon(&node.agent, 16.0, theme))
             .child(
@@ -499,6 +507,7 @@ impl Jihwi {
         match &self.works.mode {
             Mode::Settings(at) => return ("설정".into(), Some(self.settings_place(*at).into())),
             Mode::Flows => return ("워크플로우".into(), None),
+            Mode::Crew => return ("봇".into(), None),
             Mode::Compose | Mode::Draft(_) => return ("새 작업".into(), None),
             _ => {}
         }

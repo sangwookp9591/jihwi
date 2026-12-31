@@ -145,6 +145,7 @@ impl Driver for Claude {
                     let input = &request["input"];
                     let wants = match name.as_str() {
                         "Bash" => Wants::Command,
+                        "Read" => text(input, "file_path").map_or(Wants::Other, Wants::Read),
                         "Edit" | "Write" | "MultiEdit" => {
                             Wants::Edit(text(input, "file_path").into_iter().collect())
                         }

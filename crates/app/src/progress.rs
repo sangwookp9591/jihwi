@@ -68,6 +68,15 @@ impl Jihwi {
             Some(Phase::Accepted) => return Progress::Answered,
             _ => {}
         }
+        if self.reviewing(&node.address) {
+            return Progress::Checking;
+        }
+        // 봇이 뒤에 본 것은 실패가 아니라 제안이다.
+        if self.care_label(&node.address).is_none()
+            && self.review_label(&node.address).is_some_and(|(_, bad)| bad)
+        {
+            return Progress::Failed;
+        }
         match self.checks.get(&node.address).map(|c| &c.state) {
             Some(CheckState::Running(_)) => Progress::Checking,
             Some(CheckState::Done(outcome)) if outcome.passed() => Progress::Passed,
@@ -106,6 +115,18 @@ impl Jihwi {
         {
             return phase.label().to_owned();
         }
+        let failed = self
+            .checks
+            .get(&node.address)
+            .is_some_and(|c| matches!(&c.state, CheckState::Done(o) if !o.passed()));
+        if !matches!(progress, Progress::Working | Progress::Waiting)
+            && !failed
+            && let Some(label) = self
+                .care_label(&node.address)
+                .or_else(|| Some(self.review_label(&node.address)?.0))
+        {
+            return label;
+        }
         let label = match progress {
             Progress::Working if matches!(node.state.as_str(), "active?" | "canceling") => {
                 state_label(&node.state)
@@ -139,6 +160,7 @@ impl Jihwi {
     /// 상태가 바뀐 세션을 찾아 응답이 끝났음을 남기고, 정해 둔 확인을 다시 실행한다.
     pub(crate) fn note_progress(&mut self, before: &[(String, String)], cx: &mut Context<Self>) {
         let mut again = Vec::new();
+        let mut stirred = Vec::new();
         for placed in &self.layout.nodes {
             let node = &placed.node;
             // 짧은 차례는 관측하는 사이에 시작하고 끝나 상태만 봐서는 알 수 없다.
@@ -157,6 +179,7 @@ impl Jihwi {
             };
             let active = matches!(tone(&node.state), Tone::Active | Tone::Attention);
             if active || missed {
+                stirred.push(node.address.clone());
                 self.answered.remove(&node.address);
                 if let Some(check) = self.checks.get_mut(&node.address) {
                     if let CheckState::Running(stop) = &check.state {
@@ -179,14 +202,37 @@ impl Jihwi {
                 again.push(node.address.clone());
             }
         }
+        for address in stirred {
+            self.drop_review(&address);
+        }
         for address in again {
+            // 다른 세션을 리뷰한 답은 제 일을 끝낸 것이 아니다.
+            if self.judged.remove(&address) {
+                continue;
+            }
+            self.turn_ended(&address);
+            self.hand_ended(&address);
             // 여러 세션의 작업은 답이 끝난 순간 이미 확인을 시작했다.
             let running = |c: &Check| matches!(c.state, CheckState::Running(_));
             if self.checks.get(&address).is_some_and(running) {
                 continue;
             }
-            self.run_check(&address, cx);
+            match self.checks.contains_key(&address) {
+                true => self.run_check(&address, cx),
+                false => self.review_changes(&address, None, cx),
+            }
         }
+        self.ask_sessions(cx);
+    }
+
+    /// 완료 명령을 앱이 돌려 본 결과
+    pub(crate) fn check_fact(&self, address: &str) -> Option<String> {
+        let check = self.checks.get(address)?;
+        Some(match &check.state {
+            CheckState::Done(outcome) => outcome.evidence(&check.command),
+            CheckState::Broken(why) => format!("{}: 실행하지 못함. {why}", check.command),
+            CheckState::Running(_) | CheckState::Stale => return None,
+        })
     }
 
     pub(crate) fn set_check(&mut self, address: &str, command: &str, cwd: PathBuf) {
@@ -228,7 +274,8 @@ impl Jihwi {
                         Err(e) => CheckState::Broken(format!("{e:#}")),
                     };
                     this.keep_proof(&address, &command, &outcome);
-                    this.seat_checked(&address, outcome, cx);
+                    this.seat_checked(&address, outcome.clone(), cx);
+                    this.check_decided(&address, &command, &outcome, cx);
                     cx.notify();
                 }
             })
@@ -267,6 +314,12 @@ impl Jihwi {
     }
 
     pub(crate) fn stop_check(&mut self) -> bool {
+        if let Some(address) = self.selected.clone()
+            && self.reviewing(&address)
+        {
+            self.drop_review(&address);
+            return true;
+        }
         let check = self.selected.as_ref().and_then(|a| self.checks.get(a));
         if let Some(CheckState::Running(stop)) = check.map(|c| &c.state) {
             stop.store(true, Ordering::Release);

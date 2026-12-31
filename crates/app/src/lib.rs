@@ -1,5 +1,7 @@
+mod after;
 mod bot;
 pub mod command;
+mod crew;
 mod flow_edit;
 mod flow_make;
 mod flow_view;
@@ -8,6 +10,7 @@ mod frame;
 pub mod icons;
 pub mod input;
 mod manner;
+mod menu;
 mod notify;
 pub mod plan;
 mod processes;

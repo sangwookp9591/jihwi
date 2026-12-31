@@ -1,0 +1,1258 @@
+//! 사용자가 만든 봇. 맡은 세션의 답을 보고 다음 일을 정하거나, 직접 세션을 띄워 일한다.
+//!
+//! 감독 봇(`bot.rs`)은 전체를 보며 묻는 말에 답하는 창이고 여기와 상관없다.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+};
+
+use anyhow::{Context as _, Result};
+use gpui::{
+    AnyElement, Context, FontWeight, Role, ScrollHandle, SharedString, Window, div, prelude::*, px,
+};
+use jihwi_core::{
+    keeper::{self, Act, MAX_ORDERS, Order, Scene},
+    plan::Assigned,
+    qa,
+    routing::{Duty, Need},
+    run::Proof,
+    session::{Grant, Line, Spec, State},
+    workflow::{Bot, valid_id},
+};
+
+use crate::{
+    after::Care,
+    command::Crew as OpenCrew,
+    flow_edit::Act as Todo,
+    flows::Gone,
+    frame::{COLUMN, card},
+    menu::Page,
+    plan::{turn_effort, turn_model},
+    settings::switch,
+    theme::{Theme, color},
+    view::{Detail, Jihwi, one_line, popup, row},
+    work::{Confirm, Mode},
+};
+
+pub type DecideTask =
+    Arc<dyn Fn(&Assigned, PathBuf, &str, &AtomicBool) -> Result<Order> + Send + Sync>;
+
+pub(crate) fn default_decide() -> DecideTask {
+    Arc::new(keeper::decide)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Want {
+    #[default]
+    Work,
+    Name,
+    Role,
+}
+
+/// 봇 화면에서 보고 있는 자리
+#[derive(Debug, Default)]
+pub(crate) struct Crew {
+    /// 봇 수와 같으면 새 봇을 만드는 화면이다.
+    at: usize,
+    row: usize,
+    want: Want,
+    scroll: ScrollHandle,
+    rows: ScrollHandle,
+    /// 지우기를 묻는 중이면 끝난 뒤 이 화면으로 돌아온다.
+    pub leaving: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Name,
+    Role,
+    Group,
+    Auto,
+    Model,
+    Effort,
+    Grant,
+    Memory,
+    Remove,
+}
+
+const ROWS: [Row; 9] = [
+    Row::Name,
+    Row::Role,
+    Row::Group,
+    Row::Auto,
+    Row::Model,
+    Row::Effort,
+    Row::Grant,
+    Row::Memory,
+    Row::Remove,
+];
+
+/// 봇이 직접 할 일
+struct Job<'a> {
+    text: &'a str,
+    cwd: PathBuf,
+    grant: Grant,
+    /// 결과를 받을 세션
+    back: Option<usize>,
+}
+
+impl Jihwi {
+    pub(crate) fn worker(&self, id: &str) -> Option<Bot> {
+        let known = self.flows.bots.iter().find(|b| b.id == id).cloned();
+        known.or_else(|| {
+            let bots = self.flows.library().ok()?.bots().0;
+            bots.into_iter().find(|b| b.id == id)
+        })
+    }
+
+    pub(crate) fn keeper_of(&self, address: &str) -> Option<Bot> {
+        let folder = self.folder_of(address);
+        let id = self.works.settings.keeper_of(address, folder.as_deref())?;
+        self.worker(id)
+    }
+
+    /// 세션들을 봇에게 맡긴다. 한 세션은 한 봇만 맡는다.
+    pub(crate) fn set_keeper(
+        &mut self,
+        sessions: &[String],
+        bot: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut settings = self.works.settings.clone();
+        for group in settings.groups.values_mut() {
+            group.sessions.retain(|a| !sessions.contains(a));
+        }
+        if let Some(bot) = bot {
+            let group = settings.groups.entry(bot.to_owned()).or_default();
+            group.sessions.extend(sessions.iter().cloned());
+        }
+        for address in sessions {
+            self.drop_review(address);
+        }
+        self.keep(settings, cx);
+    }
+
+    pub(crate) fn turn_folder(&mut self, bot: &str, folder: &str, cx: &mut Context<Self>) {
+        let mut settings = self.works.settings.clone();
+        let had = settings
+            .groups
+            .get(bot)
+            .is_some_and(|g| g.folders.contains(folder));
+        for group in settings.groups.values_mut() {
+            group.folders.remove(folder);
+        }
+        if !had {
+            let group = settings.groups.entry(bot.to_owned()).or_default();
+            group.folders.insert(folder.to_owned());
+        }
+        self.keep(settings, cx);
+    }
+
+    /// 봇이 직접 하는 세션이라고 적는다. `bot`이 비어 있으면 QA하는 세션이다.
+    pub(crate) fn set_hand(&mut self, address: &str, bot: &str) {
+        let mut settings = self.works.settings.clone();
+        settings.hands.insert(address.to_owned(), bot.to_owned());
+        self.store(settings);
+    }
+
+    /// 봇이 직접 한 답에서 기억할 것을 남긴다.
+    pub(crate) fn hand_ended(&mut self, address: &str) {
+        let Some(bot) = self.works.settings.hands.get(address) else {
+            return;
+        };
+        let mut list = self.works.list.iter();
+        let answer = list
+            .find(|w| w.record.address == address)
+            .and_then(|w| last_said(&w.record.lines));
+        let (false, Some(answer)) = (bot.is_empty(), answer) else {
+            return;
+        };
+        let kept = self.flows.library().and_then(|l| l.remember(bot, &answer));
+        if let Err(e) = kept {
+            self.works.warning = Some(format!("봇의 기억을 남기지 못함. {e:#}"));
+        }
+    }
+
+    /// 사람이 말을 걸었으므로 봇이 저절로 시킨 횟수를 새로 센다.
+    pub(crate) fn person_spoke(&mut self, address: &str) {
+        if let Some(review) = self.reviews.get_mut(address) {
+            review.orders = 0;
+        }
+    }
+
+    /// 세션이 답을 마쳤고 확인도 끝났다. 맡은 봇이 있으면 다음 일을 정하게 한다.
+    pub(crate) fn look_after(&mut self, address: &str, cx: &mut Context<Self>) {
+        let settings = &self.works.settings;
+        // 봇이 띄운 세션까지 돌보면 봇끼리 끝없이 일을 만든다.
+        if settings.hands.contains_key(address)
+            || self.works.seat_of(address).is_some()
+            || self.halted(address)
+        {
+            return;
+        }
+        let (Some(bot), Some(cwd)) = (self.keeper_of(address), self.folder_of(address)) else {
+            return;
+        };
+        let mut own = self.works.list.iter();
+        let own = own.find(|w| w.record.address == address);
+        if own.is_some_and(|w| w.record.state != State::Idle) {
+            return;
+        }
+        let lines = own.map(|w| w.record.lines.clone());
+        let by = match self.assigned_to(&bot, Duty::T1Judge) {
+            Ok(by) => by,
+            Err(e) => {
+                let why = format!("{e:#}");
+                let review = self.reviews.entry(address.to_owned()).or_default();
+                review.care = Care::Broken { bot: bot.name, why };
+                cx.notify();
+                return;
+            }
+        };
+        let mut scene = Scene {
+            task: self.task_of(address),
+            checked: self.checked_facts(address),
+            others: self.group_facts(&bot.id, address),
+            ..Scene::default()
+        };
+        let memory = self.flows.memory(&bot.id);
+        let stop = Arc::new(AtomicBool::new(false));
+        let review = self.reviews.entry(address.to_owned()).or_default();
+        review.care = Care::Thinking {
+            bot: bot.name.clone(),
+            stop: stop.clone(),
+        };
+        cx.notify();
+        let (read, decide) = (self.works.read.clone(), self.works.decide.clone());
+        let address = address.to_owned();
+        cx.spawn(async move |this, cx| {
+            let (wanted, asked, mine) = (address.clone(), bot.clone(), stop.clone());
+            let order = cx
+                .background_spawn(async move {
+                    let lines = match lines {
+                        Some(lines) => lines,
+                        None => read(&wanted)?,
+                    };
+                    scene.answer = last_said(&lines).context("답을 읽지 못함")?;
+                    let said = |line: &Line| match line {
+                        Line::You(text) if *text != scene.task => Some(text.clone()),
+                        _ => None,
+                    };
+                    scene.last = lines.iter().rev().find_map(said);
+                    decide(&by, cwd, &keeper::prompt(&asked, &memory, &scene), &stop)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let care = this.reviews.get(&address).map(|r| &r.care);
+                let now =
+                    matches!(care, Some(Care::Thinking { stop, .. }) if Arc::ptr_eq(stop, &mine));
+                if now {
+                    this.ordered(&address, &bot, order, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn assigned_to(&self, bot: &Bot, duty: Duty) -> Result<Assigned> {
+        let choice = match (bot.provider, &bot.model) {
+            (Some(provider), Some(model)) => {
+                let mut choice = self
+                    .usable_models()
+                    .into_iter()
+                    .find(|m| m.provider == provider && m.model == *model)
+                    .with_context(|| format!("{model} 모델을 지금 쓸 수 없음"))?;
+                let effort = bot.effort.clone();
+                let usual = choice.efforts.get(choice.default_effort()).cloned();
+                choice.efforts = effort.or(usual).into_iter().collect();
+                choice
+            }
+            _ => self
+                .choose_by_rule(&Need::from(duty))
+                .context("맡길 수 있는 모델이 없음")?,
+        };
+        Ok(Assigned {
+            provider: choice.provider,
+            effort: choice.efforts.first().cloned(),
+            model: choice.model,
+            reason: String::new(),
+        })
+    }
+
+    /// 세션의 말이 아니라 앱이 직접 확인한 것
+    fn checked_facts(&self, address: &str) -> Vec<String> {
+        let mut facts = Vec::new();
+        if let Some(fact) = self.check_fact(address) {
+            facts.push(fact);
+        }
+        if let Some((label, _)) = self.review_label(address) {
+            facts.push(label);
+        }
+        facts
+    }
+
+    fn group_facts(&self, bot: &str, but: &str) -> Vec<String> {
+        const MOST: usize = 20;
+        let nodes = self.layout.nodes.iter().map(|p| &p.node);
+        nodes
+            .filter(|n| n.address != but && n.agent != "orca-run")
+            .filter(|n| {
+                let folder = n.cwd.as_deref().map(Path::new);
+                self.works.settings.keeper_of(&n.address, folder) == Some(bot)
+            })
+            .take(MOST)
+            .map(|n| format!("{}: {}", one_line(&n.label), self.progress_label(n)))
+            .collect()
+    }
+
+    fn ordered(&mut self, address: &str, bot: &Bot, order: Result<Order>, cx: &mut Context<Self>) {
+        let task = self.node(address).map(|n| one_line(&n.label));
+        let task = task.unwrap_or_else(|| address.to_owned());
+        let order = match order {
+            Ok(order) => order,
+            Err(e) => {
+                let why = format!("{e:#}");
+                let review = self.reviews.entry(address.to_owned()).or_default();
+                review.care = Care::Broken {
+                    bot: bot.name.clone(),
+                    why,
+                };
+                self.call_person(address, format!("{}이 판단하지 못함", bot.name), cx);
+                return;
+            }
+        };
+        let said = format!("{}: {}\n{}", bot.name, act_name(order.act), order.why);
+        let detail = match order.text.trim() {
+            "" => said.clone(),
+            text => format!("{said}\n\n{text}"),
+        };
+        let proof = Proof::now(&task, "", "봇의 판단", order.act != Act::Person, detail);
+        if let Err(e) = self.runs.prove(&proof) {
+            self.works.warning = Some(format!("확인 기록을 남기지 못함. {e:#}"));
+        }
+        self.note(address, &said);
+        let auto = self.works.settings.groups.get(&bot.id);
+        let auto = auto.is_some_and(|g| g.auto);
+        let mut own = self.works.list.iter();
+        let own = own.any(|w| w.record.address == address);
+        let review = self.reviews.entry(address.to_owned()).or_default();
+        let room = review.orders < MAX_ORDERS;
+        let free = auto && own && room;
+        review.care = Care::Said {
+            bot: bot.id.clone(),
+            order: order.clone(),
+            acted: free || order.act == Act::Done,
+        };
+        match order.act {
+            Act::Done => {}
+            Act::Person => {
+                self.call_person(address, format!("{}이 물음: {}", bot.name, order.text), cx);
+            }
+            Act::Tell | Act::Job if free => {
+                review.orders += 1;
+                self.carry_out(address, cx);
+            }
+            Act::Tell | Act::Job => {
+                let why = match auto && own {
+                    true => format!("{}이 {MAX_ORDERS}번 시켜서 멈춤", bot.name),
+                    false => format!("{}의 제안이 있음", bot.name),
+                };
+                self.call_person(address, why, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 봇이 정한 것을 한다. 밖에서 띄운 세션에는 보낼 수 없으므로 `false`를 돌려준다.
+    pub(crate) fn carry_out(&mut self, address: &str, cx: &mut Context<Self>) -> bool {
+        let care = self.reviews.get(address).map(|r| &r.care);
+        let Some(Care::Said { bot, order, .. }) = care else {
+            return true;
+        };
+        let (order, Some(bot)) = (order.clone(), self.worker(bot)) else {
+            self.works.warning = Some("맡은 봇이 지워짐".into());
+            return true;
+        };
+        let mut own = self.works.list.iter();
+        let own = own.find(|w| w.record.address == address);
+        let own = own.map(|w| (w.key, w.record.spec.grant));
+        let done = match (order.act, own) {
+            (Act::Tell, None) => return false,
+            (Act::Tell, Some(_)) => {
+                self.send_back(address, &format!("{}이 시킴", bot.name), &order.text, cx);
+                Ok(())
+            }
+            (Act::Job, own) => {
+                let cwd = self.folder_of(address).unwrap_or_default();
+                // 밖에서 띄운 세션의 권한은 알 수 없으므로 가장 좁게 준다.
+                let grant = own.map_or(Grant::Ask, |(_, grant)| grant.least(bot.grant));
+                let job = Job {
+                    text: &order.text,
+                    cwd,
+                    grant,
+                    back: own.map(|(key, _)| key),
+                };
+                self.start_hand(&bot, job, cx).map(|_| ())
+            }
+            (Act::Done | Act::Person, _) => Ok(()),
+        };
+        match done {
+            Ok(()) => {
+                let care = self.reviews.get_mut(address).map(|r| &mut r.care);
+                if let Some(Care::Said { acted, .. }) = care {
+                    *acted = true;
+                }
+            }
+            Err(e) => {
+                let care = self.reviews.get_mut(address).map(|r| &mut r.care);
+                if let Some(Care::Said { acted, .. }) = care {
+                    *acted = false;
+                }
+                self.call_person(
+                    address,
+                    format!("{}의 일을 시작하지 못함. {e:#}", bot.name),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    fn start_hand(&mut self, bot: &Bot, job: Job, cx: &mut Context<Self>) -> Result<String> {
+        let limit = self.effective_sessions();
+        let list = self.works.list.iter();
+        let busy = list.filter(|w| w.record.working()).count();
+        anyhow::ensure!(
+            busy < limit,
+            "일하는 세션이 {busy}개라 상한({limit}개)에 닿음"
+        );
+        let by = self.assigned_to(bot, Duty::T2Code)?;
+        let spec = Spec {
+            provider: by.provider,
+            model: Some(by.model),
+            effort: by.effort,
+            cwd: job.cwd,
+            resume: None,
+            prompt: keeper::job(bot, &self.flows.memory(&bot.id), job.text),
+            read_only: false,
+            grant: job.grant,
+            wide: self.works.settings.wide,
+        };
+        let (key, address) = self
+            .open_session(spec, false, cx)
+            .context("세션을 띄우지 못함")?;
+        self.set_hand(&address, &bot.id);
+        if let Some(back) = job.back {
+            self.link(key, back);
+        }
+        self.refresh(cx);
+        Ok(address)
+    }
+
+    /// 맡은 봇이 어디까지 봤는지
+    pub(crate) fn care_label(&self, address: &str) -> Option<String> {
+        Some(match &self.reviews.get(address)?.care {
+            Care::Rest => return None,
+            Care::Thinking { bot, .. } => format!("{bot}이 보는 중"),
+            Care::Said {
+                order, acted: true, ..
+            } => act_name(order.act).to_owned(),
+            Care::Said { order, .. } => match order.act {
+                Act::Tell => "다음 지시를 제안함".into(),
+                Act::Job => "새 세션을 제안함".into(),
+                act => act_name(act).to_owned(),
+            },
+            Care::Broken { bot, .. } => format!("{bot}이 판단하지 못함"),
+        })
+    }
+
+    /// 사람이 눌러야 하는 봇의 제안이나 물음이 있는지
+    pub(crate) fn care_waits(&self, address: &str) -> bool {
+        let care = self.reviews.get(address).map(|r| &r.care);
+        matches!(care, Some(Care::Said { acted: false, .. }))
+    }
+
+    pub(crate) fn render_care(
+        &self,
+        address: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let muted = color(theme.muted);
+        let hand = self.works.settings.hands.get(address);
+        if let Some(id) = hand {
+            let who = match id.as_str() {
+                "" => "QA하는 세션".to_owned(),
+                id => self
+                    .worker(id)
+                    .map_or_else(|| "지워진 봇".into(), |b| format!("{}이 직접 함", b.name)),
+            };
+            return Some(
+                div()
+                    .mt(px(6.0))
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(muted)
+                    .child(who)
+                    .into_any_element(),
+            );
+        }
+        let bot = self.keeper_of(address)?;
+        let label = self.care_label(address);
+        let waits = self.care_waits(address);
+        let care = self.reviews.get(address).map(|r| &r.care);
+        let detail = match care {
+            Some(Care::Said { order, .. }) if order.text.trim().is_empty() => {
+                Some(order.why.clone())
+            }
+            Some(Care::Said { order, .. }) => Some(format!("{}\n\n{}", order.why, order.text)),
+            Some(Care::Broken { why, .. }) => Some(why.clone()),
+            _ => None,
+        };
+        let press = match care {
+            Some(Care::Said { order, .. }) if waits => match order.act {
+                Act::Tell => Some("이대로 시키기"),
+                Act::Job => Some("새 세션 띄우기"),
+                _ => None,
+            },
+            _ => None,
+        };
+        let target = address.to_owned();
+        Some(
+            div()
+                .mt(px(6.0))
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(div().flex_none().text_color(muted).child("봇"))
+                        .child(div().truncate().child(bot.name))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(color(if waits {
+                                    theme.attention
+                                } else {
+                                    theme.muted
+                                }))
+                                .child(label.unwrap_or_else(|| "답을 마치면 봄".into())),
+                        )
+                        .children(press.map(|name| {
+                            div()
+                                .id("care-do")
+                                .debug_selector(|| "care-do".into())
+                                .role(Role::Button)
+                                .aria_label(name)
+                                .flex_none()
+                                .cursor_pointer()
+                                .text_color(color(theme.accent))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.accept_order(&target, window, cx);
+                                }))
+                                .child(name)
+                        })),
+                )
+                .children(detail.map(|text| {
+                    div()
+                        .id("care-detail")
+                        .mt(px(4.0))
+                        .p(px(8.0))
+                        .max_h(px(150.0))
+                        .overflow_y_scroll()
+                        .rounded(px(6.0))
+                        .bg(color(theme.background))
+                        .child(text)
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn accept_order(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.person_spoke(address);
+        if self.carry_out(address, cx) {
+            return;
+        }
+        // 이어받을지 사람이 확인한 뒤에 보내도록 글만 적어 둔다.
+        let care = self.reviews.get(address).map(|r| &r.care);
+        if let Some(Care::Said { order, .. }) = care {
+            let text = order.text.clone();
+            self.type_text(&text, window, cx);
+        }
+    }
+
+    // 봇 화면
+
+    pub(crate) fn can_open_crew(&self) -> bool {
+        (self.browsing() || self.in_crew()) && self.flows.library().is_ok()
+    }
+
+    pub(crate) fn in_crew(&self) -> bool {
+        matches!(self.works.mode, Mode::Crew)
+    }
+
+    pub(crate) fn open_crew(&mut self, _: &OpenCrew, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_crew() {
+            return;
+        }
+        if self.in_crew() {
+            self.works.mode = Mode::Browse;
+        } else {
+            self.palette = None;
+            self.detail = Detail::Closed;
+            self.reload_flows();
+            self.works.mode = Mode::Crew;
+            self.crew = Crew {
+                at: self.crew.at.min(self.flows.bots.len()),
+                ..Crew::default()
+            };
+        }
+        self.clear_input(window, cx);
+        cx.notify();
+    }
+
+    fn shown_bot(&self) -> Option<&Bot> {
+        self.flows.bots.get(self.crew.at)
+    }
+
+    pub(crate) fn crew_bot(&self) -> Option<String> {
+        self.shown_bot().map(|b| b.id.clone())
+    }
+
+    pub(crate) fn turn_crew(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_crew((self.crew.at + 1) % (self.flows.bots.len() + 1), window, cx);
+    }
+
+    pub(crate) fn new_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_crew(self.flows.bots.len(), window, cx);
+    }
+
+    fn show_crew(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.crew = Crew {
+            at,
+            ..Crew::default()
+        };
+        self.clear_input(window, cx);
+        cx.notify();
+    }
+
+    /// 이름이나 역할을 적던 중이면 그것만 그만둔다.
+    pub(crate) fn leave_crew_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.in_crew() || self.crew.want == Want::Work {
+            return false;
+        }
+        self.crew.want = Want::Work;
+        self.clear_input(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn step_crew(&mut self, down: isize, right: isize, cx: &mut Context<Self>) {
+        let count = match self.shown_bot() {
+            Some(_) => ROWS.len(),
+            None => keeper::templates().len(),
+        };
+        self.crew.row = self.crew.row.saturating_add_signed(down).min(count - 1);
+        if right != 0 && self.shown_bot().is_some() {
+            self.turn_row(ROWS[self.crew.row], right, cx);
+        }
+        // 카드 안의 줄이라 바깥 스크롤을 직접 맞춘다.
+        let seen = self.crew.scroll.bounds();
+        if let Some(row) = self.crew.rows.bounds_for_item(self.crew.row) {
+            let mut offset = self.crew.scroll.offset();
+            offset.y -= (row.bottom() - seen.bottom()).max(px(0.0));
+            offset.y += (seen.top() - row.top()).max(px(0.0));
+            self.crew.scroll.set_offset(offset);
+        }
+        cx.notify();
+    }
+
+    fn change_bot(&mut self, edit: impl FnOnce(&mut Bot)) {
+        let Some(mut bot) = self.shown_bot().cloned() else {
+            return;
+        };
+        edit(&mut bot);
+        let saved = self.flows.library().and_then(|l| l.save_bot(&bot));
+        if let Err(e) = saved {
+            self.works.warning = Some(format!("봇을 저장하지 못함. {e:#}"));
+        }
+        self.reload_flows();
+    }
+
+    fn turn_row(&mut self, row: Row, by: isize, cx: &mut Context<Self>) {
+        let models = self.usable_models();
+        let Some(bot) = self.shown_bot().cloned() else {
+            return;
+        };
+        let now = bot
+            .provider
+            .zip(bot.model.clone())
+            .map(|(provider, model)| Assigned {
+                provider,
+                model,
+                effort: bot.effort.clone(),
+                reason: String::new(),
+            });
+        let set = |bot: &mut Bot, now: Option<Assigned>| {
+            bot.provider = now.as_ref().map(|n| n.provider);
+            bot.effort = now.as_ref().and_then(|n| n.effort.clone());
+            bot.model = now.map(|n| n.model);
+        };
+        match row {
+            Row::Model => {
+                let at = now.as_ref().and_then(|n| {
+                    let mut all = models.iter();
+                    all.position(|m| m.provider == n.provider && m.model == n.model)
+                });
+                // 끝을 지나면 다시 자동으로 돌아간다.
+                let next = match (at, by) {
+                    (None, 1..) => turn_model(None, &models, 1),
+                    (None, _) => models.last().and_then(|_| {
+                        let first = turn_model(None, &models, 1);
+                        turn_model(first.as_ref(), &models, -1)
+                    }),
+                    (Some(at), 1..) if at + 1 == models.len() => None,
+                    (Some(0), ..=0) => None,
+                    _ => turn_model(now.as_ref(), &models, by),
+                };
+                self.change_bot(|bot| set(bot, next));
+            }
+            Row::Effort => {
+                let Some(mut now) = now else {
+                    self.works.warning = Some("모델을 정해야 effort를 바꿀 수 있음".into());
+                    return;
+                };
+                turn_effort(&mut now, &models);
+                self.change_bot(|bot| set(bot, Some(now)));
+            }
+            Row::Grant => {
+                let count = Grant::ALL.len() as isize;
+                let at = Grant::ALL.iter().position(|g| *g == bot.grant);
+                let next = (at.unwrap_or(0) as isize + by).rem_euclid(count);
+                self.change_bot(|bot| bot.grant = Grant::ALL[next as usize]);
+            }
+            Row::Auto => {
+                let mut settings = self.works.settings.clone();
+                let group = settings.groups.entry(bot.id).or_default();
+                group.auto = !group.auto;
+                self.keep(settings, cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn submit_crew(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot) = self.shown_bot().cloned() else {
+            self.make_bot(self.crew.row, window, cx);
+            return;
+        };
+        match self.crew.want {
+            Want::Name if text.is_empty() => {
+                self.works.warning = Some("이름을 적으세요".into());
+                return;
+            }
+            Want::Name => self.change_bot(|bot| bot.name = one_line(text)),
+            Want::Role => self.change_bot(|bot| bot.role = text.to_owned()),
+            Want::Work if text.is_empty() => {
+                self.press_row(ROWS[self.crew.row], window, cx);
+                return;
+            }
+            Want::Work => {
+                self.bot_next = Some(bot.id);
+                self.draft(text.to_owned(), window, cx);
+                return;
+            }
+        }
+        self.crew.want = Want::Work;
+        self.clear_input(window, cx);
+        cx.notify();
+    }
+
+    fn make_bot(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((mut bot, _)) = keeper::templates().into_iter().nth(at) else {
+            return;
+        };
+        let taken =
+            |text: &str, of: fn(&Bot) -> &str| self.flows.bots.iter().any(|b| of(b) == text);
+        let (id, name) = (bot.id.clone(), bot.name.clone());
+        let mut number = 2;
+        while taken(&bot.id, |b| &b.id) || taken(&bot.name, |b| &b.name) {
+            bot.id = format!("{id}-{number}");
+            bot.name = format!("{name} {number}");
+            number += 1;
+        }
+        debug_assert!(valid_id(&bot.id));
+        let blank = bot.role.is_empty();
+        if let Err(e) = self.flows.library().and_then(|l| l.save_bot(&bot)) {
+            self.works.warning = Some(format!("봇을 만들지 못함. {e:#}"));
+            cx.notify();
+            return;
+        }
+        self.reload_flows();
+        let at = self.flows.bots.iter().position(|b| b.id == bot.id);
+        self.show_crew(at.unwrap_or(0), window, cx);
+        if blank {
+            self.press_row(Row::Name, window, cx);
+        }
+    }
+
+    fn press_row(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot) = self.shown_bot().cloned() else {
+            return;
+        };
+        self.crew.row = ROWS.iter().position(|r| *r == row).unwrap_or(0);
+        self.crew.want = Want::Work;
+        match row {
+            Row::Name => {
+                self.crew.want = Want::Name;
+                self.type_text(&bot.name, window, cx);
+            }
+            Row::Role => {
+                self.crew.want = Want::Role;
+                self.type_text(&bot.role, window, cx);
+            }
+            Row::Group => {
+                let at = window.viewport_size();
+                let at = gpui::point(at.width * 0.5, at.height * 0.3);
+                self.open_menu(at, Page::Group, cx);
+            }
+            Row::Auto | Row::Model | Row::Effort | Row::Grant => self.turn_row(row, 1, cx),
+            Row::Memory => {
+                let forgot = self.flows.library().and_then(|l| l.forget_memory(&bot.id));
+                self.works.warning = Some(match forgot {
+                    Ok(()) => format!("{}의 기억을 지움", bot.name),
+                    Err(e) => format!("기억을 지우지 못함. {e:#}"),
+                });
+            }
+            Row::Remove => self.ask_remove_bot(window, cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ask_remove_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot) = self.shown_bot().cloned() else {
+            return;
+        };
+        let used = self.flows.list.iter();
+        let used: Vec<&str> = used
+            .filter(|f| f.steps.iter().any(|n| n.bot.as_ref() == Some(&bot.id)))
+            .map(|f| f.name.as_str())
+            .collect();
+        if !used.is_empty() {
+            self.works.warning = Some(format!("이 봇을 쓰는 워크플로우: {}", used.join(", ")));
+            cx.notify();
+            return;
+        }
+        self.crew.leaving = true;
+        self.works.mode = Mode::Confirm(Confirm {
+            title: format!("봇 지우기: {}", bot.name),
+            detail: vec![
+                "역할, 기억, 맡은 세션 목록을 지웁니다. 세션은 그대로 둡니다.".into(),
+                "되돌릴 수 없습니다.".into(),
+            ],
+            word: Some("삭제"),
+            act: Some(Todo::Remove(Gone::Bot(bot.id))),
+            ..Confirm::default()
+        });
+        self.clear_input(window, cx);
+        cx.notify();
+    }
+
+    /// 지우기를 묻기 전에 보던 화면
+    pub(crate) fn asked_from(&mut self) -> Mode {
+        match std::mem::take(&mut self.crew.leaving) {
+            true => Mode::Crew,
+            false => Mode::Flows,
+        }
+    }
+
+    /// 지운 봇이 맡았던 것을 치운다.
+    pub(crate) fn dismiss_bot(&mut self, id: &str) {
+        let mut settings = self.works.settings.clone();
+        settings.groups.remove(id);
+        settings.hands.retain(|_, bot| bot != id);
+        self.store(settings);
+        self.crew.at = 0;
+        self.crew.row = 0;
+    }
+
+    pub(crate) fn crew_placeholder(&self) -> String {
+        match (self.shown_bot(), self.crew.want) {
+            (None, _) => "만들 봇을 고르세요".into(),
+            (Some(_), Want::Name) => "봇 이름을 적고 ↩".into(),
+            (Some(_), Want::Role) => "무엇을 보고 어떻게 할지 적고 ↩".into(),
+            (Some(bot), Want::Work) => format!("{}에게 직접 시킬 일을 적고 ↩", bot.name),
+        }
+    }
+
+    pub(crate) fn crew_takes_text(&self) -> bool {
+        self.shown_bot().is_some()
+    }
+
+    pub(crate) fn render_crew(
+        &self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if !self.in_crew() {
+            return None;
+        }
+        let muted = color(theme.muted);
+        let count = self.flows.bots.len();
+        let names = self.flows.bots.iter().map(|b| b.name.clone());
+        let body = match self.shown_bot() {
+            Some(bot) => self.render_bot_rows(bot, theme, cx),
+            None => self.render_templates(theme, cx),
+        };
+        let tabs = names
+            .chain(["＋ 새 봇".into()])
+            .enumerate()
+            .map(|(i, name)| {
+                let label = SharedString::from(name.clone());
+                div()
+                    .id(("crew-tab", i))
+                    .debug_selector(move || match i == count {
+                        true => "crew-new".into(),
+                        false => format!("crew-{name}"),
+                    })
+                    .role(Role::Tab)
+                    .aria_label(label.clone())
+                    .flex_none()
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(i == self.crew.at, |el| {
+                        el.bg(color(theme.selection))
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(i != self.crew.at, |el| el.text_color(muted))
+                    .hover(|el| el.bg(color(theme.selection)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.show_crew(i, window, cx)))
+                    .child(label)
+            });
+        Some(
+            div()
+                .id("crew")
+                .track_scroll(&self.crew.scroll)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .px(px(32.0))
+                .py(px(28.0))
+                .text_size(px(13.0))
+                .line_height(px(19.0))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(COLUMN))
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(18.0))
+                                .line_height(px(26.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("봇"),
+                        )
+                        .child(
+                            div()
+                                .mt(px(2.0))
+                                .text_color(muted)
+                                .child("세션을 맡겨 돌보게 하거나, 일을 직접 시킵니다."),
+                        )
+                        .child(
+                            div()
+                                .mt(px(16.0))
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .children(tabs),
+                        )
+                        .child(
+                            card(theme)
+                                .id("crew-rows")
+                                .track_scroll(&self.crew.rows)
+                                .mt(px(10.0))
+                                .overflow_hidden()
+                                .children(body),
+                        )
+                        .children(self.works.warning.clone().map(|text| {
+                            div()
+                                .mt(px(12.0))
+                                .text_color(color(theme.attention))
+                                .child(text)
+                        })),
+                ),
+        )
+    }
+
+    fn render_templates(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let templates = keeper::templates().into_iter().enumerate();
+        templates
+            .map(|(i, (bot, about))| {
+                line(i, self.crew.row == i, bot.name.clone(), theme)
+                    .debug_selector(move || format!("template-{i}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.make_bot(i, window, cx);
+                    }))
+                    .child(words(bot.name, about.to_owned(), theme))
+                    .child(div().text_color(color(theme.muted)).child("만들기"))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn render_bot_rows(&self, bot: &Bot, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let muted = color(theme.muted);
+        let group = self.works.settings.groups.get(&bot.id).cloned();
+        let group = group.unwrap_or_default();
+        let memory = self.flows.memory(&bot.id);
+        let facts = memory.lines().count();
+        let rows = ROWS.iter().enumerate().map(|(i, row)| {
+            let row = *row;
+            let (name, about, value) = match row {
+                Row::Name => ("이름", bot.name.clone(), "고치기".to_owned()),
+                Row::Role => (
+                    "역할",
+                    match bot.role.trim() {
+                        "" => "아직 적지 않음. 무엇을 보고 어떻게 할지 적으세요.".into(),
+                        role => role.to_owned(),
+                    },
+                    "고치기".into(),
+                ),
+                Row::Group => (
+                    "맡은 세션",
+                    self.group_text(&group),
+                    "고르기".into(),
+                ),
+                Row::Auto => (
+                    "묻지 않고 시키기",
+                    match group.auto {
+                        true => format!(
+                            "다음 지시를 보내고 새 세션을 띄웁니다. 사람이 말을 걸기 전까지 세션마다 {MAX_ORDERS}번까지입니다."
+                        ),
+                        false => "제안만 하고, 사람이 눌러야 보냅니다.".into(),
+                    },
+                    String::new(),
+                ),
+                Row::Model => (
+                    "모델",
+                    "자동이면 할 일과 남은 사용량을 보고 고릅니다.".into(),
+                    bot.model.clone().unwrap_or("자동".into()),
+                ),
+                Row::Effort => (
+                    "effort",
+                    "모델을 정하면 바꿀 수 있습니다.".into(),
+                    bot.effort.clone().unwrap_or("자동".into()),
+                ),
+                Row::Grant => (
+                    "직접 일할 때의 권한",
+                    format!(
+                        "{}. 세션을 돌보다 띄운 세션은 그 세션의 권한을 넘지 않습니다.",
+                        bot.grant.about()
+                    ),
+                    bot.grant.name().into(),
+                ),
+                Row::Memory => (
+                    "기억",
+                    match facts {
+                        0 => "직접 한 일에서 다음에도 쓸 사실을 남깁니다.".into(),
+                        _ => memory.trim().to_owned(),
+                    },
+                    match facts {
+                        0 => "없음".into(),
+                        count => format!("{count}개 지우기"),
+                    },
+                ),
+                Row::Remove => (
+                    "봇 지우기",
+                    "맡은 세션은 그대로 둡니다.".into(),
+                    "지우기".into(),
+                ),
+            };
+            let turns = matches!(row, Row::Model | Row::Effort | Row::Grant);
+            let step = |sign: &'static str, label: &'static str, by: isize| {
+                div()
+                    .id((sign, i))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .text_color(muted)
+                    .hover(|el| el.bg(color(theme.selection)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.crew.row = i;
+                        this.turn_row(row, by, cx);
+                        cx.notify();
+                    }))
+                    .child(sign)
+            };
+            let control = match row {
+                Row::Auto => switch(group.auto, theme).into_any_element(),
+                _ if turns => div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(30.0))
+                    .px(px(3.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(color(theme.border))
+                    .bg(color(theme.background))
+                    .child(step("‹", "이전 값", -1))
+                    .child(
+                        div()
+                            .min_w(px(60.0))
+                            .px(px(4.0))
+                            .text_center()
+                            .when(row == Row::Grant && bot.grant == Grant::Full, |el| {
+                                el.text_color(color(theme.attention))
+                            })
+                            .child(value.clone()),
+                    )
+                    .child(step("›", "다음 값", 1))
+                    .into_any_element(),
+                _ => div()
+                    .flex_none()
+                    .text_color(muted)
+                    .child(value.clone())
+                    .into_any_element(),
+            };
+            line(i, self.crew.row == i, format!("{name} {value}"), theme)
+                .debug_selector(move || format!("bot-{name}"))
+                .on_click(cx.listener(move |this, _, window, cx| this.press_row(row, window, cx)))
+                .child(words(name.to_owned(), about, theme))
+                .child(control)
+                .into_any_element()
+        });
+        rows.collect()
+    }
+
+    fn group_text(&self, group: &keeper::Group) -> String {
+        if group.is_empty() {
+            return "없음. 답을 마칠 때마다 이 봇이 볼 세션이나 폴더를 고르세요.".into();
+        }
+        let folders = group.folders.iter().map(|f| {
+            let name = f.rsplit('/').next().unwrap_or(f);
+            format!("{name} 폴더의 모든 세션")
+        });
+        let sessions = group.sessions.iter().map(|a| match self.node(a) {
+            Some(node) => one_line(&node.label),
+            None => "지금 없는 세션".into(),
+        });
+        folders.chain(sessions).collect::<Vec<_>>().join(", ")
+    }
+
+    // QA 안내
+
+    pub(crate) fn open_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let address = self.selected_node().map(|n| n.address.clone());
+        let Some(folder) = address.and_then(|a| self.folder_of(&a)) else {
+            return;
+        };
+        let key = qa::folder_key(&folder);
+        let old = self.works.settings.qa_guides.get(&key).cloned();
+        self.works.mode = Mode::Guide(key);
+        self.type_text(&old.unwrap_or_default(), window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn finish_guide(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Mode::Guide(key) = std::mem::take(&mut self.works.mode) else {
+            return;
+        };
+        let mut settings = self.works.settings.clone();
+        match text.is_empty() {
+            true => drop(settings.qa_guides.remove(&key)),
+            false => drop(settings.qa_guides.insert(key, text.to_owned())),
+        }
+        self.keep(settings, cx);
+        self.clear_input(window, cx);
+    }
+
+    pub(crate) fn render_guide(&self, theme: Theme) -> Option<impl IntoElement + use<>> {
+        let Mode::Guide(folder) = &self.works.mode else {
+            return None;
+        };
+        let line = |text: String| {
+            div()
+                .px(px(10.0))
+                .py(px(3.0))
+                .line_height(px(20.0))
+                .text_color(color(theme.muted))
+                .child(text)
+        };
+        Some(
+            popup("guide", "QA 안내", 520.0, theme)
+                .role(Role::Dialog)
+                .child(
+                    row(theme, false)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("QA하는 쪽에 알려 줄 것"),
+                )
+                .child(line(
+                    "실행 방법, 열 주소, 꼭 볼 화면을 적으세요. 이 폴더의 QA마다 함께 보냅니다. 비밀번호는 적지 마세요.".into(),
+                ))
+                .child(line(folder.clone())),
+        )
+    }
+}
+
+fn last_said(lines: &[Line]) -> Option<String> {
+    lines.iter().rev().find_map(|line| match line {
+        Line::Agent(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+fn act_name(act: Act) -> &'static str {
+    match act {
+        Act::Done => "끝났다고 봄",
+        Act::Tell => "이어서 시킴",
+        Act::Job => "새 세션에 맡김",
+        Act::Person => "사람에게 물음",
+    }
+}
+
+fn line(at: usize, on: bool, label: String, theme: Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(("crew-row", at))
+        .role(Role::Button)
+        .aria_label(SharedString::from(label))
+        .flex()
+        .items_center()
+        .gap(px(14.0))
+        .px(px(18.0))
+        .py(px(12.0))
+        .cursor_pointer()
+        .when(at > 0, |el| {
+            el.border_t_1().border_color(color(theme.border))
+        })
+        .when(on, |el| el.bg(color(theme.selection).opacity(0.55)))
+        .hover(|el| el.bg(color(theme.selection)))
+}
+
+fn words(name: String, about: String, theme: Theme) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(div().font_weight(FontWeight::MEDIUM).child(name))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .line_height(px(17.0))
+                .text_color(color(theme.muted))
+                .child(about),
+        )
+}

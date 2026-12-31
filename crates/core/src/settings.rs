@@ -9,8 +9,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    keeper,
     model::Fact,
     plan::Pattern,
+    qa,
+    review::{Reviewer, Rule},
     session::{Grant, Provider},
 };
 
@@ -57,6 +60,18 @@ pub struct Settings {
     pub awake: bool,
     /// 하던 중에 끊긴 세션을 다시 켤 때 저절로 이을지
     pub go_on: bool,
+    /// 새 작업이 끝나면 할 리뷰
+    pub review: Option<Reviewer>,
+    /// 세션마다 정한 리뷰. 앱을 꺼도 남는다.
+    pub reviews: BTreeMap<String, Rule>,
+    /// 세션마다 정한 QA
+    pub qas: BTreeMap<String, qa::Plan>,
+    /// 폴더마다 적어 둔 QA 안내. 실행 방법과 볼 주소다.
+    pub qa_guides: BTreeMap<String, String>,
+    /// 봇이 맡은 세션들. 봇의 ID로 찾는다.
+    pub groups: BTreeMap<String, keeper::Group>,
+    /// 봇이 직접 하는 세션과 그 봇의 ID
+    pub hands: BTreeMap<String, String>,
     /// 폴더별 기본 완료 확인 명령
     pub folder_checks: BTreeMap<String, String>,
     /// 최근 작업에 사용한 폴더. 앞일수록 최근이다.
@@ -82,6 +97,12 @@ impl Default for Settings {
             fresh: false,
             awake: false,
             go_on: false,
+            review: None,
+            reviews: BTreeMap::new(),
+            qas: BTreeMap::new(),
+            qa_guides: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            hands: BTreeMap::new(),
             folder_checks: BTreeMap::new(),
             recent_folders: Vec::new(),
         }
@@ -89,10 +110,55 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// 세션마다 정한 것을 새 주소로 옮긴다. 옮긴 것이 있는지
+    pub fn move_session(&mut self, old: &str, new: &str) -> bool {
+        fn turn<T>(map: &mut BTreeMap<String, T>, old: &str, new: &str) -> bool {
+            let found = map.remove(old);
+            found.map(|v| map.insert(new.to_owned(), v)).is_some()
+        }
+        let mut moved = turn(&mut self.reviews, old, new);
+        moved |= turn(&mut self.qas, old, new);
+        moved |= turn(&mut self.hands, old, new);
+        for group in self.groups.values_mut() {
+            if group.sessions.remove(old) {
+                group.sessions.insert(new.to_owned());
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// 끝난 세션에 정한 것을 치운다.
+    pub fn drop_sessions(&mut self, gone: impl Fn(&str) -> bool) {
+        self.reviews.retain(|address, _| !gone(address));
+        self.qas.retain(|address, _| !gone(address));
+        self.hands.retain(|address, _| !gone(address));
+        for group in self.groups.values_mut() {
+            group.sessions.retain(|address| !gone(address));
+        }
+    }
+
+    /// 세션을 맡은 봇. 세션을 직접 고른 봇이 폴더로 맡은 봇보다 먼저다.
+    pub fn keeper_of(&self, address: &str, folder: Option<&Path>) -> Option<&str> {
+        let own = |g: &keeper::Group| g.sessions.contains(address);
+        let near = |g: &keeper::Group| folder.is_some_and(|f| g.covers_folder(f));
+        let find = |fits: &dyn Fn(&keeper::Group) -> bool| {
+            let mut groups = self.groups.iter();
+            groups.find(|(_, g)| fits(g)).map(|(id, _)| id.as_str())
+        };
+        find(&own).or_else(|| find(&near))
+    }
+
     /// 파일이 없으면 기본값이다.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("설정 파일을 해석할 수 없음"),
+            Ok(bytes) => {
+                let mut settings: Self =
+                    serde_json::from_slice(&bytes).context("설정 파일을 해석할 수 없음")?;
+                // 주소를 받기 전에 꺼진 세션의 임시 주소는 다음에 다른 세션이 쓴다.
+                settings.drop_sessions(|address| address.starts_with("new:"));
+                Ok(settings)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).context("설정 파일을 읽을 수 없음"),
         }

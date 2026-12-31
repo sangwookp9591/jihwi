@@ -255,6 +255,57 @@ pub fn latest(cwd: &Path, base_ref: &str) -> (String, Option<String>) {
     }
 }
 
+/// `base` 뒤의 커밋, 커밋하지 않은 변경, 새 파일을 모두 담은 변경. 사용자의 인덱스는 건드리지 않는다.
+pub fn changes(cwd: &Path, base: Option<&str>) -> Result<String> {
+    let repo = Repo::find(cwd).context("git 저장소가 아니라 변경을 읽지 못함")?;
+    // 그사이 다른 브랜치로 옮겼으면 갈라진 곳부터 본다.
+    let start = base.and_then(|b| ask(&repo.top, &["merge-base", b, "HEAD"]).ok());
+    let start = start.unwrap_or_else(|| repo.base.clone());
+    let index = PathBuf::from(ask(&repo.top, &["rev-parse", "--git-path", "index"])?);
+    let mine = std::env::temp_dir().join(format!(
+        "jihwi-index-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    let index = repo.top.join(index);
+    if index.exists() {
+        std::fs::copy(&index, &mine).context("git 인덱스를 읽지 못함")?;
+    }
+    let run = |args: &[&str]| -> Result<String> {
+        let output = Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_INDEX_FILE", &mine)
+            .arg("-C")
+            .arg(&repo.top)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "git {}: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let diff = run(&["add", "-A"]).and_then(|_| {
+        run(&[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--find-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &start,
+        ])
+    });
+    std::fs::remove_file(&mine).ok();
+    diff
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Swept {
     pub removed: usize,

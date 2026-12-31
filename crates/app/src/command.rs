@@ -51,6 +51,7 @@ commands! {
     Undo "cmd-z" "되돌리기" Jihwi::can_undo;
     Agents "cmd-shift-s" "CLI에서 고치게 연결/해제" Jihwi::can_wire;
     Bot "cmd-b" "감독 봇" Jihwi::can_open_bot;
+    Crew "cmd-shift-b" "봇 만들기와 관리" Jihwi::can_open_crew;
     Interrupt "cmd-." "하던 일 멈추기" Jihwi::can_interrupt;
     Verify "cmd-t" "완료 확인" Jihwi::can_verify;
     Connect "cmd-l" "결과를 넘길 세션 연결/해제" Jihwi::can_connect;

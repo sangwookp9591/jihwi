@@ -1708,7 +1708,10 @@ impl Jihwi {
             }
             Gone::Bot(id) => library.remove_bot(id),
         });
-        self.works.mode = Mode::Flows;
+        if let (Gone::Bot(id), Ok(())) = (gone, &removed) {
+            self.dismiss_bot(id);
+        }
+        self.works.mode = self.asked_from();
         self.flows.spot = None;
         self.works.warning = Some(match removed {
             Ok(()) => "지움".into(),

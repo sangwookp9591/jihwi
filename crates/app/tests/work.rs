@@ -17,8 +17,10 @@ use jihwi_core::{
     control::Job,
     hook::Delivery,
     host::{Found, Kept},
+    keeper::{self, Order},
     model::{Certainty, Fact, LinkKind},
     plan::{Kind, Pattern, Piece, Plan},
+    qa::Tool,
     review::Verdict,
     routing::Duty,
     run::{Phase, Run},
@@ -122,7 +124,12 @@ impl App {
                     anyhow::ensure!(!log.fail, "실패함");
                     Ok(())
                 }),
-                Arc::new(|address| Ok(vec![Line::You(format!("{address}의 지난 질문"))])),
+                Arc::new(|address| {
+                    Ok(vec![
+                        Line::You(format!("{address}의 지난 질문")),
+                        Line::Agent("지난 답".into()),
+                    ])
+                }),
                 Arc::new(move |command, _, _| {
                     let mut log = checks.lock().unwrap();
                     log.checks.push(command.into());
@@ -502,6 +509,8 @@ async fn mouse_reaches_every_command(cx: &mut TestAppContext) {
     app.cx
         .simulate_mouse_down(node, MouseButton::Right, Modifiers::default());
     app.cx.run_until_parked();
+    assert_eq!(app.purpose(), Purpose::Menu);
+    app.click("menu-모든 명령");
     assert_eq!(app.purpose(), Purpose::Command);
     app.text("세션 끝내기");
     app.click("command-cmd-e");
@@ -563,14 +572,18 @@ async fn external_session_shows_its_past_and_keeps_it(cx: &mut TestAppContext) {
     });
     app.keys("down enter");
     assert_eq!(app.selected(), "claude:solo");
-    let past = Line::You("claude:solo의 지난 질문".into());
-    assert_eq!(app.chat(), std::slice::from_ref(&past));
+    let past = [
+        Line::You("claude:solo의 지난 질문".into()),
+        Line::Agent("지난 답".into()),
+    ];
+    assert_eq!(app.chat(), past);
     app.text("이어서");
     app.keys("enter");
     if app.purpose() == Purpose::Confirm {
         app.keys("enter");
     }
-    assert_eq!(app.chat(), [past, Line::You("이어서".into())]);
+    assert_eq!(app.chat()[..2], past);
+    assert_eq!(app.chat()[2..], [Line::You("이어서".into())]);
 }
 
 #[gpui::test]
@@ -737,7 +750,7 @@ async fn settings_can_keep_the_full_session(cx: &mut TestAppContext) {
     let mut app = App::open(cx).await;
     app.keys("cmd-,");
     assert_eq!(app.purpose(), Purpose::Settings);
-    app.keys("down down down down down down right escape");
+    app.keys("down down down down down down down right escape");
     let old = app.begin("작업", "claude:old");
     app.event(old, usage(95));
     app.event(old, Update::Idle);
@@ -761,7 +774,9 @@ async fn default_model_and_disconnect_apply_to_new_work(cx: &mut TestAppContext)
     app.view.read_with(&app.cx, |v, _| {
         assert!(v.node("codex:ext").is_some());
     });
-    app.keys("escape escape cmd-, down down down down down down down down down down down right");
+    app.keys(
+        "escape escape cmd-, down down down down down down down down down down down down right",
+    );
     app.view.read_with(&app.cx, |v, _| {
         assert!(v.node("codex:ext").is_none(), "해제한 구독의 세션은 숨긴다");
     });
@@ -986,7 +1001,7 @@ async fn cleanup_hides_sessions_inside_another_app(cx: &mut TestAppContext) {
     assert_eq!(app.jobs(), [end]);
     // 설정에서 다시 보이게 한다.
     app.keys("cmd-,");
-    app.keys(&"down ".repeat(17));
+    app.keys(&"down ".repeat(18));
     app.keys("right");
     assert!(app.hidden().is_empty());
 }
@@ -1422,7 +1437,7 @@ async fn broken_settings_file_is_kept(cx: &mut TestAppContext) {
             .update(&mut app.cx, |v, _| v.load_settings(file.clone()));
         assert!(app.warning().contains("기본값"));
         assert_eq!(read("settings.json"), broken, "바꾸기 전에는 그대로다");
-        app.keys("cmd-, down down down down down down right");
+        app.keys("cmd-, down down down down down down down right");
         assert_eq!(read(kept), broken);
         assert!(app.warning().contains(kept), "{}", app.warning());
         assert!(read("settings.json").contains("full_percent"));
@@ -1543,7 +1558,7 @@ impl App {
 
     /// 설정 화면에서 동시 세션 상한을 바꾼다.
     fn turn_sessions(&mut self, keys: &str) {
-        self.keys("cmd-, down down down down down down down down down");
+        self.keys("cmd-, down down down down down down down down down down");
         self.keys(keys);
         self.keys("escape");
     }
@@ -3247,7 +3262,13 @@ async fn a_cut_session_comes_back_and_goes_on(cx: &mut TestAppContext) {
     assert_eq!(saved.lock().unwrap().len(), 2, "한 번 더 꺼져도 남는다");
     app.select("처음");
     assert_eq!(app.selected(), "claude:a");
-    assert_eq!(app.chat(), [Line::You("claude:a의 지난 질문".into())]);
+    assert_eq!(
+        app.chat(),
+        [
+            Line::You("claude:a의 지난 질문".into()),
+            Line::Agent("지난 답".into())
+        ]
+    );
     assert!(
         app.log.lock().unwrap().specs.is_empty(),
         "사람이 고르기 전에는 띄우지 않는다"
@@ -3423,9 +3444,9 @@ async fn settings_change_with_the_mouse(cx: &mut TestAppContext) {
     app.click("설정");
     app.click("구독");
     let before = codex(&app);
-    app.click("setting-11");
+    app.click("setting-12");
     assert_ne!(codex(&app), before);
-    app.click("setting-11");
+    app.click("setting-12");
     assert_eq!(codex(&app), before);
     app.click("설정 닫기");
     assert_eq!(app.purpose(), Purpose::Find);
@@ -3549,7 +3570,7 @@ async fn snoozed_session_returns_when_due_or_asking(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn cut_session_goes_on_by_itself_only_when_asked(cx: &mut TestAppContext) {
     let mut app = App::open(cx).await;
-    app.turn_on(16);
+    app.turn_on(17);
     assert!(app.settings().go_on);
     let mut old = kept("claude:old", None, false);
     old.cut = true;
@@ -3581,7 +3602,7 @@ async fn mac_stays_awake_only_while_sessions_work(cx: &mut TestAppContext) {
     app.event(key, Update::Working);
     assert!(!wants(&app), "켜야만 한다");
     app.keys("escape escape");
-    app.turn_on(15);
+    app.turn_on(16);
     assert!(wants(&app));
     app.event(
         key,
@@ -3615,7 +3636,7 @@ async fn new_work_starts_in_its_own_worktree_and_sweep_keeps_it(cx: &mut TestApp
     let cwd = app.log.lock().unwrap().specs[0].cwd.clone();
     assert!(cwd.to_string_lossy().contains("sessions"), "{cwd:?}");
     app.keys("escape escape cmd-,");
-    app.keys(&"down ".repeat(14));
+    app.keys(&"down ".repeat(15));
     app.keys("right left");
     assert!(
         !app.warning().contains("워크트리"),
@@ -3666,4 +3687,678 @@ async fn spent_default_model_gives_way(cx: &mut TestAppContext) {
         "꺼 두면 그대로다"
     );
     assert_eq!(log.specs[1].provider, Provider::Codex);
+}
+
+/// 리뷰를 부탁한 글과 정해 둔 답
+type Reviews = Arc<Mutex<(Vec<(Provider, String)>, Vec<Verdict>)>>;
+
+impl App {
+    fn right_click(&mut self, name: &'static str) {
+        let bounds = self.cx.debug_bounds(name).expect(name);
+        self.cx
+            .simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+        self.cx.run_until_parked();
+    }
+
+    /// 앞에서부터 하나씩 답하고, 다 쓰면 문제가 없다고 한다.
+    fn reviewers(&mut self, answers: Vec<Verdict>) -> Reviews {
+        let reviews: Reviews = Arc::new(Mutex::new((Vec::new(), answers)));
+        let log = reviews.clone();
+        let choice = |provider, model: &str| Choice {
+            provider,
+            model: model.into(),
+            name: model.into(),
+            efforts: vec!["medium".into(), "high".into()],
+        };
+        let models = vec![
+            choice(Provider::Claude, "opus"),
+            choice(Provider::Claude, "sonnet"),
+            choice(Provider::Codex, "gpt-6.2-sol"),
+        ];
+        self.view.update(&mut self.cx, |view, cx| {
+            view.set_models(models, cx);
+            view.replace_review(Arc::new(move |by, _, prompt, _| {
+                let mut log = log.lock().unwrap();
+                log.0.push((by.provider, prompt.into()));
+                Ok(match log.1.is_empty() {
+                    true => Verdict::default(),
+                    false => log.1.remove(0),
+                })
+            }));
+        });
+        reviews
+    }
+
+    /// 저장소에서 claude 세션을 하나 띄운다.
+    fn begin_in(&mut self, repo: &Repo, address: &str) -> usize {
+        self.edit_settings(|s| {
+            s.recent_folders = vec![repo.top().display().to_string()];
+            s.model = Some("opus".into());
+        });
+        self.see(Vec::new());
+        self.begin("버튼 고치기", address)
+    }
+
+    fn typed(&self) -> String {
+        self.view.read_with(&self.cx, |v, cx| v.input_text(cx))
+    }
+
+    fn label(&self, address: &str) -> String {
+        self.view.read_with(&self.cx, |v, _| {
+            v.node(address).map(|n| v.progress_label(n)).unwrap()
+        })
+    }
+}
+
+fn problem(text: &str) -> Verdict {
+    Verdict {
+        problems: vec![text.into()],
+        notes: Vec::new(),
+    }
+}
+
+#[gpui::test]
+async fn menu_changes_the_session_with_clicks(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.reviewers(Vec::new());
+    app.edit_settings(|s| s.model = Some("opus".into()));
+    app.begin("가", "claude:a");
+    app.right_click("session-claude:a");
+    assert_eq!(app.purpose(), Purpose::Menu);
+    app.click("menu-권한");
+    app.click("menu-수정 허용");
+    assert_ne!(app.purpose(), Purpose::Menu, "고르면 닫힌다");
+    app.right_click("session-claude:a");
+    app.click("menu-모델");
+    app.click("menu-sonnet");
+    app.right_click("session-claude:a");
+    app.click("menu-effort");
+    app.click("menu-back");
+    app.click("menu-effort");
+    app.click("menu-high");
+    let saved = app.view.read_with(&app.cx, |v, _| {
+        let record = v.record("claude:a").unwrap();
+        (
+            record.spec.grant,
+            record.spec.model.clone(),
+            record.spec.effort.clone(),
+        )
+    });
+    assert_eq!(
+        saved,
+        (Grant::Edits, Some("sonnet".into()), Some("high".into()))
+    );
+
+    // 키로도 같은 일을 한다. 안쪽 목록에서 esc는 앞으로 돌아간다.
+    app.right_click("session-claude:a");
+    app.keys("down right");
+    assert!(app.cx.debug_bounds("menu-back").is_some());
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Menu);
+    app.keys("escape");
+    assert_ne!(app.purpose(), Purpose::Menu);
+
+    // 밖에서 띄운 세션은 권한을 바꾸지 못하지만 리뷰는 정할 수 있다.
+    app.right_click("session-codex:twin");
+    app.click("menu-권한");
+    assert!(app.cx.debug_bounds("menu-back").is_none());
+    app.click("menu-리뷰");
+    app.click("menu-자동");
+    assert!(app.settings().reviews.contains_key("codex:twin"));
+}
+
+#[gpui::test]
+async fn menu_splits_the_work_of_a_session(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let key = app.begin("가", "claude:a");
+    app.event(key, Update::Text("절반 끝냄".into()));
+    app.event(key, Update::Idle);
+    app.right_click("session-claude:a");
+    app.click("menu-여러 에이전트에 나누기");
+    app.click("menu-분담");
+    assert_eq!(app.purpose(), Purpose::Compose);
+    app.log.lock().unwrap().pieces = vec![piece("하나", &[], ""), piece("둘", &[], "")];
+    app.keys("enter enter");
+    app.wait(100);
+    let splits = app.log.lock().unwrap().splits.clone();
+    assert_eq!(splits.len(), 1, "바로 단계를 나눈다");
+    assert!(splits[0].contains("절반 끝냄"), "지난 답을 함께 넘긴다");
+}
+
+#[gpui::test]
+async fn review_goes_back_once_then_calls_the_person(cx: &mut TestAppContext) {
+    let repo = Repo::new("after-review");
+    let mut app = App::open(cx).await;
+    let reviews = app.reviewers(vec![problem("a.rs:1 빈 값"), problem("a.rs:1 아직 빈 값")]);
+    let key = app.begin_in(&repo, "claude:a");
+    // 일하는 중에도 정할 수 있다.
+    app.right_click("session-claude:a");
+    app.click("menu-리뷰");
+    app.click("menu-자동");
+    app.calls();
+
+    app.event(key, Update::Text("답만 함".into()));
+    app.event(key, Update::Idle);
+    app.wait(100);
+    assert!(
+        reviews.lock().unwrap().0.is_empty(),
+        "바뀐 파일이 없으면 부르지 않는다"
+    );
+
+    app.event(key, Update::Working);
+    std::fs::write(repo.top().join("fresh.txt"), "one").unwrap();
+    app.event(key, Update::Idle);
+    app.wait(100);
+    {
+        let log = reviews.lock().unwrap();
+        assert_eq!(log.0.len(), 1);
+        assert_eq!(log.0[0].0, Provider::Codex, "만든 쪽과 다른 구독에 맡긴다");
+        assert!(log.0[0].1.contains("fresh.txt") && log.0[0].1.contains("버튼 고치기"));
+    }
+    let calls = app.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].contains("a.rs:1 빈 값"));
+    assert_eq!(app.progress("claude:a"), Progress::Working);
+
+    // 고쳤지만 또 나오면 끝없이 돌지 않고 멈춘다.
+    std::fs::write(repo.top().join("fresh.txt"), "two").unwrap();
+    app.event(key, Update::Idle);
+    app.wait(100);
+    assert_eq!(reviews.lock().unwrap().0.len(), 2);
+    assert!(app.calls().is_empty());
+    assert_eq!(app.label("claude:a"), "리뷰에서 문제 1개");
+    assert_eq!(app.progress("claude:a"), Progress::Failed);
+    assert!(app.warning().contains("멈춤"), "{}", app.warning());
+
+    // 사람이 다시 시키면 새로 센다.
+    app.click("review-fix");
+    app.keys("enter");
+    assert!(app.calls()[0].contains("아직 빈 값"));
+    std::fs::write(repo.top().join("fresh.txt"), "three").unwrap();
+    app.event(key, Update::Idle);
+    app.wait(100);
+    assert_eq!(app.label("claude:a"), "리뷰 통과");
+}
+
+#[gpui::test]
+async fn failed_command_goes_back_before_the_review(cx: &mut TestAppContext) {
+    let repo = Repo::new("after-check");
+    let mut app = App::open(cx).await;
+    let reviews = app.reviewers(Vec::new());
+    let key = app.begin_in(&repo, "claude:a");
+    app.event(key, Update::Idle);
+    app.log.lock().unwrap().code = 1;
+    app.right_click("session-claude:a");
+    app.click("menu-리뷰");
+    app.click("menu-gpt-6.2-sol");
+    app.right_click("session-claude:a");
+    app.click("menu-완료 확인 명령");
+    assert_eq!(app.purpose(), Purpose::Check);
+    std::fs::write(repo.top().join("fresh.txt"), "one").unwrap();
+    app.calls();
+    app.text("make check");
+    app.keys("enter");
+    app.wait(100);
+    let calls = app.calls();
+    assert!(
+        calls.len() == 1 && calls[0].contains("make check"),
+        "{calls:?}"
+    );
+    assert!(
+        reviews.lock().unwrap().0.is_empty(),
+        "실패한 것은 리뷰하지 않는다"
+    );
+    for _ in 0..2 {
+        app.event(key, Update::Idle);
+        app.wait(100);
+    }
+    assert_eq!(app.calls().len(), 1, "세 번째 실패에서 멈춘다");
+    assert!(app.warning().contains("3번 실패"), "{}", app.warning());
+
+    app.log.lock().unwrap().code = 0;
+    app.event(key, Update::Working);
+    app.event(key, Update::Idle);
+    app.wait(100);
+    assert_eq!(reviews.lock().unwrap().0.len(), 1);
+    assert_eq!(app.progress("claude:a"), Progress::Passed);
+}
+
+#[gpui::test]
+async fn an_open_session_reviews_without_ping_pong(cx: &mut TestAppContext) {
+    let repo = Repo::new("after-session");
+    let mut app = App::open(cx).await;
+    app.reviewers(Vec::new());
+    let maker = app.begin_in(&repo, "claude:a");
+    app.keys("escape escape");
+    let judge = app.begin_in(&repo, "claude:b");
+    app.event(judge, Update::Idle);
+    app.edit_settings(|s| {
+        let by = |address: &str| jihwi_core::review::Rule {
+            by: jihwi_core::review::Reviewer::Session {
+                address: address.into(),
+            },
+            base: None,
+        };
+        s.reviews.insert("claude:a".into(), by("claude:b"));
+        s.reviews.insert("claude:b".into(), by("claude:a"));
+    });
+    app.calls();
+    std::fs::write(repo.top().join("fresh.txt"), "one").unwrap();
+    app.event(maker, Update::Idle);
+    app.wait(100);
+    let calls = app.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with(&format!("{judge} send")) && calls[0].contains("fresh.txt"));
+    app.event(judge, Update::Text("- 틀림\n문제 있음".into()));
+    app.event(judge, Update::Idle);
+    app.wait(100);
+    let calls = app.calls();
+    assert_eq!(
+        calls.len(),
+        1,
+        "리뷰한 답을 다시 리뷰하지 않는다: {calls:?}"
+    );
+    assert!(calls[0].starts_with(&format!("{maker} send")) && calls[0].contains("틀림"));
+}
+
+#[gpui::test]
+async fn new_work_takes_the_default_review(cx: &mut TestAppContext) {
+    let repo = Repo::new("after-default");
+    let mut app = App::open(cx).await;
+    app.reviewers(Vec::new());
+    app.turn_on(6);
+    app.begin_in(&repo, "claude:a");
+    let rule = app.settings().reviews["claude:a"].clone();
+    assert_eq!(rule.by, jihwi_core::review::Reviewer::Auto);
+    assert!(rule.base.is_some(), "시작할 때의 커밋부터 본다");
+    assert_eq!(app.settings().reviews.len(), 1, "임시 주소는 남기지 않는다");
+    app.keys("escape escape cmd-n");
+    app.text("다음");
+    app.keys("enter");
+    app.click("draft-chip-review");
+    app.click("menu-안 함");
+    app.keys("enter");
+    assert_eq!(app.settings().reviews.len(), 1, "작업마다 끌 수 있다");
+    app.right_click("session-claude:a");
+    app.click("menu-세션 끝내기");
+    app.keys("enter");
+    assert!(app.settings().reviews.is_empty(), "끝낸 세션의 것은 치운다");
+}
+
+#[gpui::test]
+async fn session_from_a_terminal_is_reviewed_but_not_told(cx: &mut TestAppContext) {
+    let repo = Repo::new("after-outside");
+    let mut app = App::open(cx).await;
+    let reviews = app.reviewers(vec![problem("a.rs:1 빈 값")]);
+    let node = |state: &str| Fact::Node {
+        address: "claude:out".into(),
+        agent: "claude".into(),
+        label: "터미널에서 하던 일".into(),
+        state: state.into(),
+        cwd: Some(repo.top().display().to_string()),
+        pid: Some(9),
+        model: None,
+    };
+    app.see(vec![node("busy")]);
+    app.right_click("session-claude:out");
+    app.click("menu-리뷰");
+    app.click("menu-자동");
+    std::fs::write(repo.top().join("fresh.txt"), "one").unwrap();
+    app.see(vec![node("idle")]);
+    app.wait(100);
+    assert_eq!(reviews.lock().unwrap().0.len(), 1);
+    assert_eq!(app.label("claude:out"), "리뷰에서 문제 1개");
+    assert!(
+        app.log.lock().unwrap().specs.is_empty(),
+        "마음대로 이어받지 않는다"
+    );
+    // 사람이 눌러 적고, 이어받을지 확인한 뒤에 보낸다.
+    app.click("session-claude:out");
+    app.click("review-fix");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Confirm);
+}
+
+#[gpui::test]
+async fn menu_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.reviewers(Vec::new());
+    app.begin("가", "claude:a");
+    app.text("적던 글");
+    app.right_click("session-claude:a");
+    app.keys("escape");
+    assert_eq!(app.typed(), "적던 글");
+    app.right_click("session-claude:a");
+    app.click("menu-권한");
+    app.click("menu-수정 허용");
+    assert_eq!(app.typed(), "적던 글");
+    app.right_click("session-codex:twin");
+    app.keys("escape");
+    app.click("session-claude:a");
+    assert_eq!(app.typed(), "적던 글", "다른 세션의 메뉴를 열어도 남는다");
+
+    // 새 작업에 적던 글은 다시 열 때 돌아온다.
+    app.keys("cmd-n");
+    app.text("새로 시킬 일");
+    app.right_click("session-claude:a");
+    assert_eq!(app.purpose(), Purpose::Menu);
+    app.keys("escape cmd-n");
+    assert_eq!(app.typed(), "새로 시킬 일");
+}
+
+/// 봇에게 보여 준 글과 정해 둔 판단
+type Orders = Arc<Mutex<(Vec<String>, Vec<Order>)>>;
+
+fn order(act: keeper::Act, text: &str) -> Order {
+    Order {
+        act,
+        text: text.into(),
+        why: "까닭".into(),
+    }
+}
+
+impl App {
+    /// 앞에서부터 하나씩 정하고, 다 쓰면 끝났다고 한다.
+    fn deciders(&mut self, orders: Vec<Order>) -> Orders {
+        let kept: Orders = Arc::new(Mutex::new((Vec::new(), orders)));
+        let log = kept.clone();
+        self.view.update(&mut self.cx, |view, _| {
+            view.replace_decide(Arc::new(move |_, _, prompt, _| {
+                let mut log = log.lock().unwrap();
+                log.0.push(prompt.into());
+                Ok(match log.1.is_empty() {
+                    true => order(keeper::Act::Done, ""),
+                    false => log.1.remove(0),
+                })
+            }));
+        });
+        kept
+    }
+
+    /// 봇 하나와 쓸 수 있는 모델을 두고 저장소에서 세션을 띄운다.
+    fn with_bot(&mut self, repo: &Repo, auto: bool) -> usize {
+        self.load_flows(repo, &[]);
+        self.reviewers(Vec::new());
+        let [(bot, _), ..] = keeper::templates();
+        self.library(repo).save_bot(&bot).unwrap();
+        self.keys("cmd-shift-b escape");
+        let key = self.begin_in(repo, "claude:a");
+        self.edit_settings(|s| s.groups.entry("manager".into()).or_default().auto = auto);
+        self.right_click("session-claude:a");
+        self.click("menu-돌볼 봇");
+        self.click("menu-관리 봇");
+        self.calls();
+        key
+    }
+
+    fn sessions(&self) -> usize {
+        self.log.lock().unwrap().specs.len()
+    }
+}
+
+#[gpui::test]
+async fn qa_runs_in_a_new_session_and_goes_back(cx: &mut TestAppContext) {
+    let repo = Repo::new("qa-back");
+    let mut app = App::open(cx).await;
+    app.reviewers(Vec::new());
+    let key = app.begin_in(&repo, "claude:a");
+    app.right_click("session-claude:a");
+    app.click("menu-QA");
+    app.click("menu-자동");
+    app.click("menu-API 요청");
+    app.click("menu-명령까지 허용");
+    app.keys("escape escape");
+    let plan = app.settings().qas["claude:a"].clone();
+    assert_eq!(
+        plan.tools,
+        [Tool::Http],
+        "여럿을 고르는 동안 메뉴가 열려 있다"
+    );
+    app.calls();
+
+    app.event(key, Update::Idle);
+    app.wait(100);
+    assert_eq!(app.sessions(), 1, "바뀐 것이 없으면 띄우지 않는다");
+
+    app.event(key, Update::Working);
+    std::fs::write(repo.top().join("fresh.txt"), "one").unwrap();
+    app.event(key, Update::Idle);
+    app.wait(100);
+    let spec = app.log.lock().unwrap().specs[1].clone();
+    assert_eq!(
+        (spec.grant, spec.provider),
+        (Grant::Commands, Provider::Claude)
+    );
+    assert!(spec.prompt.starts_with("QA: 버튼 고치기") && spec.prompt.contains("curl"));
+    assert!(spec.prompt.contains("fresh.txt"));
+    assert_eq!(app.progress("claude:a"), Progress::Checking);
+
+    let started = |address: &str| Update::Started {
+        address: address.into(),
+        model: None,
+    };
+    app.event(1, started("claude:qa"));
+    app.event(1, Update::Text("눌러도 그대로임\n문제 있음".into()));
+    app.event(1, Update::Idle);
+    app.wait(100);
+    let calls = app.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("0 send") && c.contains("눌러도 그대로임")),
+        "{calls:?}"
+    );
+    assert_eq!(app.sessions(), 2, "QA한 세션을 다시 QA하지 않는다");
+
+    // 고친 뒤 다시 써 보고, 또 나오면 멈춘다.
+    std::fs::write(repo.top().join("fresh.txt"), "two").unwrap();
+    app.event(key, Update::Idle);
+    app.wait(100);
+    assert_eq!(app.sessions(), 3);
+    app.event(2, started("claude:qa2"));
+    app.event(2, Update::Text("아직 그대로임\n문제 있음".into()));
+    app.calls();
+    app.event(2, Update::Idle);
+    app.wait(100);
+    assert!(!app.calls().iter().any(|c| c.starts_with("0 send")));
+    assert_eq!(app.label("claude:a"), "QA에서 문제를 찾음");
+    let gone = app
+        .view
+        .read_with(&app.cx, |v, _| v.record("claude:qa").is_none());
+    assert!(gone, "앞의 QA 세션은 쌓아 두지 않는다");
+}
+
+#[gpui::test]
+async fn qa_follows_a_clean_review(cx: &mut TestAppContext) {
+    let repo = Repo::new("qa-order");
+    let mut app = App::open(cx).await;
+    let reviews = app.reviewers(Vec::new());
+    let key = app.begin_in(&repo, "claude:a");
+    app.right_click("session-claude:a");
+    app.click("menu-리뷰");
+    app.click("menu-자동");
+    app.right_click("session-claude:a");
+    app.click("menu-QA");
+    app.click("menu-자동");
+    app.keys("escape escape");
+    std::fs::write(repo.top().join("fresh.txt"), "one").unwrap();
+    app.event(key, Update::Idle);
+    app.wait(200);
+    assert_eq!(reviews.lock().unwrap().0.len(), 1);
+    assert_eq!(app.sessions(), 2, "리뷰를 지난 뒤에 띄운다");
+    app.event(1, Update::Text("로그인이 필요함\n확인 못 함".into()));
+    app.event(1, Update::Idle);
+    app.wait(100);
+    assert_eq!(
+        app.label("claude:a"),
+        "QA 결과를 받지 못함",
+        "해 보지 못한 것은 통과가 아니다"
+    );
+
+    // 도는 동안 세션이 다시 일하면 옛 변경의 QA는 멈춘다.
+    app.event(key, Update::Working);
+    app.event(key, Update::Idle);
+    app.wait(200);
+    assert_eq!(app.sessions(), 3);
+    app.calls();
+    app.event(key, Update::Working);
+    app.wait(100);
+    assert!(app.calls().iter().any(|c| c.starts_with("2 interrupt")));
+}
+
+#[gpui::test]
+async fn bot_suggests_and_waits_for_a_click(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-ask");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, false);
+    let log = app.deciders(vec![order(keeper::Act::Tell, "테스트도 추가하세요")]);
+    app.event(key, Update::Text("버튼만 고침".into()));
+    app.event(key, Update::Idle);
+    app.wait(100);
+    assert!(log.lock().unwrap().0[0].contains("버튼만 고침"));
+    assert!(app.calls().is_empty(), "누르기 전에는 보내지 않는다");
+    assert_eq!(app.label("claude:a"), "다음 지시를 제안함");
+    app.click("care-do");
+    assert!(app.calls()[0].contains("테스트도 추가하세요"));
+}
+
+#[gpui::test]
+async fn bot_stops_after_three_orders(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-auto");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, true);
+    let tell = || order(keeper::Act::Tell, "더 하세요");
+    app.deciders((0..5).map(|_| tell()).collect());
+    app.event(key, Update::Text("일함".into()));
+    for _ in 0..5 {
+        app.event(key, Update::Idle);
+        app.wait(100);
+    }
+    assert_eq!(app.calls().len(), 3, "끝없이 시키지 않는다");
+    assert!(app.warning().contains("3번"), "{}", app.warning());
+    // 사람이 말을 걸면 새로 센다.
+    app.keys("escape escape");
+    app.click("session-claude:a");
+    app.text("계속");
+    app.keys("enter");
+    app.calls();
+    app.deciders(vec![tell()]);
+    app.event(key, Update::Idle);
+    app.wait(100);
+    assert_eq!(app.calls().len(), 1);
+}
+
+#[gpui::test]
+async fn bot_opens_a_session_within_the_grant(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-job");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, true);
+    let mut bot = app.library(&repo).bots().0.remove(0);
+    bot.grant = Grant::Full;
+    app.library(&repo).save_bot(&bot).unwrap();
+    app.keys("escape escape cmd-shift-b escape");
+    let log = app.deciders(vec![order(keeper::Act::Job, "문서 고치기")]);
+    app.event(key, Update::Text("끝".into()));
+    app.event(key, Update::Idle);
+    app.wait(100);
+    assert_eq!(app.sessions(), 2);
+    let spec = app.log.lock().unwrap().specs[1].clone();
+    assert_eq!(spec.grant, Grant::Ask, "원래 세션의 권한을 넘지 않는다");
+    assert!(spec.prompt.starts_with("문서 고치기"));
+    app.event(
+        1,
+        Update::Started {
+            address: "claude:hand".into(),
+            model: None,
+        },
+    );
+    app.calls();
+    app.event(1, Update::Text("고침\n기억: 문서는 docs에 있음".into()));
+    app.event(1, Update::Idle);
+    app.wait(100);
+    assert_eq!(
+        log.lock().unwrap().0.len(),
+        1,
+        "봇이 띄운 세션은 봇이 돌보지 않는다"
+    );
+    assert!(
+        app.calls().iter().any(|c| c.starts_with("0 send")),
+        "결과를 돌려준다"
+    );
+    assert!(app.library(&repo).memory("manager").contains("docs에 있음"));
+}
+
+#[gpui::test]
+async fn bots_are_made_changed_and_removed_in_the_app(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-page");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    app.click("봇");
+    assert_eq!(app.purpose(), Purpose::Crew);
+    app.click("template-1");
+    app.click("bot-이름");
+    app.keys("cmd-a");
+    app.text("화면 봇");
+    app.keys("enter");
+    app.click("bot-직접 일할 때의 권한");
+    app.click("bot-모델");
+    let bot = app.library(&repo).bots().0.remove(0);
+    assert_eq!((bot.name.as_str(), bot.grant), ("화면 봇", Grant::Edits));
+    assert_eq!(bot.model.as_deref(), Some("opus"));
+
+    app.click("bot-맡은 세션");
+    app.keys("enter");
+    app.keys("escape");
+    let folders = app.settings().groups["qa"].folders.clone();
+    assert_eq!(folders.len(), 1);
+
+    // 할 일을 적으면 봇의 모델과 권한으로 시작한다.
+    app.edit_settings(|s| s.recent_folders = vec![repo.top().display().to_string()]);
+    app.text("장바구니 써 보기");
+    app.keys("enter enter");
+    let spec = app.log.lock().unwrap().specs[0].clone();
+    assert_eq!(
+        (spec.model.as_deref(), spec.grant),
+        (Some("opus"), Grant::Edits)
+    );
+    assert!(spec.prompt.starts_with("장바구니 써 보기") && spec.prompt.contains("화면 봇"));
+
+    app.keys("escape escape cmd-shift-b cmd-backspace");
+    app.text("삭제");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Crew);
+    assert!(app.library(&repo).bots().0.is_empty());
+    assert!(app.settings().groups.is_empty());
+}
+
+#[gpui::test]
+async fn bot_only_suggests_to_a_session_outside(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-outside");
+    let mut app = App::open(cx).await;
+    app.with_bot(&repo, true);
+    app.edit_settings(|s| {
+        let group = s.groups.get_mut("manager").unwrap();
+        group.sessions.insert("claude:out".into());
+    });
+    let log = app.deciders(vec![order(keeper::Act::Tell, "테스트도 추가하세요")]);
+    for answer in ["u1", "u2"] {
+        let vital = Vital {
+            answer: Some(answer.into()),
+            ..Vital::default()
+        };
+        app.view.update(&mut app.cx, |v, _| {
+            v.vitals = [("claude:out".to_owned(), vital)].into();
+        });
+        app.see(vec![idle("claude:out", 5)]);
+        app.wait(100);
+    }
+    assert!(log.lock().unwrap().0[0].contains("지난 답"));
+    assert!(
+        app.calls().is_empty(),
+        "켜 두어도 밖의 세션에는 보내지 않는다"
+    );
+    app.keys("escape escape");
+    app.click("session-claude:out");
+    app.click("care-do");
+    assert_eq!(app.typed(), "테스트도 추가하세요", "사람이 보고 보낸다");
 }
