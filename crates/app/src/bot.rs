@@ -37,6 +37,8 @@ pub(crate) struct BotState {
     pub log: Vec<BotTurn>,
     pub thinking: Option<(String, Arc<AtomicBool>)>,
     pub scroll: ScrollHandle,
+    /// 적은 `@태그`와 그때 그 태그가 가리킨 세션. 태그의 번호는 세션이 드나들면 밀린다.
+    aimed: Option<(String, String)>,
 }
 
 impl BotState {
@@ -161,6 +163,22 @@ impl Jihwi {
         }
     }
 
+    /// 태그를 다 적은 순간의 세션을 기억한다.
+    pub(crate) fn aim_mention(&mut self, text: &str) {
+        let MentionState::Target { tag, .. } = parse_mention(text) else {
+            self.bot.aimed = None;
+            return;
+        };
+        let same = |t: &str| t.to_lowercase() == tag.to_lowercase();
+        if self.bot.aimed.as_ref().is_some_and(|(t, _)| same(t)) {
+            return;
+        }
+        let mut sessions = self.bot_sessions().into_iter();
+        self.bot.aimed = sessions
+            .find(|(_, t, _)| same(t))
+            .map(|(address, tag, _)| (tag, address));
+    }
+
     pub(crate) fn insert_session_mention(
         &mut self,
         address: &str,
@@ -176,6 +194,7 @@ impl Jihwi {
         };
         let current = self.input.read(cx).text().to_owned();
         let next = replace_mention_prefix(&current, &tag);
+        self.bot.aimed = Some((tag, address.to_owned()));
         self.input
             .update(cx, |input, cx| input.set_text(&next, window, cx));
         self.reset_bot_pick();
@@ -234,17 +253,13 @@ impl Jihwi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sessions = self.bot_sessions();
-        let needle = tag.to_lowercase();
-        let found = sessions
-            .iter()
-            .find(|(_, t, _)| t.to_lowercase() == needle)
-            .or_else(|| {
-                sessions
-                    .iter()
-                    .find(|(_, t, _)| t.to_lowercase().starts_with(&needle))
-            })
-            .cloned();
+        self.aim_mention(self.input.read(cx).text().to_owned().as_str());
+        let aimed = self.bot.aimed.clone();
+        let mut sessions = self.bot_sessions().into_iter();
+        let found = aimed.and_then(|(tag, address)| {
+            let (address, _, at) = sessions.find(|(a, _, _)| *a == address)?;
+            Some((address, tag, at))
+        });
         let Some((address, resolved_tag, idx)) = found else {
             self.works.warning = Some(format!("@{tag} 세션을 찾을 수 없음"));
             cx.notify();

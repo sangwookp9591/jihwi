@@ -656,7 +656,8 @@ impl Jihwi {
     }
 
     pub(crate) fn open_crew(&mut self, _: &OpenCrew, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_open_crew() {
+        // 봇 이름이나 역할을 적던 중이면 먼저 저장한다.
+        if !self.can_open_crew() || self.in_crew() && !self.keep_field(window, cx) {
             return;
         }
         if self.in_crew() {

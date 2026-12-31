@@ -630,6 +630,7 @@ impl Jihwi {
             self.reset_process_row();
         } else if self.purpose() == Purpose::Bot {
             self.reset_bot_pick();
+            self.aim_mention(text);
         } else if self.purpose() == Purpose::Instruct {
             self.file_pick = 0;
         } else if let Some(first) = self.in_reading_order().first().copied()
@@ -668,6 +669,10 @@ impl Jihwi {
         let next_addr = self.layout.nodes[index].node.address.clone();
         let prev_addr = self.selected.clone();
         if prev_addr.as_deref() != Some(next_addr.as_str()) {
+            // 한 요청에 적은 확인어가 다른 요청에 쓰이지 않게 한다.
+            if self.field_in_ask() {
+                self.clear_input(window, cx);
+            }
             if self.purpose() == Purpose::Instruct
                 && let Some(prev) = prev_addr
             {

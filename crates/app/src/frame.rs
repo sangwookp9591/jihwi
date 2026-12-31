@@ -134,8 +134,11 @@ impl Jihwi {
             || (self.browsing() && !self.has_nodes() && self.detail == Detail::Closed)
     }
 
-    /// 하던 화면을 닫고 세션 지도로 돌아간다.
-    fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 하던 화면을 닫고 세션 지도로 돌아간다. 적던 것을 저장하지 못하면 그대로 두고 false를 돌린다.
+    fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.in_crew() && !self.keep_field(window, cx) {
+            return false;
+        }
         let typed = match &self.works.mode {
             Mode::Compose => self.input.read(cx).text().to_owned(),
             Mode::Draft(draft) => draft.prompt.clone(),
@@ -153,11 +156,12 @@ impl Jihwi {
         self.aimed = false;
         self.clear_input(window, cx);
         cx.notify();
+        true
     }
 
     fn go(&mut self, action: ActionOf, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.browsing() || self.palette.is_some() {
-            self.go_home(window, cx);
+        if (!self.browsing() || self.palette.is_some()) && !self.go_home(window, cx) {
+            return;
         }
         window.dispatch_action(action(), cx);
     }
@@ -230,7 +234,9 @@ impl Jihwi {
             entry(label, shape, label, current, theme)
                 .on_click(cx.listener(move |this, _, window, cx| match action {
                     Some(action) => this.go(action, window, cx),
-                    None => this.go_home(window, cx),
+                    None => {
+                        this.go_home(window, cx);
+                    }
                 }))
                 .child(div().flex_1().child(label))
                 .child(match count {
@@ -407,8 +413,9 @@ impl Jihwi {
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     let plain = !event.modifiers.platform && !this.bot_open();
-                    if plain && (!this.browsing() || this.palette.is_some()) {
-                        this.go_home(window, cx);
+                    let away = !this.browsing() || this.palette.is_some();
+                    if plain && away && !this.go_home(window, cx) {
+                        return;
                     }
                     this.press_node(index, event, window, cx);
                     // 목록에서는 한 번만 눌러도 연다.
@@ -421,8 +428,8 @@ impl Jihwi {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    if !this.browsing() {
-                        this.go_home(window, cx);
+                    if !this.browsing() && !this.go_home(window, cx) {
+                        return;
                     }
                     this.menu_of(index, event.position, window, cx)
                 }),

@@ -4916,3 +4916,86 @@ async fn the_word_for_one_request_does_not_allow_another(cx: &mut TestAppContext
     app.keys("cmd-y");
     assert_eq!(app.calls(), ["1 answer b true"]);
 }
+
+#[gpui::test]
+async fn a_mention_goes_to_the_session_it_was_written_for(cx: &mut TestAppContext) {
+    let repo = Repo::new("mention-aim");
+    let mut app = App::open(cx).await;
+    app.load_runs(&repo);
+    app.begin_in(&repo, "claude:a");
+    app.begin_in(&repo, "claude:b");
+    app.view
+        .update(&mut app.cx, |v, cx| v.set_facts(vec![], cx));
+    app.keys("escape escape cmd-b");
+    let seen = app.view.read_with(&app.cx, |v, _| {
+        ["claude:a", "claude:b"].map(|a| v.node(a).is_some())
+    });
+    assert_eq!(
+        (app.purpose(), seen),
+        (Purpose::Bot, [true; 2]),
+        "{}",
+        app.warning()
+    );
+    app.click("bot-target-1");
+    let tag = app.typed();
+    app.text("처음");
+    app.keys("enter");
+    let first = app.calls();
+    app.text(&format!("{tag}처음"));
+    // 같은 폴더에 주소가 앞서는 세션이 들어오면 태그의 번호가 밀린다.
+    let mut early = external("claude:0", 9);
+    let Fact::Node { cwd, .. } = &mut early else {
+        unreachable!()
+    };
+    *cwd = Some(repo.top().display().to_string());
+    app.view
+        .update(&mut app.cx, |v, cx| v.set_facts(vec![early], cx));
+    app.cx.run_until_parked();
+    app.keys("enter");
+    assert_eq!(app.calls(), first, "{}", app.warning());
+    app.text("@없는것 안녕");
+    app.keys("enter");
+    assert!(app.calls().is_empty());
+    assert!(app.warning().contains("찾을 수 없음"), "{}", app.warning());
+}
+
+#[gpui::test]
+async fn pressing_another_session_empties_the_word(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.begin("나", "claude:b");
+    app.ask(0, "a", Some("rm"));
+    app.ask(1, "b", Some("rm"));
+    app.keys("escape cmd-i up");
+    app.text("rm");
+    let other = if app.selected() == "claude:a" {
+        "session-claude:b"
+    } else {
+        "session-claude:a"
+    };
+    let spot = app.cx.debug_bounds(other).unwrap().center();
+    app.cx.simulate_click(
+        spot,
+        Modifiers {
+            platform: true,
+            ..Default::default()
+        },
+    );
+    app.wait(500);
+    app.keys("cmd-y");
+    assert!(app.calls().is_empty());
+}
+
+#[gpui::test]
+async fn leaving_the_bots_screen_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-keep");
+    let mut app = App::open(cx).await;
+    app.with_bot(&repo, true);
+    app.keys("escape escape cmd-shift-b");
+    app.click("bot-이름");
+    app.keys("cmd-a");
+    app.text("새 이름");
+    app.keys("cmd-shift-b");
+    assert_ne!(app.purpose(), Purpose::Crew);
+    assert_eq!(app.library(&repo).bots().0[0].name, "새 이름");
+}
