@@ -256,6 +256,28 @@ impl Jihwi {
         matches!(check, Some(CheckState::Running(_)))
     }
 
+    pub(crate) fn check_stale(&self, address: &str) -> bool {
+        let check = self.checks.get(address).map(|c| &c.state);
+        matches!(check, Some(CheckState::Stale))
+    }
+
+    /// 앞의 결과를 버리고 다시 실행하게 한다.
+    pub(crate) fn resume_checks(&mut self, address: &str) {
+        if let Some(check) = self.checks.get_mut(address) {
+            if let CheckState::Running(stop) = &check.state {
+                stop.store(true, Ordering::Release);
+            }
+            check.state = CheckState::Stale;
+        }
+        if let Some(review) = self.reviews.get_mut(address) {
+            review.fails = 0;
+        }
+        let mut own = self.works.list.iter_mut();
+        if let Some(work) = own.find(|w| w.record.address == address) {
+            work.interrupted = false;
+        }
+    }
+
     /// 완료 명령을 앱이 돌려 본 결과
     pub(crate) fn check_fact(&self, address: &str) -> Option<String> {
         let check = self.checks.get(address)?;

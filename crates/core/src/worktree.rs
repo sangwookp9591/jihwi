@@ -256,6 +256,24 @@ pub fn latest(cwd: &Path, base_ref: &str) -> (String, Option<String>) {
 }
 
 /// `base` 뒤의 커밋, 커밋하지 않은 변경, 새 파일을 모두 담은 변경. 사용자의 인덱스는 건드리지 않는다.
+/// 시작한 커밋 뒤로 저장소에 생긴 일. 앱이 git에 직접 묻는다.
+pub fn since(cwd: &Path, base: &str) -> Result<String> {
+    let new = ask(cwd, &["rev-list", &format!("{base}..HEAD")])?;
+    let count = new.lines().count();
+    let mut text = format!("일을 시작한 뒤 생긴 커밋: {count}개");
+    if let Some(first) = new.lines().next() {
+        let held = ask(cwd, &["branch", "--remotes", "--contains", first])?;
+        text += match held.is_empty() {
+            true => ". 원격 추적 브랜치에는 없음",
+            false => ". 원격 추적 브랜치에 있음",
+        };
+    }
+    if ask(cwd, &["remote"])?.is_empty() {
+        text += ". 연결된 원격 저장소 없음";
+    }
+    Ok(text)
+}
+
 pub fn changes(cwd: &Path, base: Option<&str>) -> Result<String> {
     let repo = Repo::find(cwd).context("git 저장소가 아니라 변경을 읽지 못함")?;
     // 그사이 다른 브랜치로 옮겼으면 갈라진 곳부터 본다.

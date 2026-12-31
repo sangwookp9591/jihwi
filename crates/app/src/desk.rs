@@ -23,6 +23,7 @@ pub(crate) enum Leaf {
 enum Do {
     See(i64),
     Settle(i64, Status),
+    Recheck(i64),
     Forget(i64),
     Keep(String, memory::Status),
     Erase(String),
@@ -61,6 +62,7 @@ impl Jihwi {
             let rest = match e.status {
                 Status::Ready | Status::Running => vec![to("그만두기", Status::Dropped)],
                 Status::Person => vec![
+                    ("다시 확인", Do::Recheck(e.id)),
                     to("다시 맡기기", Status::Ready),
                     to("끝난 것으로 하기", Status::Done),
                     to("그만두기", Status::Dropped),
@@ -189,6 +191,7 @@ impl Jihwi {
         };
         match act {
             Do::See(id) => return self.see_errand(id, window, cx),
+            Do::Recheck(id) => self.recheck_errand(id, cx),
             Do::Settle(id, to) => self.settle_errand(id, to, cx),
             Do::Forget(id) => self.forget_errand(id),
             Do::Keep(text, to) => memory(&|l| l.settle_memory(&bot, &text, to)),
@@ -221,7 +224,7 @@ impl Jihwi {
         match self.crew.leaf {
             Leaf::Setup => String::new(),
             Leaf::Errands => format!(
-                "앱이 완료 명령을 돌리고 다른 모델이 완료 기준을 확인해야 끝냅니다.\n{}",
+                "앱이 확인 명령을 실행하고 다른 모델이 완료 기준을 확인해야 끝냅니다.\n{}",
                 self.errand_tally(bot)
             ),
             Leaf::Memory => {

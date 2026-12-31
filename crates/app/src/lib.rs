@@ -22,6 +22,7 @@ pub mod plan;
 mod processes;
 pub mod progress;
 mod proofs;
+mod prose;
 pub mod run;
 pub mod settings;
 mod snooze;

@@ -2527,7 +2527,9 @@ impl Jihwi {
         theme: Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        // 봇의 칸을 고치는 중이면 그 칸 아래에 적는다.
         let warning = self.works.warning.clone();
+        let warning = warning.filter(|_| !self.crew_editing());
         let picked_badge = (self.browsing() && !self.picked.is_empty())
             .then(|| format!("선택 {}개", self.picked.len()));
         let target_badge = self.bot_open().then(|| match self.mention_state(cx) {
@@ -2644,6 +2646,7 @@ impl Jihwi {
             }))
             .children(warning.map(|text| {
                 div()
+                    .debug_selector(|| "line-warning".into())
                     .flex_none()
                     .max_w(px(640.0))
                     .truncate()

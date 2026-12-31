@@ -23,6 +23,7 @@ use jihwi_core::{
     model::{Certainty, Fact, LinkKind},
     plan::{Kind, Pattern, Piece, Plan},
     qa::Tool,
+    ran::{End, Ran, Runs},
     review::Verdict,
     routing::Duty,
     run::{Journal, Phase, Run},
@@ -4448,15 +4449,15 @@ async fn bots_are_made_changed_and_removed_in_the_app(cx: &mut TestAppContext) {
     app.keys("cmd-a");
     app.text("화면 봇");
     app.keys("enter");
-    app.row(14);
+    app.row(15);
     app.click("bot-직접 일할 때의 권한");
-    app.row(12);
+    app.row(13);
     app.click("bot-모델");
     let bot = app.library(&repo).bots().0.remove(0);
     assert_eq!((bot.name.as_str(), bot.grant), ("화면 봇", Grant::Edits));
     assert_eq!(bot.model.as_deref(), Some("opus"));
 
-    app.row(5);
+    app.row(6);
     app.click("bot-맡은 세션");
     app.keys("enter");
     app.keys("escape");
@@ -4669,6 +4670,174 @@ async fn what_nobody_could_check_waits_for_a_person(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn the_app_runs_the_command_of_the_bot_and_shows_what_ran(cx: &mut TestAppContext) {
+    let repo = Repo::new("errand-check");
+    let mut app = App::open(cx).await;
+    let asked = app.give(&repo, vec![verdict(Mark::Unknown)]);
+    let ran = Runs {
+        list: vec![Ran {
+            command: "node measure.js 375".into(),
+            output: "scrollWidth 375".into(),
+            end: End::Good,
+            stale: false,
+        }],
+        cut: false,
+    };
+    app.view.update(&mut app.cx, |v, _| {
+        v.replace_runs(Arc::new(move |address| {
+            assert_eq!(address, "claude:hand");
+            Ok(ran.clone())
+        }));
+    });
+    // 밖으로 내보내는 명령은 받지 않고 적던 것을 남긴다.
+    app.click("봇");
+    app.row(5);
+    app.click("bot-확인 명령");
+    app.text("git push");
+    app.keys("enter");
+    app.keys("escape");
+    assert!(app.view.read_with(&app.cx, |v, _| v.warning().is_none()));
+    app.row(5);
+    app.click("bot-확인 명령");
+    app.text("git push");
+    app.keys("enter");
+    assert_eq!(app.library(&repo).bots().0[0].check, "");
+    assert!(app.cx.debug_bounds("field-warning").is_some());
+    assert!(app.cx.debug_bounds("line-warning").is_none(), "한 곳에만");
+    app.keys("cmd-a");
+    app.text("test -f done.txt");
+    app.keys("enter");
+    assert_eq!(app.library(&repo).bots().0[0].check, "test -f done.txt");
+    assert!(app.view.read_with(&app.cx, |v, _| v.warning().is_none()));
+
+    let settle = |app: &mut App| {
+        app.wait(300);
+    };
+    app.log.lock().unwrap().code = 1;
+    app.reply("다 했습니다");
+    settle(&mut app);
+    let calls = app.calls();
+    assert!(
+        calls[0].contains("완료 명령을 직접 실행했는데 실패"),
+        "{calls:?}"
+    );
+    assert!(
+        asked.lock().unwrap().0.is_empty(),
+        "실패한 채로 판정하지 않는다"
+    );
+
+    app.log.lock().unwrap().code = 0;
+    app.reply("고쳤습니다");
+    settle(&mut app);
+    let prompt = asked.lock().unwrap().0[0].clone();
+    for part in [
+        "$ test -f done.txt\n종료 코드 0",
+        "node measure.js 375",
+        "scrollWidth 375",
+        "명령 1개 가운데 push, deploy, publish, pay가 든 것: 없음",
+        "일을 시작한 뒤 생긴 커밋: 0개. 연결된 원격 저장소 없음",
+    ] {
+        assert!(prompt.contains(part), "{part} 없음\n{prompt}");
+    }
+    assert_eq!(app.errands()[0].status, Status::Person);
+
+    // 세션을 다시 시키지 않고, 바꾼 명령으로 다시 확인한다.
+    app.calls();
+    app.keys("escape");
+    app.click("봇");
+    app.click("bot-맡은 일");
+    app.click("desk-0-다시 확인");
+    settle(&mut app);
+    assert_eq!(app.errands()[0].status, Status::Done);
+    assert_eq!(asked.lock().unwrap().0.len(), 2);
+    assert!(app.calls().is_empty());
+}
+
+/// 앱을 다시 켜면 일을 마친 세션은 앱에 붙어 있지 않다.
+#[gpui::test]
+async fn an_errand_of_a_closed_session_is_checked_again(cx: &mut TestAppContext) {
+    let repo = Repo::new("errand-closed");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    app.reviewers(Vec::new());
+    let asked = app.inspectors(vec![verdict(Mark::Fail), verdict(Mark::Pass)]);
+    let mut bot = keeper::templates()[0].0.clone();
+    bot.check = "test -f done.txt".into();
+    app.library(&repo).save_bot(&bot).unwrap();
+    let journal = app.journal(&repo);
+    let now = jiff::Timestamp::now().as_second();
+    journal.add_errand(&chore(&repo, "a"), now).unwrap();
+    let owner = "claude:closed";
+    let id = journal.errands(9).unwrap()[0].id;
+    journal.claim_errand(id, owner, now).unwrap();
+    journal.stop_errand(id, owner, "확인 못 함").unwrap();
+    let hands = bot.id.clone();
+    app.edit_settings(|s| {
+        s.hands.insert(owner.into(), hands);
+    });
+    app.view.update(&mut app.cx, |v, cx| {
+        v.set_facts(vec![external(owner, 5)], cx)
+    });
+    app.keys("cmd-shift-b");
+    app.now();
+    app.click("bot-맡은 일");
+
+    let again = |app: &mut App, code: i32| {
+        app.log.lock().unwrap().code = code;
+        app.click("desk-0-다시 확인");
+        app.wait(300);
+        app.errands()[0].clone()
+    };
+    let busy = again(&mut app, 0);
+    assert_eq!(busy.note, "확인 못 함", "일하는 중이면 기다린다");
+    let mut rest = external(owner, 5);
+    if let Fact::Node { state, .. } = &mut rest {
+        *state = "idle".into();
+    }
+    app.view
+        .update(&mut app.cx, |v, cx| v.set_facts(vec![rest], cx));
+
+    let failed = again(&mut app, 1);
+    assert_eq!(failed.status, Status::Person);
+    assert!(failed.note.contains("test -f done.txt"), "{}", failed.note);
+    assert!(asked.lock().unwrap().0.is_empty());
+
+    let failed = again(&mut app, 0);
+    assert_eq!(failed.status, Status::Person);
+    assert!(asked.lock().unwrap().0[0].contains("지난 답"));
+
+    let done = again(&mut app, 0);
+    assert_eq!((done.status, done.attempts), (Status::Done, 1));
+    assert_eq!(app.sessions(), 0, "세션을 새로 띄우지 않는다");
+}
+
+#[gpui::test]
+async fn a_renamed_bot_does_not_number_the_next_name(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-name");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    let mut old = keeper::templates()[4].0.clone();
+    old.name = "이름 바꾼 봇".into();
+    app.library(&repo).save_bot(&old).unwrap();
+    app.keys("cmd-shift-b");
+    for name in ["새 봇", "새 봇 2"] {
+        app.click("crew-new");
+        app.click("template-4");
+        app.keys("escape");
+        let bots = app.library(&repo).bots().0;
+        assert!(bots.iter().any(|b| b.name == name), "{name} 없음");
+    }
+    let ids: std::collections::BTreeSet<_> = app
+        .library(&repo)
+        .bots()
+        .0
+        .into_iter()
+        .map(|b| b.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+}
+
+#[gpui::test]
 async fn an_errand_can_be_dropped_and_given_again(cx: &mut TestAppContext) {
     let repo = Repo::new("errand-drop");
     let mut app = App::open(cx).await;
@@ -4771,18 +4940,18 @@ async fn a_scheduled_errand_runs_once_and_never_piles_up(cx: &mut TestAppContext
     app.edit_settings(|s| s.recent_folders = vec![repo.top().display().to_string()]);
     app.click("봇");
     app.click("template-3");
-    app.row(11);
+    app.row(12);
     app.click("bot-저절로 시작");
     assert!(app.warning().contains("먼저 정하세요"), "{}", app.warning());
-    app.row(8);
+    app.row(9);
     app.click("bot-매번 할 일");
     app.keys("cmd-a");
     app.text("어제 바뀐 것 정리");
     app.keys("enter");
-    app.row(9);
+    app.row(10);
     app.click("bot-일할 폴더");
     app.keys("enter");
-    app.row(10);
+    app.row(11);
     app.click("bot-시작할 때");
     app.keys("cmd-a");
     app.text("아무 때나");
@@ -4791,7 +4960,7 @@ async fn a_scheduled_errand_runs_once_and_never_piles_up(cx: &mut TestAppContext
     app.keys("cmd-a");
     app.text("매일 9:00");
     app.keys("enter");
-    app.row(11);
+    app.row(12);
     app.click("bot-저절로 시작");
     let bot = app.library(&repo).bots().0.remove(0);
     assert!(bot.on, "{}", app.warning());
@@ -4878,7 +5047,7 @@ async fn a_bot_is_edited_in_its_own_row(cx: &mut TestAppContext) {
     set.cron = Some("0 9 * * *".into());
     app.library(&repo).save_bot(&set).unwrap();
     app.now();
-    app.row(10);
+    app.row(11);
     app.click("bot-시작할 때");
     assert_eq!(app.typed(), "매일 오전 9:00");
     app.keys("enter");

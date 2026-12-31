@@ -295,6 +295,9 @@ pub struct Bot {
     /// 맡은 일이 끝났다고 볼 기준. 비어 있으면 맡긴 일에서 요구한 것이 기준이다.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub done_when: String,
+    /// 일이 끝날 때마다 앱이 일할 폴더에서 실행할 명령. 사람만 정한다.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub check: String,
     /// 정해 둔 때마다 할 일
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub duty: String,

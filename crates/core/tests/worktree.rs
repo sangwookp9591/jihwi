@@ -311,3 +311,32 @@ fn a_repository_inside_another_is_a_different_project() {
     let plain = TempDir::new("same-plain");
     assert!(!same_project(&outer.0, &plain.0));
 }
+
+#[test]
+fn the_app_counts_commits_itself() {
+    let folder = std::env::temp_dir().join(format!("jihwi-since-{}", std::process::id()));
+    let (here, far) = (folder.join("here"), folder.join("far.git"));
+    std::fs::create_dir_all(&here).unwrap();
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(&here)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{args:?}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "처음"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    let since = || jihwi_core::worktree::since(&here, &base).unwrap();
+    assert!(since().contains("커밋: 0개. 연결된 원격 저장소 없음"));
+    git(&["init", "-q", "--bare", far.to_str().unwrap()]);
+    git(&["remote", "add", "origin", far.to_str().unwrap()]);
+    git(&["commit", "-q", "--allow-empty", "-m", "하나"]);
+    assert!(since().ends_with("커밋: 1개. 원격 추적 브랜치에는 없음"));
+    git(&["push", "-q", "origin", "HEAD:main"]);
+    assert!(since().ends_with("커밋: 1개. 원격 추적 브랜치에 있음"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}

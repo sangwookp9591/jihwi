@@ -24,6 +24,7 @@ use crate::{
     command::Bot,
     crew_map::is_group,
     frame::COLUMN,
+    prose,
     theme::{Theme, color, state_label},
     view::{Detail, Jihwi, one_line, row},
     work::Mode,
@@ -444,7 +445,8 @@ impl Jihwi {
         let count = self.bot_sessions().len();
         let thinking = self.bot.thinking.as_ref().map(|(m, _)| m.clone());
         let empty = self.bot.log.is_empty() && thinking.is_none();
-        let lines = self.bot.log.iter().map(|turn| match turn.role {
+        let lines = self.bot.log.iter().enumerate();
+        let lines = lines.map(|(at, turn)| match turn.role {
             BotRole::User => div()
                 .px(px(10.0))
                 .py(px(6.0))
@@ -461,7 +463,12 @@ impl Jihwi {
                         .text_color(muted)
                         .child(format!("Jihwi · {}", ago_at(turn.at))),
                 )
-                .child(turn.text.clone()),
+                .child(prose::render(
+                    &format!("bot-{at}"),
+                    &turn.text,
+                    theme,
+                    |_, _| None,
+                )),
             BotRole::System => div()
                 .px(px(8.0))
                 .py(px(4.0))

@@ -19,6 +19,7 @@ use crate::{
     control::session_id,
     model::{Batch, Fact},
     provider::text,
+    ran::Runs,
     session::{Line, Provider, protocol::claude_tool},
 };
 
@@ -132,6 +133,22 @@ pub fn vitals(home: &Path, batches: &mut [Batch]) -> HashMap<String, Vital> {
 
 /// 사람과 에이전트가 주고받은 최근 대화
 pub fn history(address: &str) -> Result<Vec<Line>> {
+    let (provider, path) = file(address)?;
+    let mut lines = lines(provider, &tail(&path, LONG_TAIL)?);
+    let extra = lines.len().saturating_sub(HISTORY);
+    lines.drain(..extra);
+    Ok(lines)
+}
+
+/// 세션이 실행한 명령과 출력. 그림을 읽으면 기록이 빠르게 커져서 더 길게 읽는다.
+pub fn runs(address: &str) -> Result<Runs> {
+    const RUNS_TAIL: u64 = 32 * 1024 * 1024;
+    let (provider, path) = file(address)?;
+    let cut = std::fs::metadata(&path)?.len() > RUNS_TAIL;
+    Ok(Runs::read(provider, &tail(&path, RUNS_TAIL)?, cut))
+}
+
+fn file(address: &str) -> Result<(Provider, PathBuf)> {
     let home = std::env::home_dir().context("홈 폴더를 찾을 수 없음")?;
     let (provider, id) = session_id(address).context("대화 기록이 없는 세션")?;
     let known = SEEN
@@ -142,10 +159,7 @@ pub fn history(address: &str) -> Result<Vec<Line>> {
     let path = known
         .or_else(|| locate(&home, &home.join(".claude"), provider, id))
         .context("대화 기록을 찾을 수 없음")?;
-    let mut lines = lines(provider, &tail(&path, LONG_TAIL)?);
-    let extra = lines.len().saturating_sub(HISTORY);
-    lines.drain(..extra);
-    Ok(lines)
+    Ok((provider, path))
 }
 
 fn locate(home: &Path, claude: &Path, provider: Provider, id: &str) -> Option<PathBuf> {

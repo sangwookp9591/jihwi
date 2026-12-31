@@ -53,7 +53,7 @@ pub(crate) struct Review {
     /// 사람이 시킨 뒤로 문제가 나온 횟수
     rounds: u32,
     /// 사람이 시킨 뒤로 완료 명령이 실패한 횟수
-    fails: u32,
+    pub(crate) fails: u32,
     /// 지금 차례를 앱이 시켰는지
     sent: bool,
     /// 마지막으로 본 변경. 그대로면 다시 보지 않는다.
@@ -262,17 +262,30 @@ impl Jihwi {
         if self.works.seat_of(address).is_some() || self.halted(address) {
             return;
         }
-        let Ok(outcome) = outcome else {
-            return;
-        };
         // 봇이 맡은 일은 리뷰를 정하지 않았어도 명령이 실패한 채로 끝내지 않는다.
         let hand = self.works.settings.hands.contains_key(address);
+        let Ok(outcome) = outcome else {
+            // 실행하지 못했다는 사실도 판정하는 쪽이 본다.
+            if hand {
+                self.look_after(address, cx);
+            }
+            return;
+        };
         if self.rule_of(address).is_none() && self.qa_of(address).is_none() && !hand {
             self.look_after(address, cx);
             return;
         }
         if outcome.passed() {
             self.review_changes(address, Some(outcome.evidence(command)), cx);
+            return;
+        }
+        if hand && self.record(address).is_none() {
+            self.leave_errand(
+                address,
+                &outcome.evidence(command),
+                "완료 명령이 실패함",
+                cx,
+            );
             return;
         }
         let review = self.reviews.entry(address.to_owned()).or_default();

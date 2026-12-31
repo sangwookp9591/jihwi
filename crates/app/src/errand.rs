@@ -18,10 +18,12 @@ use jihwi_core::{
     errand::{self, Claim, Errand, LEASE, Mark, Status, Task, Verdict},
     keeper, ledger,
     plan::Assigned,
+    ran::Runs,
     review::Reviewer,
     routing::Duty,
     run::{Journal, MAX_ATTEMPTS, Proof},
     session::{Line, Spec, State},
+    transcript,
     workflow::PER_DAY,
     worktree,
 };
@@ -29,12 +31,16 @@ use jihwi_core::{
 use crate::{
     alert::Alert,
     crew::last_said,
+    progress::Progress,
     view::{Detail, Jihwi, one_line},
     work::Mode,
 };
 
 pub type InspectTask =
     Arc<dyn Fn(&Assigned, PathBuf, &str, &AtomicBool) -> Result<Verdict> + Send + Sync>;
+
+/// 세션의 주소로 실행한 명령을 읽는다.
+pub type RunsTask = Arc<dyn Fn(&str) -> Result<Runs> + Send + Sync>;
 
 /// 화면에 보여 줄 끝난 일의 수
 const SHOWN: usize = 100;
@@ -49,11 +55,14 @@ pub(crate) struct Errands {
     judging: HashMap<i64, Arc<AtomicBool>>,
     /// 확인을 통과한 뒤로 세션이 다시 일하지 않은 일
     fresh: HashSet<i64>,
+    /// 앱에 붙어 있지 않은 세션의 마지막 답. 다시 확인하려고 기록에서 읽는다.
+    heard: HashMap<String, String>,
     /// 지금 시작할 수 없는 일과 다시 볼 때, 이유
     held: HashMap<i64, (i64, String)>,
     /// 사람이 눌러 맡긴 일. 멈춰 둔 동안에도 시작한다.
     pub pressed: HashSet<i64>,
     pub inspect: InspectTask,
+    pub ran: RunsTask,
 }
 
 impl Default for Errands {
@@ -62,9 +71,11 @@ impl Default for Errands {
             list: Vec::new(),
             judging: HashMap::new(),
             fresh: HashSet::new(),
+            heard: HashMap::new(),
             pressed: HashSet::new(),
             held: HashMap::new(),
             inspect: Arc::new(|by, cwd, prompt, stop| errand::inspect(by, &cwd, prompt, stop)),
+            ran: Arc::new(transcript::runs),
         }
     }
 }
@@ -76,6 +87,10 @@ fn now() -> i64 {
 impl Jihwi {
     pub fn replace_inspect(&mut self, inspect: InspectTask) {
         self.errands.inspect = inspect;
+    }
+
+    pub fn replace_runs(&mut self, ran: RunsTask) {
+        self.errands.ran = ran;
     }
 
     pub fn errands(&self) -> &[Errand] {
@@ -119,14 +134,31 @@ impl Jihwi {
 
     /// 담당 세션에 완료 명령과 시작한 커밋을 적어 둔다.
     fn settle_in(&mut self, id: i64, address: &str, folder: &std::path::Path) {
-        let key = folder.to_string_lossy();
-        if !self.checks.contains_key(address)
-            && let Some(command) = self.works.settings.folder_checks.get(&*key).cloned()
-        {
-            self.set_check(address, &command, folder.to_owned());
-        }
+        self.arm_check(address);
         let base = worktree::Repo::find(folder).map(|r| r.base);
         self.book(|j| j.start_errand(id, base.as_deref()));
+    }
+
+    /// 담당 세션의 완료 명령을 봇과 폴더에 정해 둔 것으로 맞춘다. 봇의 것이 먼저다.
+    fn arm_check(&mut self, address: &str) {
+        let Some(errand) = self.errand_of(address) else {
+            return;
+        };
+        let folder = errand.folder.clone();
+        let own = self.worker(&errand.bot).map(|b| b.check);
+        let own = own.filter(|c| !c.trim().is_empty());
+        let now = self.checks.get(address).map(|c| c.command.clone());
+        let shared = || {
+            let key = folder.to_string_lossy();
+            self.works.settings.folder_checks.get(&*key).cloned()
+        };
+        // 세션에서 따로 정한 명령은 봇에 정한 것이 없을 때만 그대로 둔다.
+        let Some(command) = own.or_else(|| now.is_none().then(shared).flatten()) else {
+            return;
+        };
+        if now.as_ref() != Some(&command) {
+            self.set_check(address, &command, folder);
+        }
     }
 
     fn errand_of(&self, address: &str) -> Option<&Errand> {
@@ -210,6 +242,9 @@ impl Jihwi {
             }
             Status::Running => "하는 중".into(),
             Status::Done => "끝냄".into(),
+            Status::Person if self.errands.judging.contains_key(&errand.id) => {
+                "다시 확인 중".into()
+            }
             Status::Person => "사람이 정해야 함".into(),
             Status::Dropped => "그만둠".into(),
         };
@@ -436,9 +471,17 @@ impl Jihwi {
             return;
         }
         let answer = self.record(address).and_then(|r| last_said(&r.lines));
-        let Some(answer) = answer else {
+        let Some(answer) = answer.or_else(|| self.errands.heard.get(address).cloned()) else {
             return;
         };
+        // 앱을 껐다 켰거나 봇의 명령을 바꿨으면 지금 결과로 먼저 실행한다. 끝나면 다시 온다.
+        self.arm_check(address);
+        if self.check_stale(address) {
+            self.run_check(address, cx);
+        }
+        if self.checking(address) {
+            return;
+        }
         let by = match self.judge_model(address) {
             Ok(by) => by,
             Err(e) => {
@@ -452,6 +495,7 @@ impl Jihwi {
             done_when: errand.done_when.clone(),
             answer: answer.clone(),
             checked: self.checked_facts(address),
+            ran: String::new(),
             diff: String::new(),
         };
         let stop = Arc::new(AtomicBool::new(false));
@@ -459,10 +503,22 @@ impl Jihwi {
         cx.notify();
         let (inspect, mine) = (self.errands.inspect.clone(), stop.clone());
         let address = address.to_owned();
+        let (ran, wanted) = (self.errands.ran.clone(), address.clone());
         cx.spawn(async move |this, cx| {
             let (cwd, base) = (errand.folder.clone(), errand.base.clone());
             let verdict = cx
                 .background_spawn(async move {
+                    match ran(&wanted) {
+                        Ok(runs) => {
+                            claim.checked.extend(runs.sent_out());
+                            claim.ran = runs.shown();
+                        }
+                        Err(e) => claim
+                            .checked
+                            .push(format!("세션이 실행한 명령의 기록을 읽지 못함. {e:#}")),
+                    }
+                    let base_facts = base.as_deref().map(|b| worktree::since(&cwd, b));
+                    claim.checked.extend(base_facts.and_then(Result::ok));
                     // 저장소가 아니면 답과 파일만 보고 판단한다.
                     claim.diff = worktree::changes(&cwd, base.as_deref()).unwrap_or_default();
                     inspect(&by, cwd, &errand::prompt(&claim), &stop)
@@ -517,6 +573,9 @@ impl Jihwi {
                     let title = format!("{name}: 일을 끝냄");
                     self.tell_person(address, title, one_line(errand.title()), cx);
                 }
+            }
+            Mark::Fail if self.record(address).is_none() => {
+                self.leave_errand(address, &text, "완료 기준에 맞지 않음", cx);
             }
             Mark::Fail => {
                 let again = self.book(|j| j.fail_errand(errand.id, address, &text, second));
@@ -589,6 +648,71 @@ impl Jihwi {
         self.select(at, window, cx);
         self.detail = Detail::Open;
         cx.notify();
+    }
+
+    /// 일을 다시 시키지 않고 완료 명령과 완료 기준만 다시 확인한다.
+    pub(crate) fn recheck_errand(&mut self, id: i64, cx: &mut Context<Self>) {
+        let found = self.errands.list.iter().find(|e| e.id == id);
+        let owner = found.and_then(|e| e.owner.clone());
+        let Some(owner) = owner else {
+            self.works.warning = Some("맡았던 세션이 없음. 다시 맡기세요".into());
+            return;
+        };
+        let held = self.record(&owner).map(|r| r.state);
+        let busy = match held {
+            Some(state) => state != State::Idle,
+            None => self
+                .node(&owner)
+                .is_some_and(|n| matches!(self.progress(n), Progress::Working | Progress::Waiting)),
+        };
+        if busy {
+            self.works.warning = Some("맡았던 세션이 쉬고 있을 때만 다시 확인할 수 있음".into());
+            return;
+        }
+        // 사람이 누른 것이므로 멈춘 표시와 실패한 횟수를 이어 세지 않는다.
+        self.resume_checks(&owner);
+        if held.is_some() {
+            self.judge_errand(&owner, cx);
+            cx.notify();
+            return;
+        }
+        // 앱을 다시 켠 뒤라 세션이 붙어 있지 않으면 CLI가 남긴 대화에서 마지막 답을 읽는다.
+        let read = self.works.read.clone();
+        cx.spawn(async move |this, cx| {
+            let wanted = owner.clone();
+            let lines = cx.background_spawn(async move { read(&wanted) }).await;
+            this.update(cx, |this, cx| {
+                match lines.map(|lines| last_said(&lines)) {
+                    Ok(Some(answer)) => {
+                        this.errands.heard.insert(owner.clone(), answer);
+                        this.judge_errand(&owner, cx);
+                    }
+                    Ok(None) => this.works.warning = Some("맡았던 세션의 답이 없음".into()),
+                    Err(e) => {
+                        let why = format!("맡았던 세션의 대화를 읽지 못함. {e:#}");
+                        this.works.warning = Some(Alert::failed(why));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 세션이 앱에 붙어 있지 않아 고치라고 보낼 수 없다. 본 것을 장부에 남기고 사람에게 맡긴다.
+    pub(crate) fn leave_errand(
+        &mut self,
+        address: &str,
+        seen: &str,
+        why: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.errand_of(address).map(|e| e.id) {
+            self.book(|j| j.stop_errand(id, address, seen));
+        }
+        self.call_person(address, format!("{why}. 다시 맡기면 새 세션이 고침"), cx);
     }
 
     pub(crate) fn settle_errand(&mut self, id: i64, to: Status, cx: &mut Context<Self>) {

@@ -23,7 +23,8 @@ use jihwi_core::{
     qa,
     routing::{Duty, Need},
     run::{Proof, Run},
-    session::{Grant, Line, State},
+    session::{Grant, Line, State, outbound},
+    verify,
     workflow::{Bot, Fire, PER_DAY, valid_id},
     worktree,
 };
@@ -59,6 +60,7 @@ enum Want {
     Name,
     Role,
     Done,
+    Check,
     Duty,
     When,
 }
@@ -87,6 +89,7 @@ enum Row {
     Name,
     Role,
     Done,
+    Check,
     Group,
     Handle,
     Auto,
@@ -101,12 +104,13 @@ enum Row {
     Remove,
 }
 
-const ROWS: [Row; 16] = [
+const ROWS: [Row; 17] = [
     Row::Errands,
     Row::Memory,
     Row::Name,
     Row::Role,
     Row::Done,
+    Row::Check,
     Row::Group,
     Row::Handle,
     Row::Auto,
@@ -128,6 +132,7 @@ impl Want {
             Self::Name => Row::Name,
             Self::Role => Row::Role,
             Self::Done => Row::Done,
+            Self::Check => Row::Check,
             Self::Duty => Row::Duty,
             Self::When => Row::When,
         })
@@ -991,7 +996,10 @@ impl Jihwi {
         match (self.crew.want, self.crew.leaf) {
             (Want::Work, Leaf::Setup) => return false,
             (Want::Work, _) => self.crew.leaf = Leaf::Setup,
-            _ => self.crew.want = Want::Work,
+            _ => {
+                self.crew.want = Want::Work;
+                self.works.warning = None;
+            }
         }
         self.clear_input(window, cx);
         cx.notify();
@@ -1168,8 +1176,12 @@ impl Jihwi {
         let Some(bot) = self.shown_bot().cloned() else {
             return true;
         };
+        if self.crew.want == Want::Work {
+            return true;
+        }
+        self.works.warning = None;
         match self.crew.want {
-            Want::Work => return true,
+            Want::Work => {}
             Want::Name if text.is_empty() => {
                 self.works.warning = Some("이름을 적으세요".into());
                 cx.notify();
@@ -1178,6 +1190,17 @@ impl Jihwi {
             Want::Name => self.change_bot(|bot| bot.name = one_line(text)),
             Want::Role => self.change_bot(|bot| bot.role = text.to_owned()),
             Want::Done => self.change_bot(|bot| bot.done_when = text.to_owned()),
+            Want::Check => {
+                if let Some(word) = outbound(text) {
+                    self.works.warning = Some(
+                        format!("일이 끝날 때마다 묻지 않고 실행하므로 ‘{word}’ 낱말이 든 명령은 저장하지 않음")
+                            .into(),
+                    );
+                    cx.notify();
+                    return false;
+                }
+                self.change_bot(|bot| bot.check = text.to_owned());
+            }
             Want::Duty => self.change_bot(|bot| {
                 bot.duty = text.to_owned();
                 bot.on &= !text.is_empty();
@@ -1192,7 +1215,6 @@ impl Jihwi {
                     cx.notify();
                     return false;
                 };
-                self.works.warning = None;
                 if let Some(journal) = &self.runs.journal {
                     let now = jiff::Timestamp::now().as_second();
                     journal.set_mark(&schedule_mark(&bot.id), now).ok();
@@ -1212,13 +1234,17 @@ impl Jihwi {
         };
         let taken =
             |text: &str, of: fn(&Bot) -> &str| self.flows.bots.iter().any(|b| of(b) == text);
-        let (id, name) = (bot.id.clone(), bot.name.clone());
-        let mut number = 2;
-        while taken(&bot.id, |b| &b.id) || taken(&bot.name, |b| &b.name) {
-            bot.id = format!("{id}-{number}");
-            bot.name = format!("{name} {number}");
-            number += 1;
-        }
+        // 이름을 바꾼 봇도 ID는 남는다. 따로 세야 첫 봇의 이름에 2가 붙지 않는다.
+        let free = |first: &str, gap: &str, of: fn(&Bot) -> &str| {
+            let rest = (2..).map(|n| format!("{first}{gap}{n}"));
+            let mut all = std::iter::once(first.to_owned()).chain(rest);
+            all.find(|t| !taken(t, of)).unwrap_or_default()
+        };
+        let (id, name) = (
+            free(&bot.id, "-", |b| &b.id),
+            free(&bot.name, " ", |b| &b.name),
+        );
+        (bot.id, bot.name) = (id, name);
         debug_assert!(valid_id(&bot.id));
         let blank = bot.role.is_empty();
         if let Err(e) = self.flows.library().and_then(|l| l.save_bot(&bot)) {
@@ -1255,6 +1281,10 @@ impl Jihwi {
             Row::Done => {
                 self.crew.want = Want::Done;
                 self.type_text(&bot.done_when, window, cx);
+            }
+            Row::Check => {
+                self.crew.want = Want::Check;
+                self.type_text(&bot.check, window, cx);
             }
             Row::Duty => {
                 self.crew.want = Want::Duty;
@@ -1343,6 +1373,12 @@ impl Jihwi {
             (None, _) => String::new(),
             (Some(_), Want::Name) => "봇 이름".into(),
             (Some(_), Want::Done) => "끝났다고 볼 수 있는 상태. 비우면 맡긴 일이 기준".into(),
+            (Some(bot), Want::Check) => {
+                let folder = bot.folder.as_deref();
+                let guess = folder.and_then(verify::suggest);
+                let guess = guess.unwrap_or_else(|| "sh check.sh".into());
+                format!("예: {guess}. 종료 코드 0이면 통과. 비우면 지웁니다")
+            }
             (Some(_), Want::Duty) => "정해 둔 때마다 할 일".into(),
             (Some(_), Want::When) => "예: 매일 9:00, 매주 월 9:00. 비우면 지웁니다".into(),
             (Some(_), _) if self.crew.leaf == Leaf::Memory => {
@@ -1506,13 +1542,7 @@ impl Jihwi {
                                 .mt(px(10.0))
                                 .overflow_hidden()
                                 .children(body),
-                        )
-                        .children(self.works.warning.clone().map(|text| {
-                            div()
-                                .mt(px(12.0))
-                                .text_color(color(text.ink(theme)))
-                                .child(text.to_string())
-                        })),
+                        ),
                 ),
         )
     }
@@ -1627,6 +1657,14 @@ impl Jihwi {
                     match bot.done_when.trim() {
                         "" => "맡긴 일에서 요구한 것을 기준으로 다른 모델이 확인합니다.".into(),
                         text => text.to_owned(),
+                    },
+                    "고치기".into(),
+                ),
+                Row::Check => (
+                    "확인 명령",
+                    match bot.check.trim() {
+                        "" => "없음. 적어 두면 일이 끝날 때마다 앱이 직접 실행하고, 실패하면 돌려보냅니다.".into(),
+                        command => format!("$ {command}"),
                     },
                     "고치기".into(),
                 ),
@@ -1788,6 +1826,14 @@ impl Jihwi {
             .gap(px(6.0))
             .child(div().font_weight(FontWeight::MEDIUM).child(name))
             .child(self.field(true, theme))
+            .children(self.works.warning.clone().map(|text| {
+                div()
+                    .debug_selector(|| "field-warning".into())
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(color(text.ink(theme)))
+                    .child(text.to_string())
+            }))
             .child(
                 div()
                     .flex()

@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-use gpui::{AppContext, HeadlessAppContext, WindowHandle, px, size};
+use gpui::{AnyWindowHandle, AppContext, HeadlessAppContext, WindowHandle, px, size};
 use jihwi_app::{
     command::{
         self, CleanUp, Delete, Dismiss, MoveDown, MoveRight, MoveUp, NewWork, Open, OpenSettings,
@@ -364,9 +364,7 @@ fn works(
     press(cx, Box::new(Dismiss))?;
     if let Some(sink) = &*sink.lock().unwrap() {
         sink(Update::Settled("1".into()));
-        sink(Update::Text(
-            "중복 요청 방지를 넣었고 테스트가 모두 통과합니다.".into(),
-        ));
+        sink(Update::Text(ANSWER.into()));
         sink(Update::Usage(Usage {
             used: 63_000,
             size: Some(400_000),
@@ -375,6 +373,10 @@ fn works(
         sink(Update::Idle);
     }
     shot(cx, "answered")?;
+    // 지도와 나란히 두면 좁은 폭에서 표가 어떻게 접히는지 보인다.
+    press(cx, Box::new(command::ToggleChatWide))?;
+    shot(cx, "answered-narrow")?;
+    press(cx, Box::new(command::ToggleChatWide))?;
     // `모든 키`를 누르고 닫은 뒤, 채팅의 `세션 설정` 단추를 누른다.
     let presses = [(721.0, 776.0), (1125.0, 84.0)].map(|(x, y)| gpui::point(px(x), px(y)));
     for (at, down) in presses.into_iter().flat_map(|at| [(at, true), (at, false)]) {
@@ -762,10 +764,24 @@ fn flows(
     )?;
     crew(&[back], "bots")?;
     crew(&[next; 10], "bots-last")?;
-    crew(&[up; 15], "bots-top")?;
+    crew(&[up; 20], "bots-top")?;
     crew(&[go], "bots-errands")?;
     crew(&[back, next, go], "bots-memory")?;
     crew(&[back, next, next, go], "bots-edit")?;
+    crew(&[back, next, next, go], "bots-check")?;
+    window.update(cx, |view, window, cx| {
+        view.type_text("npm test && git push", window, cx)
+    })?;
+    let mut crew = |keys: &[fn() -> Box<dyn gpui::Action>], file: &str| -> anyhow::Result<()> {
+        for key in keys {
+            cx.update_window(any, |_, window, cx| window.dispatch_action(key(), cx))?;
+            cx.run_until_parked();
+        }
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+        Ok(())
+    };
+    crew(&[go], "bots-refused")?;
     crew(&[back, up, up], "bots-back")?;
     crew(&[|| Box::new(command::Bot)], "bots-ask")?;
     window.update(cx, |view, _, cx| view.flow_tick(&jiff::Zoned::now(), cx))?;
@@ -947,6 +963,33 @@ impl Agent for Still {
     }
 }
 
+/// 표, 목록, 코드가 함께 든 답
+const ANSWER: &str = "\
+환불 API에 중복 요청 방지를 넣었고, 완료 기준 3개를 **모두 확인했습니다.** 커밋은 하지 않았습니다.
+
+## 확인한 방법과 결과
+
+| 기준 | 확인한 방법 | 결과 |
+|---|---|---|
+| 1. 두 번 보내도 한 번만 환불 | `cargo test -p refund` 실행 | 24개 통과, 같은 키로 보낸 두 번째 요청은 첫 결과를 그대로 돌려줌 |
+| 2. 기존 요청 | 키 없이 보냄 | 전과 같음 |
+| 3. 키 보관 | `expires_at`을 하루 뒤로 옮김 | 지워짐 |
+
+**확인하다 고친 것**
+- **키가 빈 글자일 때:** 모든 요청이 같은 키로 묶였습니다. `400`으로 거절하게 했습니다.
+- 표 이름은 [멱등 키 문서](https://example.com/idempotency)를 따랐습니다.
+  - 옛 이름은 ~~refund_keys~~입니다.
+
+```sql
+CREATE TABLE idempotency_keys (key TEXT PRIMARY KEY, expires_at TEXT);
+```
+
+### 확인하지 못한 것
+1. 동시에 1,000건을 보내는 경우
+2. 운영 DB에서 걸리는 시간
+
+> 운영에 올리기 전에 옛 키를 지우는 작업을 함께 켜세요.";
+
 fn main() -> anyhow::Result<()> {
     let out = PathBuf::from(
         std::env::args()
@@ -1023,10 +1066,73 @@ fn main() -> anyhow::Result<()> {
     let window = show(&mut cx, &large(), DARK)?;
     let any = window.into();
     cx.capture_screenshot(any)?.save(out.join("large.png"))?;
-    let mut times = Vec::new();
-    for _ in 0..500 {
-        let start = Instant::now();
+    frames(&mut cx, any, "지도")?;
+    // 표와 목록이 든 답 40개. 화면 밖의 답도 자리를 재야 해서 채팅에서 가장 무거운 경우다.
+    let plain = ANSWER.replace(['#', '*', '|', '`', '>', '-', '~'], "");
+    for (name, text) in [("글만 있는 채팅", plain.as_str()), ("긴 채팅", ANSWER)] {
+        let any = chat(&mut cx, text)?;
+        cx.capture_screenshot(any)?
+            .save(out.join("long-chat.png"))?;
+        frames(&mut cx, any, name)?;
+    }
+    Ok(())
+}
+
+/// 같은 답을 40번 한 세션을 연다.
+fn chat(cx: &mut HeadlessAppContext, text: &str) -> anyhow::Result<AnyWindowHandle> {
+    let folder = "/tmp/jihwi-preview/chat";
+    std::fs::create_dir_all(folder)?;
+    let mut fact = node("claude:chat", "claude", "앞의 세션", "idle", "chat");
+    if let Fact::Node { cwd, .. } = &mut fact {
+        *cwd = Some(folder.into());
+    }
+    let window = show(cx, &[fact], DARK)?;
+    let any = window.into();
+    let sink: Arc<Mutex<Option<Sink>>> = Arc::default();
+    let started = sink.clone();
+    window.update(cx, |view, _, cx| {
+        view.replace_backend(
+            Box::new(move |_, sink| {
+                *started.lock().unwrap() = Some(sink);
+                Ok(Box::new(Still))
+            }),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| Ok(Vec::new())),
+            Arc::new(|_, _, _| anyhow::bail!("실행하지 않음")),
+        );
+        view.set_models(models(), cx);
+    })?;
+    cx.update_window(any, |_, window, cx| {
+        window.dispatch_action(Box::new(NewWork), cx)
+    })?;
+    cx.run_until_parked();
+    window.update(cx, |view, window, cx| view.type_text("긴 대화", window, cx))?;
+    for _ in 0..3 {
+        cx.run_until_parked();
+        if sink.lock().unwrap().is_some() {
+            break;
+        }
         cx.update_window(any, |_, window, cx| {
+            window.dispatch_action(Box::new(Open), cx)
+        })?;
+    }
+    cx.run_until_parked();
+    let held = sink.lock().unwrap();
+    let sink = held.as_ref().expect("세션이 시작되지 않음");
+    sink(Update::Working);
+    for _ in 0..40 {
+        sink(Update::Text(text.into()));
+        sink(Update::Tool("cargo test".into()));
+    }
+    cx.run_until_parked();
+    Ok(any)
+}
+
+fn frames(cx: &mut HeadlessAppContext, window: AnyWindowHandle, name: &str) -> anyhow::Result<()> {
+    let mut times = Vec::new();
+    for _ in 0..300 {
+        let start = Instant::now();
+        cx.update_window(window, |_, window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
         })?;
@@ -1034,8 +1140,8 @@ fn main() -> anyhow::Result<()> {
     }
     times.sort();
     println!(
-        "CPU 프레임 시간: 중앙값 {:.2?}, 99% {:.2?}, 최대 {:.2?}",
-        times[250], times[495], times[499]
+        "{name} CPU 프레임 시간: 최소 {:.2?}, 중앙값 {:.2?}, 99% {:.2?}",
+        times[0], times[150], times[296]
     );
     Ok(())
 }

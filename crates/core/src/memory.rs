@@ -61,7 +61,7 @@ fn now() -> i64 {
 }
 
 /// 비밀번호와 토큰은 승인을 기다리는 동안에도 파일에 남기지 않는다.
-fn looks_secret(text: &str) -> bool {
+pub(crate) fn looks_secret(text: &str) -> bool {
     let low = text.to_lowercase();
     let marks = [
         "sk-",

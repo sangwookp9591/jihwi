@@ -51,6 +51,7 @@ use crate::{
     menu::Page,
     plan::Planned,
     progress::{CheckState, Progress, RunCheck},
+    prose,
     run::{End, Place, last_answer},
     theme::{Theme, Tone, color, tone},
     view::{ActionOf, Detail, Jihwi, LEAVE, gauge, mark, one_line, row, service},
@@ -62,7 +63,7 @@ pub(crate) const EXIT_LIMIT: Duration = Duration::from_secs(8);
 const DRAFT_LIST_MAX: usize = 60;
 /// 제외 조건에 걸리거나 한도를 다 쓴 모델만 남았을 때
 const UNFIT: &str = "이 일에 쓸 수 있는 모델이 없음. ←→로 직접 고르세요";
-const MONO: &str = "Menlo";
+pub(crate) const MONO: &str = "Menlo";
 
 pub type Sink = Box<dyn Fn(Update) + Send>;
 pub type Launch = Box<dyn Fn(&Spec, Sink) -> Result<Box<dyn Agent>>>;
@@ -3961,56 +3962,12 @@ impl Jihwi {
                     .child(text.clone())
                     .into_any_element(),
                 ChatItem::Single(Line::Agent(text)) => {
-                    let blocks = parse_chat_blocks(text);
-                    let mut block_els: Vec<AnyElement> = Vec::new();
-                    for (bi, block) in blocks.into_iter().enumerate() {
-                        match block {
-                            ChatBlock::Prose(p) => {
-                                block_els.push(div().child(p).into_any_element());
-                            }
-                            ChatBlock::Code { lang, code } => {
-                                let label = if lang.is_empty() { "code" } else { &lang };
-                                block_els.push(
-                                    div()
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(color(theme.line))
-                                        .bg(color(theme.background))
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .px(px(8.0))
-                                                .py(px(3.0))
-                                                .border_b_1()
-                                                .border_color(color(theme.selection))
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .text_size(px(12.0))
-                                                .text_color(muted)
-                                                .child(label.to_owned())
-                                                .child(copy_btn(
-                                                    SharedString::from(format!(
-                                                        "copy-code-{group_idx}-{bi}"
-                                                    )),
-                                                    code.clone(),
-                                                    cx,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .p(px(8.0))
-                                                .font_family(MONO)
-                                                .text_size(px(12.0))
-                                                .line_height(px(18.0))
-                                                .child(code),
-                                        )
-                                        .into_any_element(),
-                                );
-                            }
-                        }
-                    }
+                    let body =
+                        prose::render(&format!("chat-{group_idx}"), text, theme, |at, code| {
+                            let id = format!("copy-code-{group_idx}-{at}");
+                            let made = copy_btn(id.into(), code.to_owned(), cx);
+                            Some(made.into_any_element())
+                        });
                     div()
                         .flex()
                         .flex_col()
@@ -4029,7 +3986,7 @@ impl Jihwi {
                                     cx,
                                 )),
                         )
-                        .children(block_els)
+                        .child(body)
                         .into_any_element()
                 }
                 ChatItem::Single(Line::Error(text)) => div()
@@ -4347,52 +4304,6 @@ impl Jihwi {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ChatBlock {
-    Prose(String),
-    Code { lang: String, code: String },
-}
-
-pub(crate) fn parse_chat_blocks(text: &str) -> Vec<ChatBlock> {
-    let mut blocks = Vec::new();
-    let mut prose = Vec::new();
-    let mut code = Vec::new();
-    let mut in_code = false;
-    let mut lang = String::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("```") {
-            if in_code {
-                blocks.push(ChatBlock::Code {
-                    lang: std::mem::take(&mut lang),
-                    code: code.join("\n"),
-                });
-                code.clear();
-                in_code = false;
-            } else {
-                if !prose.is_empty() {
-                    blocks.push(ChatBlock::Prose(prose.join("\n")));
-                    prose.clear();
-                }
-                lang = rest.trim().to_owned();
-                in_code = true;
-            }
-        } else if in_code {
-            code.push(line);
-        } else {
-            prose.push(line);
-        }
-    }
-    if in_code {
-        blocks.push(ChatBlock::Code {
-            lang,
-            code: code.join("\n"),
-        });
-    } else if !prose.is_empty() {
-        blocks.push(ChatBlock::Prose(prose.join("\n")));
-    }
-    blocks
-}
-
 enum ChatItem<'a> {
     Single(&'a Line),
     Tools(Vec<&'a str>),
@@ -4526,27 +4437,6 @@ mod tests {
         assert!(matches!(&folded[0], ChatItem::Tools(v) if v == &["a", "b"]));
         assert!(matches!(&folded[1], ChatItem::Single(Line::Agent(_))));
         assert!(matches!(&folded[2], ChatItem::Tools(v) if v == &["c"]));
-    }
-
-    #[test]
-    fn parse_chat_blocks_handles_prose_code_and_unclosed_fence() {
-        let text = "설명\n```rust\nfn main() {}\n```\n끝\n```sh\necho hi";
-        let blocks = parse_chat_blocks(text);
-        assert_eq!(
-            blocks,
-            vec![
-                ChatBlock::Prose("설명".into()),
-                ChatBlock::Code {
-                    lang: "rust".into(),
-                    code: "fn main() {}".into(),
-                },
-                ChatBlock::Prose("끝".into()),
-                ChatBlock::Code {
-                    lang: "sh".into(),
-                    code: "echo hi".into(),
-                },
-            ]
-        );
     }
 
     #[test]
