@@ -125,6 +125,8 @@ pub struct TextInput {
     last_line_height: Pixels,
     /// 폭에 맞춰 나눈 줄의 수
     rows: usize,
+    /// 보이는 첫 줄. 커서가 밖으로 나갈 때만 움직인다.
+    first_row: usize,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
 }
@@ -305,13 +307,24 @@ impl TextInput {
             return self
                 .last_lines
                 .last()
-                .map_or(self.content.len(), |(r, _)| r.end);
+                .map_or(self.content.len(), |(r, _)| self.end_of(r));
         }
         let line_h = f32::from(self.last_line_height).max(1.0);
         let row = ((f32::from(position.y - bounds.top()) / line_h).floor() as isize)
             .clamp(0, self.last_lines.len().saturating_sub(1) as isize) as usize;
         let (range, line) = &self.last_lines[row];
-        range.start + line.closest_index_for_x(position.x - bounds.left())
+        (range.start + line.closest_index_for_x(position.x - bounds.left())).min(self.end_of(range))
+    }
+
+    /// 줄에서 커서를 둘 수 있는 끝. 폭 때문에 나눈 줄의 끝은 다음 줄의 처음이므로 한 글자 앞이다.
+    fn end_of(&self, range: &Range<usize>) -> usize {
+        let rest = self.content.get(range.end..).unwrap_or_default();
+        let split = !rest.is_empty() && !rest.starts_with('\n');
+        let line = self.content.get(range.clone()).unwrap_or_default();
+        match line.grapheme_indices(true).next_back() {
+            Some((at, _)) if split => range.start + at,
+            _ => range.end,
+        }
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -395,6 +408,7 @@ impl TextInput {
             last_lines: Vec::new(),
             last_line_height: px(24.0),
             rows: 1,
+            first_row: 0,
             last_bounds: None,
             is_selecting: false,
         }
@@ -641,6 +655,7 @@ struct PrepaintState {
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
     rows: usize,
+    first_row: usize,
 }
 
 impl Element for TextElement {
@@ -699,6 +714,7 @@ impl Element for TextElement {
         let selected_range = input.selected_range.clone();
         let cursor_offset = input.cursor_offset();
         let show_cursor = input.show_cursor;
+        let first_row = input.first_row;
         let multiline = input.multiline;
         let marked_range = input.marked_range.clone();
         let style = window.text_style();
@@ -735,8 +751,9 @@ impl Element for TextElement {
             line_for_offset(&all_ranges, cursor_offset)
         };
         let visible_count = all_ranges.len().min(MAX_VISIBLE_LINES);
-        let first_line = cursor_line
-            .saturating_sub(visible_count.saturating_sub(1))
+        let first_line = first_row
+            .max((cursor_line + 1).saturating_sub(visible_count))
+            .min(cursor_line)
             .min(all_ranges.len().saturating_sub(visible_count));
         let visible_ranges = &all_ranges[first_line..first_line + visible_count];
 
@@ -836,6 +853,7 @@ impl Element for TextElement {
             cursor,
             selections,
             rows: all_ranges.len(),
+            first_row: first_line,
         }
     }
 
@@ -873,11 +891,15 @@ impl Element for TextElement {
         }
 
         let rows = prepaint.rows;
+        let first_row = prepaint.first_row;
         self.input.update(cx, |input, cx| {
             // 입력줄만큼 자리를 비우는 바깥이 새 높이로 다시 그리게 한다.
+            // 그리는 중에는 알려도 다시 그리지 않으므로 끝난 뒤로 미룬다.
             if std::mem::replace(&mut input.rows, rows) != rows {
-                cx.notify();
+                let input = cx.entity();
+                cx.defer(move |cx| input.update(cx, |_, cx| cx.notify()));
             }
+            input.first_row = first_row;
             input.last_lines = lines;
             input.last_line_height = line_height;
             input.last_bounds = Some(bounds);

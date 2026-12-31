@@ -124,7 +124,7 @@ impl Jihwi {
     pub(crate) fn press_field(&mut self, at: usize, window: &Window, cx: &mut Context<Self>) {
         if self.flows.thinking.is_some()
             || self.picked_step().is_none()
-            || !self.keep_flow_field(window, cx)
+            || !self.free_field(window, cx)
         {
             return;
         }
@@ -177,6 +177,9 @@ impl Jihwi {
         if self.flows.flow().is_none() || self.flows.history || self.flows.thinking.is_some() {
             return;
         }
+        if !self.free_field(window, cx) {
+            return;
+        }
         self.flows.field = None;
         self.flows.linking = None;
         self.flows.want = Want::Step {
@@ -225,8 +228,18 @@ impl Jihwi {
     }
 
     /// 단계를 끌어 다른 단계에 놓음
-    pub(crate) fn drop_step(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        if from == to || self.flows.history || self.flows.thinking.is_some() {
+    pub(crate) fn drop_step(
+        &mut self,
+        from: usize,
+        to: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if from == to
+            || self.flows.history
+            || self.flows.thinking.is_some()
+            || !self.keep_flow_field(window, cx)
+        {
             return;
         }
         self.flows.field = None;

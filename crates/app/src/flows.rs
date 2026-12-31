@@ -1,7 +1,7 @@
 //! 워크플로우를 발동하고, 끝맺고, 화면에서 고치는 일. 단계의 실행은 `core::run`이 한다.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, PoisonError,
@@ -105,6 +105,9 @@ impl Want {
     }
 }
 
+/// 켜진 일정을 바꾸면 이만큼(초) 지난 뒤부터 시작한다.
+const SETTLE: i64 = 60;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Item {
     /// 다른 에이전트가 보낸 제안
@@ -162,6 +165,12 @@ pub(crate) struct Flows {
     pub offers: Vec<(String, Drafted)>,
     /// 단계의 칸을 고르는 중이면 그 자리
     pub field: Option<usize>,
+    /// 적던 자리가 사라져 입력칸에 남은 글을 비워야 하는지
+    pub stale: bool,
+    /// 새로 켜졌거나 바뀌어 지금부터 세야 하는 일정과, 고르는 중일 수 있는지
+    fresh: Vec<(String, bool)>,
+    /// 도는 중에 바뀐 일정과 바뀐 때(초). 다 고를 때까지 시작하지 않는다.
+    held: HashMap<String, i64>,
     /// 다음 단계를 고르는 중이면 앞 단계의 key
     pub linking: Option<String>,
     /// 바꾸기 전과 바꾼 뒤
@@ -202,6 +211,9 @@ impl Default for Flows {
             offered: None,
             offers: Vec::new(),
             field: None,
+            stale: false,
+            fresh: Vec::new(),
+            held: HashMap::new(),
             linking: None,
             undo: Vec::new(),
             thinking: None,
@@ -363,7 +375,10 @@ impl Jihwi {
         }
         self.flows.offers = offers;
         self.flows.stamp = Some(stamp);
-        self.flows.list = list;
+        let old = std::mem::replace(&mut self.flows.list, list);
+        if !first {
+            self.follow_changes(&old);
+        }
         self.flows.bots = bots;
         if !broken.is_empty() && (first || broken != self.flows.broken) {
             self.works.warning = Some(format!("읽지 못한 파일: {}", broken.join(". ")));
@@ -371,19 +386,81 @@ impl Jihwi {
         self.flows.broken = broken;
         if let Some(shown) = shown {
             self.flows.select(|f, item| f.name_of(item) == shown);
+            let now = self.flows.item().map(|item| self.flows.name_of(item));
+            // 고치던 것이 사라졌으면 옆의 것에 저장하지 않는다.
+            let gone = now.as_ref() != Some(&shown) && self.flows.proposal.is_none();
+            if gone && !matches!(self.flows.want, Want::Edit | Want::New) {
+                self.lose_place();
+            }
         }
         // 파일이 밖에서 바뀌어 단계의 자리가 달라졌어도 고르던 단계를 따라간다.
         if let Some(key) = step.filter(|_| self.flows.proposal.is_none()) {
             let at = self.flows.flow().and_then(|f| f.place(&key));
             let spot = at.and_then(|at| self.spots().iter().position(|s| *s == Spot::Node(at)));
             if spot.is_none() {
-                self.flows.field = None;
-                self.flows.linking = None;
-                self.flows.want = Want::Edit;
+                self.lose_place();
             }
             self.flows.spot = spot;
         }
+        if self.flows.want == Want::Secret && !self.secret_here() {
+            self.lose_place();
+        }
         self.listen();
+    }
+
+    /// 적던 자리가 없어졌다. 그 글이 다른 곳에 가지 않게 비운다.
+    pub(crate) fn lose_place(&mut self) {
+        self.flows.stale |= self.flows.want != Want::Edit && self.in_flows();
+        self.flows.field = None;
+        self.flows.linking = None;
+        self.flows.want = Want::Edit;
+    }
+
+    /// 비밀값을 적을 웹훅을 골랐는지
+    pub(crate) fn secret_here(&self) -> bool {
+        let trigger = match self.spot() {
+            Some(Spot::Trigger(at)) => self.flows.flow().and_then(|f| f.triggers.get(at)),
+            _ => None,
+        };
+        self.flows.proposal.is_none() && matches!(trigger, Some(Trigger::Webhook { .. }))
+    }
+
+    /// 파일이 바뀌면 예전 보내는 쪽의 비밀값을 지우고, 새로 켜진 일정은 지금부터 센다.
+    fn follow_changes(&mut self, old: &[Workflow]) {
+        let auth = |flow: &Workflow| match flow.webhook() {
+            Some(Trigger::Webhook { auth, .. }) => Some(*auth),
+            _ => None,
+        };
+        let mut fresh = Vec::new();
+        let mut stale = Vec::new();
+        for flow in &self.flows.list {
+            let was = old.iter().find(|f| f.id == flow.id);
+            let sender = was.and_then(auth);
+            if sender.is_some() && sender != auth(flow) {
+                stale.push(flow.id.clone());
+            }
+            for trigger in flow.triggers.iter().filter(|_| flow.enabled) {
+                let Trigger::Schedule { cron, on: true } = trigger else {
+                    continue;
+                };
+                let same =
+                    |t: &&Trigger| matches!(t, Trigger::Schedule { cron: c, .. } if c == cron);
+                let was = was.filter(|f| f.enabled);
+                let known: Vec<_> = was.iter().flat_map(|f| &f.triggers).filter(same).collect();
+                if !known.iter().any(|t| t.on()) {
+                    let turning = was.is_some() && known.is_empty();
+                    fresh.push((format!("cron:{}:{cron}", flow.id), turning));
+                }
+            }
+        }
+        self.flows.fresh.extend(fresh);
+        if let Some(library) = &self.flows.library {
+            for id in stale {
+                if let Err(e) = library.drop_secret(&id) {
+                    self.works.warning = Some(format!("예전 비밀값을 지우지 못함. {e:#}"));
+                }
+            }
+        }
     }
 
     /// 켜진 웹훅이 있을 때만 포트를 연다.
@@ -592,6 +669,16 @@ impl Jihwi {
     }
 
     fn fire_schedules(&mut self, now: &Zoned) {
+        let second = now.timestamp().as_second();
+        for (mark, turning) in std::mem::take(&mut self.flows.fresh) {
+            if let Some(journal) = &self.runs.journal {
+                journal.set_mark(&mark, second).ok();
+            }
+            if turning {
+                self.flows.held.insert(mark, second);
+            }
+        }
+        self.flows.held.retain(|_, at| second - *at < SETTLE);
         let mut due = Vec::new();
         for flow in self.flows.list.iter().filter(|f| f.enabled) {
             for trigger in &flow.triggers {
@@ -599,6 +686,9 @@ impl Jihwi {
                     continue;
                 };
                 let mark = format!("cron:{}:{cron}", flow.id);
+                if self.flows.held.contains_key(&mark) {
+                    continue;
+                }
                 if let Some((_, late)) = self.due(&mark, cron, now) {
                     due.push((flow.id.clone(), late));
                 }
@@ -1397,7 +1487,7 @@ impl Jihwi {
                         this.tell_person("flow-draft", title, body, cx);
                         this.flows.proposal = Some(made);
                         this.flows.history = false;
-                        this.stop_editing();
+                        this.lose_place();
                         this.flows.spot = None;
                     }
                     Err(e) => {
@@ -1502,6 +1592,9 @@ impl Jihwi {
         if self.flows.proposal.is_some() || self.flows.thinking.is_some() {
             return;
         }
+        if !self.free_field(window, cx) {
+            return;
+        }
         self.stop_editing();
         self.flows.want = Want::New;
         self.flows.way = Way::default();
@@ -1580,12 +1673,19 @@ impl Jihwi {
         }
         match self.spot() {
             Some(Spot::Trigger(i)) => {
-                return self.change_flow(|f| {
+                self.change_flow(|f| {
                     f.triggers.remove(i);
-                });
+                })?;
+                self.lose_place();
+                return Ok(());
             }
             Some(Spot::Node(i)) => {
-                return self.edit_steps(|f| f.remove(i));
+                self.edit_steps(|f| f.remove(i))?;
+                // 칸을 보던 중이었으면 이어서 볼 수 있게 자리는 둔다.
+                let field = self.flows.field.filter(|_| self.flows.want == Want::Edit);
+                self.lose_place();
+                self.flows.field = field;
+                return Ok(());
             }
             _ => {}
         }

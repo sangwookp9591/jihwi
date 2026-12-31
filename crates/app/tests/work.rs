@@ -5079,3 +5079,99 @@ async fn a_hook_drops_the_old_secret_when_the_sender_changes(cx: &mut TestAppCon
     app.keys("escape");
     assert_eq!(app.purpose(), Purpose::Flows);
 }
+
+#[gpui::test]
+async fn text_never_lands_on_another_step_or_flow(cx: &mut TestAppContext) {
+    let repo = Repo::new("flow-lost-place");
+    let mut app = App::open(cx).await;
+    let two = format!("{SOLO}\n[[steps]]\nkey = \"next\"\ntitle = \"다음\"\ntask = \"다음 일\"\n");
+    app.load_flows(&repo, &[("a", &two), ("b", &SOLO.replace("정리", "알림"))]);
+    let flows = |app: &App| app.view.read_with(&app.cx, |v, _| v.workflows().to_vec());
+    app.keys("cmd-r");
+    // 고치던 단계를 지우면 그 글도 버린다.
+    app.click("flow-node-0");
+    app.click("flow-field-제목");
+    app.text("지울 단계의 글");
+    app.click("press-단계 지우기");
+    assert_eq!(flows(&app)[0].steps.len(), 1, "{}", app.warning());
+    assert_eq!(app.typed(), "");
+    assert_eq!(flows(&app)[0].steps[0].title, "다음");
+    // 이름을 고치는 중에 파일이 깨지면 옆 워크플로우에 저장하지 않는다.
+    app.click("flow-name");
+    app.keys("cmd-a");
+    app.text("에이");
+    let file = app.library(&repo).file("a");
+    std::fs::write(&file, "name = ").unwrap();
+    app.tick("2026-12-31T09:00:00");
+    assert_eq!(app.typed(), "");
+    assert_eq!(flows(&app).len(), 1);
+    assert_ne!(flows(&app)[0].name, "에이");
+    // 아래에 적던 말은 다른 칸을 눌러도 지워지지 않는다.
+    app.text("두 단계로 나눠 줘");
+    app.click("flow-name");
+    assert_eq!(app.typed(), "두 단계로 나눠 줘");
+}
+
+#[gpui::test]
+async fn deleting_a_hook_ends_its_secret(cx: &mut TestAppContext) {
+    let repo = Repo::new("flow-hook-gone");
+    let mut app = App::open(cx).await;
+    let hook = "triggers = [{ kind = \"webhook\", auth = \"github\", on = true }, \
+        { kind = \"schedule\", cron = \"0 9 * * *\" }]\n";
+    app.load_flows(&repo, &[("tidy", &format!("{hook}{SOLO}"))]);
+    app.library(&repo)
+        .set_secret("tidy", "예전".into())
+        .unwrap();
+    app.keys("cmd-r");
+    app.click("flow-set-2");
+    app.click("press-비밀값 정하기");
+    app.text("적다 만 것");
+    app.click("press-지우기");
+    assert_eq!(app.typed(), "");
+    assert!(app.library(&repo).secrets().is_empty());
+    app.text("살아 있음");
+    assert_eq!(app.typed(), "살아 있음", "입력칸이 아래에 다시 나온다");
+    app.keys("escape cmd-z");
+    let hooks = app
+        .view
+        .read_with(&app.cx, |v, _| v.workflows()[0].webhook().is_some());
+    assert!(hooks, "{}", app.warning());
+    assert!(
+        app.library(&repo).secrets().is_empty(),
+        "되돌려도 예전 비밀값을 쓰지 않는다"
+    );
+}
+
+#[gpui::test]
+async fn a_schedule_being_picked_does_not_start(cx: &mut TestAppContext) {
+    let repo = Repo::new("flow-picking");
+    let mut app = App::open(cx).await;
+    let at =
+        |cron: &str| format!("triggers = [{{ kind = \"schedule\", cron = \"{cron}\" }}]\n{SOLO}");
+    app.load_flows(&repo, &[("tidy", &at("*/30 * * * *"))]);
+    app.tick("2026-12-31T10:05:00");
+    let change = |app: &mut App, cron: &str, now: &str| {
+        let file = app.library(&repo).file("tidy");
+        let old = std::fs::read_to_string(&file).unwrap();
+        let from = old.find("cron = \"").unwrap() + 8;
+        let to = from + old[from..].find('"').unwrap();
+        std::fs::write(&file, format!("{}{cron}{}", &old[..from], &old[to..])).unwrap();
+        app.tick(now);
+        assert_eq!(app.warning(), "");
+    };
+    change(&mut app, "*/45 * * * *", "2026-12-31T10:06:00");
+    change(&mut app, "*/30 * * * *", "2026-12-31T10:35:00");
+    app.tick("2026-12-31T10:35:01");
+    assert_eq!(app.started(), 0, "바꾸기 전에 지난 차례를 돌리지 않는다");
+    change(&mut app, "36 10 * * *", "2026-12-31T10:35:50");
+    app.tick("2026-12-31T10:36:05");
+    assert_eq!(app.started(), 0, "고르는 동안은 시작하지 않는다");
+    app.tick("2026-12-31T10:36:51");
+    app.wait(200);
+    assert_eq!(
+        app.started(),
+        1,
+        "다 고르면 그 차례에 시작한다: {}",
+        app.warning()
+    );
+}

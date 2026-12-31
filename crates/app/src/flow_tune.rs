@@ -204,7 +204,7 @@ impl Jihwi {
             Want::Step { .. } => self.flows.flow().is_some(),
             Want::Name => self.flows.flow().is_some() && !self.flows.history,
             Want::Field(field) => self.picked_field() == Some(field),
-            Want::Secret => matches!(self.spot(), Some(Spot::Trigger(_))),
+            Want::Secret => self.secret_here(),
             _ => false,
         }
     }
@@ -246,8 +246,17 @@ impl Jihwi {
                 let text = self.input.read(cx).text().to_owned();
                 self.write_flow_name(&text)
             }
-            Want::Field(_) | Want::Name | Want::Secret | Want::Step { .. } | Want::New => Ok(()),
-            _ => return true,
+            Want::Field(_) | Want::Name | Want::Secret => Ok(()),
+            Want::Edit => return true,
+            // 저장할 곳이 없는 글은 말없이 지우지 않는다.
+            _ if !self.input.read(cx).text().trim().is_empty() => Err(anyhow::anyhow!(
+                "적던 글이 있음. ↩로 쓰거나 esc로 그만두세요"
+            )),
+            Want::Input | Want::Again(_) => {
+                self.flows.want = Want::Edit;
+                Ok(())
+            }
+            Want::Step { .. } | Want::New => Ok(()),
         };
         if let Err(e) = kept {
             self.works.warning = Some(format!("{e:#}"));
@@ -261,6 +270,19 @@ impl Jihwi {
         true
     }
 
+    /// 입력칸을 다른 글에 쓰기 전에 부른다. 아래에 적던 글이 있으면 덮어쓰지 않고 false를 돌린다.
+    pub(crate) fn free_field(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.keep_flow_field(window, cx) {
+            return false;
+        }
+        let free = self.input.read(cx).text().trim().is_empty();
+        if !free {
+            self.works.warning = Some("아래에 적던 글이 있음. ↩로 보내거나 esc로 지우세요".into());
+            cx.notify();
+        }
+        free
+    }
+
     pub(crate) fn flow_field_note(&self) -> &'static str {
         match self.flows.want {
             Want::Field(_) | Want::Secret => "오른쪽 칸에 적고 있습니다",
@@ -270,7 +292,7 @@ impl Jihwi {
 
     /// 고른 것과 상관없이 처음부터 시작할 준비를 한다.
     pub(crate) fn start_from_top(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.keep_flow_field(window, cx) && self.flows.proposal.is_none() {
+        if self.flows.proposal.is_none() && self.free_field(window, cx) {
             self.stop_editing();
             self.flows.spot = None;
             self.flows.want = Want::Input;
@@ -326,6 +348,10 @@ impl Jihwi {
         if now == to {
             return;
         }
+        let had = self
+            .flows
+            .flow()
+            .is_some_and(|f| self.flows.has_secret(&f.id));
         self.flows.want = Want::Edit;
         self.tune_trigger(cx, |trigger| {
             let on = trigger.on();
@@ -343,18 +369,8 @@ impl Jihwi {
         if self.works.warning.is_some() || self.flows.proposal.is_some() {
             return;
         }
-        let dropped = self
-            .flows
-            .flow()
-            .map(|f| f.id.clone())
-            .filter(|id| self.flows.has_secret(id))
-            .map(|id| self.flows.library().and_then(|l| l.drop_secret(&id)));
-        if let Some(dropped) = dropped {
-            self.works.warning = Some(match dropped {
-                Ok(()) => "보내는 쪽이 바뀌어 예전 비밀값을 지움".into(),
-                Err(e) => format!("{e:#}"),
-            });
-            self.listen();
+        if had {
+            self.works.warning = Some("보내는 쪽이 바뀌어 예전 비밀값을 지움".into());
         }
     }
 
@@ -420,8 +436,13 @@ impl Jihwi {
     ) -> Option<AnyElement> {
         let bots = self.flows.all_bots();
         let (names, now) = self.flows.flow()?.options(at, field, &bots);
-        if names.len() < 2 {
-            let why = "앞 단계의 ‘고를 말’을 먼저 적으면 조건을 고를 수 있습니다.";
+        let why = match field {
+            jihwi_core::edit::Field::When => {
+                "앞 단계의 ‘고를 말’을 먼저 적으면 조건을 고를 수 있습니다."
+            }
+            _ => "아직 봇이 없습니다. 봇 화면에서 만들면 여기서 고를 수 있습니다.",
+        };
+        if names.len() < 2 && (field == jihwi_core::edit::Field::When || now == Some(0)) {
             let note = div()
                 .pt(px(4.0))
                 .text_size(px(12.0))
@@ -614,8 +635,9 @@ impl Jihwi {
             "주소 복사"
         };
         let secret = act(|t, window, cx| {
-            t.flows.want = Want::Secret;
-            t.clear_input(window, cx);
+            if t.free_field(window, cx) {
+                t.flows.want = Want::Secret;
+            }
             cx.notify();
         });
         rows.push(

@@ -809,7 +809,9 @@ impl Jihwi {
                             }
                         })
                         .on_drop(cx.listener(
-                            move |this, step: &Dragged, _, cx| this.drop_step(step.at, at, cx),
+                            move |this, step: &Dragged, window, cx| {
+                                this.drop_step(step.at, at, window, cx)
+                            },
                         ))
                     })
                     .child(
@@ -984,6 +986,9 @@ impl Jihwi {
                 .when(on, |el| el.bg(color(theme.selection)))
                 .hover(|el| el.bg(color(theme.selection)))
                 .on_click(cx.listener(|this, _, window, cx| {
+                    if this.flows.thinking.is_some() || !this.free_field(window, cx) {
+                        return;
+                    }
                     this.pick_spot(Spot::Name, window, cx);
                     if this.spot() == Some(Spot::Name) {
                         this.flows.want = Want::Name;

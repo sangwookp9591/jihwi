@@ -1231,7 +1231,11 @@ impl Jihwi {
         if self.in_crew() {
             return CREW_BOTTOM;
         }
-        let lines = self.input.read(cx).line_count().clamp(1, 6);
+        // 오른쪽 칸에서 고치는 글은 아래 카드의 높이와 상관없다.
+        let lines = match self.field_in_flow() {
+            true => 1,
+            false => self.input.read(cx).line_count().clamp(1, 6),
+        };
         BOTTOM + 24.0 * (lines - 1) as f32
     }
 
@@ -2549,6 +2553,9 @@ impl Render for Jihwi {
             .unwrap_or_else(|| Theme::for_appearance(window.appearance()));
         self.note_shown(cx);
         self.settle_menu();
+        if std::mem::take(&mut self.flows.stale) {
+            self.clear_input(window, cx);
+        }
         let placeholder = self.placeholder();
         let show_cursor = self.accepts_text();
         let multiline = matches!(
