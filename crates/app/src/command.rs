@@ -44,7 +44,7 @@ commands! {
     PlanWork "cmd-p" "작업 단계" Jihwi::can_plan;
     Approve "cmd-y" "허용" Jihwi::can_answer;
     Deny "cmd-shift-y" "거부" Jihwi::can_answer;
-    Inbox "cmd-i" "확인할 것 차례로 열기" Jihwi::can_open_inbox;
+    Inbox "cmd-i" "승인" Jihwi::can_open_inbox;
     Proofs "cmd-j" "확인 기록" Jihwi::can_open_proofs;
     Processes "cmd-u" "PC 프로세스" Jihwi::can_open_processes;
     Flows "cmd-r" "워크플로우" Jihwi::can_open_flows;

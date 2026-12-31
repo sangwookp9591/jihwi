@@ -246,6 +246,11 @@ impl Flows {
         offers.chain((0..self.list.len()).map(Item::Flow)).collect()
     }
 
+    /// 밖에서 온 제안을 골랐지만 아직 열지 않았는지
+    pub(crate) fn offer_closed(&self) -> bool {
+        self.proposal.is_none() && matches!(self.item(), Some(Item::Offer(_)))
+    }
+
     pub fn item(&self) -> Option<Item> {
         self.items().get(self.side).copied()
     }
@@ -392,8 +397,13 @@ impl Jihwi {
             !known && self.flows.offered.as_ref() != Some(name)
         });
         if let Some((_, made)) = new {
-            self.works.warning =
-                Some(format!("워크플로우 제안이 옴: {}. ⌘R에서 확인", made.flow.name).into());
+            self.works.warning = Some(
+                format!(
+                    "워크플로우 제안이 옴: {}. ⌘I에서 볼 수 있음",
+                    made.flow.name
+                )
+                .into(),
+            );
         }
         self.flows.offers = offers;
         self.flows.stamp = Some(stamp);
@@ -658,6 +668,7 @@ impl Jihwi {
         }
         self.fire_schedules(now);
         self.errand_tick(now, cx);
+        self.read_candidates();
         self.sync_bots(cx);
         if let Ok(library) = self.flows.library() {
             let (fires, broken) = library.take_inbox();
@@ -1026,7 +1037,8 @@ impl Jihwi {
     // 여기부터 화면의 조작
 
     pub(crate) fn can_open_flows(&self) -> bool {
-        matches!(self.works.mode, Mode::Browse | Mode::Run | Mode::Runs)
+        (!self.in_flows() && self.on_page()
+            || matches!(self.works.mode, Mode::Browse | Mode::Run | Mode::Runs))
             && !self.runs.editing_check()
             && self.flows.library.is_some()
     }
@@ -1041,7 +1053,7 @@ impl Jihwi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_open_flows() {
+        if !self.can_open_flows() || !self.leave_page(window, cx) {
             return;
         }
         self.detail = Detail::Closed;
@@ -1966,10 +1978,7 @@ impl Jihwi {
                 Some(field) if !field.typed() => "누를 때마다 다음 값으로 바뀝니다".into(),
                 _ => "고른 줄을 그 자리에서 고칩니다".into(),
             },
-            Want::Edit
-                if matches!(self.flows.item(), Some(Item::Offer(_)))
-                    && self.flows.proposal.is_none() =>
-            {
+            Want::Edit if self.flows.offer_closed() => {
                 "밖에서 온 제안입니다. 그래프로 보고 저장하세요".into()
             }
             Want::Edit if self.picked_step().is_some() => {
@@ -2007,7 +2016,7 @@ impl Jihwi {
     pub(crate) fn flows_take_text(&self) -> bool {
         self.flows.thinking.is_none()
             && !matches!(self.flows.want, Want::Again(_))
-            && !(self.flows.history && self.flows.want == Want::Edit)
+            && !((self.flows.history || self.flows.offer_closed()) && self.flows.want == Want::Edit)
     }
 
     /// 이 워크플로우가 다음에 저절로 시작할 때

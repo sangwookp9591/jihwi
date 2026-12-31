@@ -359,6 +359,9 @@ fn works(
         updates.into_iter().for_each(sink);
     }
     shot(cx, "approval")?;
+    press(cx, Box::new(command::Inbox))?;
+    shot(cx, "inbox-risk")?;
+    press(cx, Box::new(Open))?;
     press(cx, Box::new(Delete))?;
     shot(cx, "confirm")?;
     press(cx, Box::new(Dismiss))?;
@@ -759,15 +762,30 @@ fn flows(
     let up: fn() -> Box<dyn gpui::Action> = || Box::new(MoveUp);
     let back: fn() -> Box<dyn gpui::Action> = || Box::new(command::Dismiss);
     crew(
-        &[go, next, next, next, next, next, go, go, next, go],
+        &[go, next, next, next, next, go, go, next, go],
         "bots-group",
     )?;
     crew(&[back], "bots")?;
     crew(&[next; 10], "bots-last")?;
     crew(&[up; 20], "bots-top")?;
-    crew(&[go], "bots-errands")?;
-    crew(&[back, next, go], "bots-memory")?;
-    crew(&[back, next, next, go], "bots-edit")?;
+    let tab: fn() -> Box<dyn gpui::Action> = || Box::new(command::NextAttention);
+    crew(&[tab], "bots-errands")?;
+    Library::new(root.join("empty")).remember(
+        "manager",
+        "기억: 환불 테스트는 cargo test -p refund로 돌리고, 끝나면 시험용 DB를 지운다",
+        "환불 API에 중복 요청 방지 넣기",
+    )?;
+    let mut crew = |keys: &[fn() -> Box<dyn gpui::Action>], file: &str| -> anyhow::Result<()> {
+        for key in keys {
+            cx.update_window(any, |_, window, cx| window.dispatch_action(key(), cx))?;
+            cx.run_until_parked();
+        }
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+        Ok(())
+    };
+    crew(&[tab], "bots-memory")?;
+    crew(&[tab, next, go], "bots-edit")?;
     crew(&[back, next, next, go], "bots-check")?;
     window.update(cx, |view, window, cx| {
         view.type_text("npm test && git push", window, cx)
@@ -783,6 +801,8 @@ fn flows(
     };
     crew(&[go], "bots-refused")?;
     crew(&[back, up, up], "bots-back")?;
+    crew(&[back], "bots-list")?;
+    crew(&[|| Box::new(command::Inbox)], "inbox")?;
     crew(&[|| Box::new(command::Bot)], "bots-ask")?;
     window.update(cx, |view, _, cx| view.flow_tick(&jiff::Zoned::now(), cx))?;
     cx.update_window(any, |_, window, cx| {

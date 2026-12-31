@@ -350,6 +350,8 @@ pub(crate) enum Mode {
     Bot {
         pick: usize,
     },
+    /// 사람에게 물은 것을 모아 보고 답한다.
+    Inbox,
     /// 봇을 만들고 세션을 맡긴다.
     Crew,
     /// 이 폴더의 QA에 알려 줄 것을 적는다.
@@ -388,6 +390,7 @@ pub enum Purpose {
     Proofs,
     Processes,
     Bot,
+    Inbox,
     Crew,
     Guide,
     Flows,
@@ -872,6 +875,7 @@ impl Jihwi {
             Mode::Processes { .. } => Purpose::Processes,
             Mode::Bot { .. } => Purpose::Bot,
             Mode::Flows => Purpose::Flows,
+            Mode::Inbox => Purpose::Inbox,
             Mode::Crew => Purpose::Crew,
             Mode::Guide(_) => Purpose::Guide,
             Mode::Browse if self.detail != Detail::Open => Purpose::Find,
@@ -1013,6 +1017,7 @@ impl Jihwi {
 
     pub(crate) fn can_answer(&self) -> bool {
         self.purpose() == Purpose::Answer
+            || self.in_inbox()
             || self.purpose() == Purpose::Run && self.doubtful_row().is_some()
             || self.flow_doubt().is_some()
     }
@@ -1161,6 +1166,7 @@ impl Jihwi {
             | Purpose::Runs
             | Purpose::Planning => false,
             Purpose::Flows => self.flows_take_text(),
+            Purpose::Inbox => self.inbox_risk().is_some(),
             Purpose::Crew => self.crew_takes_text(),
             Purpose::Confirm => matches!(
                 self.works.mode,
@@ -1221,6 +1227,7 @@ impl Jihwi {
             Purpose::EditCheck => "완료를 확인할 명령. 비우면 명령을 없앱니다".into(),
             Purpose::Proofs | Purpose::Runs => "오른쪽 목록에서 고르세요".into(),
             Purpose::Flows => self.flows_placeholder(),
+            Purpose::Inbox => self.inbox_risk().unwrap_or_default(),
             Purpose::Crew => self.crew_placeholder(),
             Purpose::Guide => "예: npm run dev, http://localhost:3000/cart. 비우면 지웁니다".into(),
             Purpose::Processes => "프로세스 이름이나 PID로 찾기".into(),
@@ -1262,6 +1269,7 @@ impl Jihwi {
             Purpose::Processes => self.pick_process(window, cx),
             Purpose::Bot => self.submit_bot(window, cx),
             Purpose::Flows => self.submit_flows(&text, window, cx),
+            Purpose::Inbox => self.enter_inbox(window, cx),
             Purpose::Crew => self.submit_crew(&text, window, cx),
             Purpose::Guide => self.finish_guide(&text, window, cx),
             Purpose::Run => self.enter_run(window, cx),
@@ -1297,7 +1305,7 @@ impl Jihwi {
             self.new_bot(window, cx);
             return;
         }
-        if !self.browsing() {
+        if !self.leave_page(window, cx) || !self.browsing() {
             return;
         }
         let text = self.typed(cx);
@@ -3208,6 +3216,10 @@ impl Jihwi {
     }
 
     pub(crate) fn approve(&mut self, _: &Approve, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_inbox() {
+            self.answer_inbox(true, window, cx);
+            return;
+        }
         if self.purpose() == Purpose::Run {
             self.settle_step(true, cx);
             return;
@@ -3230,6 +3242,10 @@ impl Jihwi {
     }
 
     pub(crate) fn deny(&mut self, _: &Deny, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_inbox() {
+            self.answer_inbox(false, window, cx);
+            return;
+        }
         if self.purpose() == Purpose::Run {
             self.settle_step(false, cx);
             return;
@@ -3265,18 +3281,17 @@ impl Jihwi {
         self.clear_input(window, cx);
         let left = self.works.asking().count();
         if left > 0 && self.selected_ask().is_none() {
-            let text = format!("확인할 것이 {left}개 더 있음. ⌘I로 엽니다");
+            let text = format!("승인할 것이 {left}개 더 있음. ⌘I로 엽니다");
             self.works.warning = Some(text.into());
         }
         self.refresh(cx);
     }
 
     pub(crate) fn note_shown(&mut self, cx: &Context<Self>) {
+        self.note_requests(cx.background_executor().now());
         let ask = self
             .selected_work()
-            .filter(|_| {
-                self.can_answer() && !matches!(self.purpose(), Purpose::Run | Purpose::Flows)
-            })
+            .filter(|_| self.purpose() == Purpose::Answer)
             .and_then(|w| Some(ask_key(&(w.key, w.record.asks.front()?.id.clone()))));
         if self.works.shown.as_ref().map(|(shown, _)| shown) != ask.as_ref() {
             let now = cx.background_executor().now();
@@ -3838,6 +3853,11 @@ impl Jihwi {
             }
         }
 
+        let choosing = match draft.panel {
+            DraftPanel::Grants => Some("권한. 어디까지 묻지 않고 하게 할지 고르세요"),
+            DraftPanel::Methods => Some("처리 방식. 몇 세션이 어떻게 나눠 할지 고르세요"),
+            _ => None,
+        };
         Some(
             div()
                 .id("draft")
@@ -3870,8 +3890,25 @@ impl Jihwi {
                                 .py(px(6.0))
                                 .border_b_1()
                                 .border_color(color(theme.border))
-                                .child(icon(Icon::Search, 15.0, theme.muted))
-                                .child(div().flex_1().min_w_0().child(self.input.clone())),
+                                // 고르기만 하는 목록에서는 찾는 칸 대신 무엇을 고르는지 적는다.
+                                .map(|el| match choosing {
+                                    Some(name) => el
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(color(theme.muted))
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(0.0))
+                                                .overflow_hidden()
+                                                .child(self.input.clone()),
+                                        ),
+                                    None => el
+                                        .child(icon(Icon::Search, 15.0, theme.muted))
+                                        .child(div().flex_1().min_w_0().child(self.input.clone())),
+                                }),
                         )
                         .child(list),
                 )

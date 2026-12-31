@@ -24,6 +24,17 @@ pub(crate) enum Look {
     Danger,
 }
 
+impl Look {
+    /// 바탕색과 글자색
+    pub fn inks(self, theme: Theme) -> (u32, u32) {
+        match self {
+            Look::Plain => (theme.panel, theme.text),
+            Look::Main => (theme.text, theme.panel),
+            Look::Danger => (theme.danger, theme.panel),
+        }
+    }
+}
+
 /// 글자가 있는 단추. 준비가 안 됐으면 흐리지만 눌러서 이유를 볼 수 있다.
 pub(crate) fn press(
     label: &'static str,
@@ -44,11 +55,7 @@ pub(crate) fn press_with(
     theme: Theme,
     act: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    let (back, ink) = match look {
-        Look::Plain => (theme.panel, theme.text),
-        Look::Main => (theme.text, theme.panel),
-        Look::Danger => (theme.danger, theme.panel),
-    };
+    let (back, ink) = look.inks(theme);
     div()
         .id(label)
         .debug_selector(move || format!("press-{label}"))
@@ -82,6 +89,29 @@ pub(crate) fn press_with(
             act(event, window, cx);
         })
         .child(label)
+}
+
+/// 키 안내에 있는 일을 단추로도 누르게 한다. `wanted`의 순서로 놓고 마지막에 있는 것을 진하게 그린다.
+pub(crate) fn act_bar(
+    hints: Vec<(String, &'static str, Option<ActionOf>)>,
+    wanted: &[&str],
+    main: &[&str],
+    theme: Theme,
+) -> gpui::Div {
+    let buttons = wanted.iter().filter_map(|label| {
+        let (_, label, act) = hints.iter().find(|(_, l, _)| l == label)?;
+        let look = match main.contains(label) {
+            true => Look::Main,
+            false => Look::Plain,
+        };
+        Some(press(label, look, true, theme, (*act)?))
+    });
+    div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .gap(px(8.0))
+        .children(buttons.collect::<Vec<_>>())
 }
 
 /// 확인창에서 진행하는 단추의 말
@@ -131,7 +161,11 @@ impl Jihwi {
 
     /// 입력칸이 제자리가 아닌 창 안에 있는지. 한 화면에 한 번만 그려야 한다.
     pub(crate) fn field_lifted(&self) -> bool {
-        self.palette.is_some() || self.in_dialog() || self.field_in_ask() || self.field_in_flow()
+        self.palette.is_some()
+            || self.in_dialog()
+            || self.in_inbox()
+            || self.field_in_ask()
+            || self.field_in_flow()
     }
 
     /// 창 안의 입력칸

@@ -156,6 +156,19 @@ impl Jihwi {
             || (self.browsing() && !self.has_nodes() && self.detail == Detail::Closed)
     }
 
+    /// 승인, 봇, 워크플로우처럼 본문 전체를 쓰는 화면인지. 저장하지 않은 제안은 메뉴를 눌러야 버린다.
+    pub(crate) fn on_page(&self) -> bool {
+        self.in_inbox()
+            || self.in_crew()
+            || self.bot_open()
+            || self.in_flows() && self.flows.proposal.is_none() && self.flows.thinking.is_none()
+    }
+
+    /// 다른 화면을 바로 열 수 있게 보던 화면을 닫는다. 닫지 못했으면 false를 돌린다.
+    pub(crate) fn leave_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.on_page() || self.go_home(window, cx)
+    }
+
     /// 하던 화면을 닫고 세션 지도로 돌아간다. 적던 것을 저장하지 못하면 그대로 두고 false를 돌린다.
     pub(crate) fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let kept = match self.in_flows() {
@@ -214,9 +227,8 @@ impl Jihwi {
                 .into_any_element();
         }
         let asks = self.waits().len();
-        let stuck = self.stuck_errands();
         let home = self.browsing() && self.detail != Detail::Open && self.palette.is_none();
-        let menu: [(Icon, &'static str, &'static str, bool, Option<ActionOf>); 5] = [
+        let menu: [(Icon, &'static str, &'static str, bool, Option<ActionOf>); 6] = [
             (
                 Icon::New,
                 "새 작업",
@@ -231,6 +243,9 @@ impl Jihwi {
                 self.palette.is_some(),
                 { Some(|| Box::new(ShowCommands)) },
             ),
+            (Icon::Inbox, "승인", "cmd-i", self.in_inbox(), {
+                Some(|| Box::new(Inbox))
+            }),
             (Icon::Map, "세션 지도", "", home, None),
             (Icon::Flow, "워크플로우", "cmd-r", self.in_flows(), {
                 Some(|| Box::new(Flows))
@@ -243,16 +258,11 @@ impl Jihwi {
                 Some(|| Box::new(Crew)),
             ),
         ];
-        // 기다리는 것이 있을 때만 보인다. 누를 때마다 다음 것이 열린다.
-        let waits: Option<ActionOf> = Some(|| Box::new(Inbox));
-        let waits = (asks > 0).then_some((Icon::Inbox, "확인할 것", "cmd-i", false, waits));
         let menu = menu
             .into_iter()
-            .chain(waits)
             .map(|(shape, label, key, current, action)| {
                 let count = match shape {
                     Icon::Inbox => asks,
-                    Icon::Bot => stuck,
                     _ => 0,
                 };
                 let count = (count > 0).then_some(count);
@@ -547,6 +557,7 @@ impl Jihwi {
         match &self.works.mode {
             Mode::Settings(at) => return ("설정".into(), Some(self.settings_place(*at).into())),
             Mode::Flows => return ("워크플로우".into(), None),
+            Mode::Inbox => return ("승인".into(), None),
             Mode::Crew | Mode::Bot { .. } => return ("봇".into(), None),
             Mode::Compose | Mode::Draft(_) => return ("새 작업".into(), None),
             _ => {}

@@ -61,10 +61,7 @@ fn now_secs() -> i64 {
 
 impl Jihwi {
     pub(crate) fn can_open_bot(&self) -> bool {
-        matches!(
-            self.works.mode,
-            Mode::Browse | Mode::Bot { .. } | Mode::Crew
-        ) && !self.runs.editing_check()
+        (self.browsing() || self.on_page()) && !self.runs.editing_check()
     }
 
     pub(crate) fn bot_open(&self) -> bool {
@@ -80,6 +77,9 @@ impl Jihwi {
     pub(crate) fn open_bot(&mut self, _: &Bot, window: &mut Window, cx: &mut Context<Self>) {
         // 봇 이름이나 역할을 적던 중이면 먼저 저장한다.
         if !self.can_open_bot() || self.in_crew() && !self.keep_field(window, cx) {
+            return;
+        }
+        if !self.bot_open() && !self.leave_page(window, cx) {
             return;
         }
         if self.bot_open() {
@@ -479,7 +479,16 @@ impl Jihwi {
                 .text_color(muted)
                 .child(turn.text.clone()),
         });
-        let title = self.render_crew_title(None, theme, cx);
+        let title = div()
+            .flex_none()
+            .child(self.render_crew_back(theme, cx))
+            .child(div().mt(px(6.0)).child(crate::crew::big("전체에 묻기")))
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .text_color(color(theme.muted))
+                    .child("모든 세션의 상태를 보고 질문에 답합니다. 보낼 때만 사용량을 씁니다."),
+            );
         // 지도가 보이지 않으므로 바로 보낼 세션을 눌러서 고르게 한다.
         let targets: Vec<_> = self
             .bot_sessions()

@@ -22,6 +22,7 @@ use jihwi_core::{
 use crate::{
     alert::Alert,
     command::{Delete, Dismiss, MoveRight, NextAttention, Open, PlanWork, Verify},
+    dialog::{Look, act_bar, press_with},
     progress::short_model,
     theme::{Theme, color},
     view::{ActionOf, Jihwi, LEAVE, row, side_panel},
@@ -635,6 +636,21 @@ impl Jihwi {
                         .child(head)
                         .children(steps),
                 )
+                .child({
+                    let begin = cx.listener(|this, _, window, cx| {
+                        this.select_plan(0, cx);
+                        this.enter_plan(window, cx);
+                    });
+                    act_bar(
+                        self.plan_hints(),
+                        &["단계 지우기", "완료 조건", "할 일 고치기", "동시 세션 수"],
+                        &[],
+                        theme,
+                    )
+                    .justify_end()
+                    .p(px(10.0))
+                    .child(press_with("이대로 시작", Look::Main, true, theme, begin))
+                })
                 .when(alone, |el| {
                     let hardest = plan.hardest();
                     let model = hardest.assigned.as_ref();

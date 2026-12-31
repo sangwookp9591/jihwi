@@ -1,11 +1,13 @@
 //! 봇 화면 안쪽의 두 쪽. 맡은 일의 장부와 기억.
 
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, px};
-use jihwi_core::{errand::Status, memory};
+use jihwi_core::{errand::Status, memory, workflow::Bot};
 
 use crate::{
     alert::Alert,
     crew::{line, words},
+    frame::{Icon, icon},
+    inbox::{ErrandAct, errand_acts},
     theme::{Theme, color},
     view::{Jihwi, one_line},
 };
@@ -14,9 +16,9 @@ use crate::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Leaf {
     #[default]
-    Setup,
     Errands,
     Memory,
+    Setup,
 }
 
 #[derive(Debug, Clone)]
@@ -61,15 +63,17 @@ impl Jihwi {
             let to = |name, status| (name, Do::Settle(e.id, status));
             let rest = match e.status {
                 Status::Ready | Status::Running => vec![to("그만두기", Status::Dropped)],
-                Status::Person => vec![
-                    ("다시 확인", Do::Recheck(e.id)),
-                    to("다시 맡기기", Status::Ready),
-                    to("끝난 것으로 하기", Status::Done),
-                    to("그만두기", Status::Dropped),
-                ],
+                Status::Person => errand_acts(false)
+                    .into_iter()
+                    .map(|(name, act)| match act {
+                        ErrandAct::See => (name, Do::See(e.id)),
+                        ErrandAct::Recheck => (name, Do::Recheck(e.id)),
+                        ErrandAct::Settle(status) => to(name, status),
+                    })
+                    .collect(),
                 Status::Done => vec![("기록 지우기", Do::Forget(e.id))],
                 Status::Dropped => vec![
-                    to("다시 맡기기", Status::Ready),
+                    to("처음부터 다시 시키기", Status::Ready),
                     ("기록 지우기", Do::Forget(e.id)),
                 ],
             };
@@ -108,22 +112,28 @@ impl Jihwi {
             let stale = m.status == Active && m.stale(now);
             let (state, acts) = match m.status {
                 Candidate => (
-                    "확인할 것",
-                    vec![keep("쓰기", Active), keep("버리기", Archived)],
+                    "승인을 기다림",
+                    vec![keep("기억하기", Active), keep("기억하지 않기", Archived)],
                 ),
                 Active => (
                     if stale {
-                        "확인한 지 오래됨"
+                        "오래된 기억. 지금도 맞나요?"
                     } else {
-                        "쓰는 중"
+                        "기억하는 중"
                     },
-                    vec![keep("아직 맞음", Active), keep("버리기", Archived)],
+                    match stale {
+                        true => vec![
+                            keep("네, 계속 기억", Active),
+                            keep("그만 기억하기", Archived),
+                        ],
+                        false => vec![keep("그만 기억하기", Archived)],
+                    },
                 ),
                 Archived => (
-                    "버림",
+                    "기억하지 않음",
                     vec![
-                        keep("다시 쓰기", Active),
-                        ("지우기", Do::Erase(m.text.clone())),
+                        keep("다시 기억하기", Active),
+                        ("목록에서 지우기", Do::Erase(m.text.clone())),
                     ],
                 ),
             };
@@ -197,6 +207,7 @@ impl Jihwi {
             Do::Keep(text, to) => memory(&|l| l.settle_memory(&bot, &text, to)),
             Do::Erase(text) => memory(&|l| l.erase_memory(&bot, &text)),
         }
+        self.read_candidates();
         self.crew.act = 0;
         self.crew.item = item;
         self.step_desk(0, 0);
@@ -224,12 +235,11 @@ impl Jihwi {
         match self.crew.leaf {
             Leaf::Setup => String::new(),
             Leaf::Errands => format!(
-                "앱이 확인 명령을 실행하고 다른 모델이 완료 기준을 확인해야 끝냅니다.\n{}",
+                "봇이 끝냈다고 해도 앱과 다른 모델이 확인해야 끝난 것으로 봅니다.\n{}",
                 self.errand_tally(bot)
             ),
             Leaf::Memory => {
-                "봇이 남긴 것은 쓰기를 눌러야 다음 일에 씁니다. 버린 것은 다시 제안하지 않습니다."
-                    .into()
+                "봇이 일할 때마다 함께 읽는 메모입니다. 봇이 제안한 것은 허락해야 씁니다.".into()
             }
         }
     }
@@ -238,8 +248,12 @@ impl Jihwi {
         let entries = self.desk_entries();
         if entries.is_empty() {
             let text = match self.crew.leaf {
-                Leaf::Memory => "아직 없습니다. 알려 줄 것이 있으면 위에 적으세요.",
-                _ => "아직 없습니다. 시킬 일을 위에 적거나 일정을 켜세요.",
+                Leaf::Memory => {
+                    "아직 기억하는 것이 없습니다. 늘 알아야 할 것을 위에 적거나, 봇이 일하며 제안하면 허락하세요."
+                }
+                _ => {
+                    "아직 맡긴 일이 없습니다. 위에 시킬 일을 적으세요. 세션을 돌보게 하거나 정해진 때에 일하게 하려면 설정에서 고르세요."
+                }
             };
             return vec![
                 div()
@@ -315,36 +329,116 @@ impl Jihwi {
             .collect()
     }
 
+    /// 봇 하나의 머리. 목록으로 돌아가는 단추, 이름과 상태, 세 쪽의 탭
     pub(crate) fn render_desk_head(
         &self,
-        name: &str,
+        bot: &Bot,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let title = match self.crew.leaf {
-            Leaf::Memory => "기억",
-            _ => "맡은 일",
-        };
+        let (state, waits) = self.bot_state(&bot.id);
+        let tabs = [
+            (Leaf::Errands, "일"),
+            (Leaf::Memory, "기억"),
+            (Leaf::Setup, "설정"),
+        ];
+        let tabs = tabs.map(|(leaf, name)| {
+            let on = self.crew.leaf == leaf;
+            let marked = match leaf {
+                Leaf::Errands => {
+                    let mut list = self.errands.list.iter();
+                    list.any(|e| e.bot == bot.id && e.status == Status::Person)
+                }
+                Leaf::Memory => self.approvals.memories.iter().any(|(b, _)| *b == bot.id),
+                Leaf::Setup => false,
+            };
+            div()
+                .id(name)
+                .debug_selector(move || format!("bot-tab-{name}"))
+                .role(Role::Tab)
+                .aria_label(name)
+                .aria_selected(on)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(14.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .map(|el| match on {
+                    true => el
+                        .bg(color(theme.selection))
+                        .font_weight(FontWeight::MEDIUM),
+                    false => el.text_color(color(theme.muted)),
+                })
+                .hover(|el| el.bg(color(theme.selection)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_desk(leaf, window, cx);
+                }))
+                .child(name)
+                .when(marked, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(color(theme.attention)),
+                    )
+                })
+        });
         div()
-            .mt(px(14.0))
+            .flex_none()
             .flex()
-            .gap(px(8.0))
+            .flex_col()
+            .child(self.render_crew_back(theme, cx))
             .child(
                 div()
-                    .id("desk-back")
-                    .debug_selector(|| "desk-back".into())
-                    .role(Role::Button)
-                    .aria_label("봇 설정으로")
-                    .px(px(6.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .text_color(color(theme.muted))
-                    .hover(|el| el.bg(color(theme.selection)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_desk(Leaf::Setup, window, cx);
-                    }))
-                    .child(format!("‹ {name}")),
+                    .mt(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(icon(Icon::Bot, 20.0, theme.text))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(18.0))
+                            .line_height(px(26.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(bot.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(color(match waits {
+                                true => theme.attention,
+                                false => theme.muted,
+                            }))
+                            .child(state),
+                    ),
             )
-            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+            .child(div().mt(px(12.0)).flex().gap(px(4.0)).children(tabs))
+    }
+
+    pub(crate) fn render_crew_back(
+        &self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div().flex().child(
+            div()
+                .id("desk-back")
+                .debug_selector(|| "desk-back".into())
+                .role(Role::Button)
+                .aria_label("봇 목록으로")
+                .px(px(6.0))
+                .ml(px(-6.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_color(color(theme.muted))
+                .hover(|el| el.bg(color(theme.selection)))
+                .on_click(cx.listener(|this, _, window, cx| this.show_roster(window, cx)))
+                .child("‹ 봇 목록"),
+        )
     }
 }

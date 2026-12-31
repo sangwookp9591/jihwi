@@ -1251,26 +1251,22 @@ async fn requests_are_answered_one_session_after_another(cx: &mut TestAppContext
     app.ask(0, "r0", None);
     app.ask(1, "r1", Some("rm"));
     app.keys("cmd-i");
-    assert_eq!(app.purpose(), Purpose::Answer);
+    assert_eq!(app.purpose(), Purpose::Inbox);
+    assert!(app.sees("ask-0") && app.sees("ask-1"), "한 목록에 모인다");
     app.keys("cmd-y");
     assert!(app.calls().is_empty(), "읽기 전에 눌린 키는 무시한다");
     app.wait(500);
     app.keys("cmd-y");
     assert_eq!(app.calls(), ["0 answer r0 true"]);
-    assert!(app.warning().contains("1개 더 있음"), "{}", app.warning());
-    app.keys("cmd-i");
+    assert!(!app.sees("ask-1"), "답한 것은 사라진다");
     app.wait(500);
     app.keys("cmd-y");
     assert!(app.calls().is_empty(), "위험한 명령은 낱말이 필요하다");
     app.text("rm");
     app.keys("cmd-y");
     assert_eq!(app.calls(), ["1 answer r1 true"]);
-    app.keys("cmd-i");
-    assert!(
-        app.warning().contains("확인할 것이 없음"),
-        "없으면 없다고 알린다: {}",
-        app.warning()
-    );
+    assert_eq!(app.purpose(), Purpose::Inbox);
+    assert!(!app.sees("ask-0"));
 }
 
 #[gpui::test]
@@ -4354,7 +4350,8 @@ async fn workflows_are_linked_to_a_bot_by_pressing(cx: &mut TestAppContext) {
     app.click("flow-bots");
     app.click("tune-관리 봇");
     assert!(linked(&app), "{}", app.warning());
-    app.keys("escape escape cmd-shift-b");
+    app.keys("escape escape");
+    app.open_first_bot("bot-tab-설정");
     app.click("bot-문제가 생기면 쓸 워크플로우");
     let name = app
         .view
@@ -4449,15 +4446,15 @@ async fn bots_are_made_changed_and_removed_in_the_app(cx: &mut TestAppContext) {
     app.keys("cmd-a");
     app.text("화면 봇");
     app.keys("enter");
-    app.row(15);
-    app.click("bot-직접 일할 때의 권한");
     app.row(13);
+    app.click("bot-직접 일할 때의 권한");
+    app.row(11);
     app.click("bot-모델");
     let bot = app.library(&repo).bots().0.remove(0);
     assert_eq!((bot.name.as_str(), bot.grant), ("화면 봇", Grant::Edits));
     assert_eq!(bot.model.as_deref(), Some("opus"));
 
-    app.row(6);
+    app.row(4);
     app.click("bot-맡은 세션");
     app.keys("enter");
     app.keys("escape");
@@ -4585,6 +4582,19 @@ impl App {
         }
     }
 
+    /// 목록에서 첫 봇의 한 쪽을 연다.
+    fn open_first_bot(&mut self, tab: &'static str) {
+        if self.purpose() != Purpose::Crew {
+            self.click("봇");
+        }
+        self.keys("enter");
+        self.click(tab);
+    }
+
+    fn sees(&mut self, name: &'static str) -> bool {
+        self.cx.debug_bounds(name).is_some()
+    }
+
     /// 봇에게 일을 하나 맡기고 세션을 띄운다.
     fn give(&mut self, repo: &Repo, verdicts: Vec<errand::Verdict>) -> Asked {
         self.load_flows(repo, &[]);
@@ -4657,9 +4667,8 @@ async fn what_nobody_could_check_waits_for_a_person(cx: &mut TestAppContext) {
     assert!(app.calls().is_empty(), "추측으로 돌려보내지 않는다");
     assert_eq!(app.errands()[0].status, Status::Person);
 
-    app.click("봇");
-    app.click("bot-맡은 일");
-    app.click("desk-0-끝난 것으로 하기");
+    app.open_first_bot("bot-tab-일");
+    app.click("desk-0-완료로 하기");
     let done = app.errands().remove(0);
     assert_eq!(
         (done.status, done.note.as_str()),
@@ -4690,14 +4699,14 @@ async fn the_app_runs_the_command_of_the_bot_and_shows_what_ran(cx: &mut TestApp
         }));
     });
     // 밖으로 내보내는 명령은 받지 않고 적던 것을 남긴다.
-    app.click("봇");
-    app.row(5);
+    app.open_first_bot("bot-tab-설정");
+    app.row(3);
     app.click("bot-확인 명령");
     app.text("git push");
     app.keys("enter");
     app.keys("escape");
     assert!(app.view.read_with(&app.cx, |v, _| v.warning().is_none()));
-    app.row(5);
+    app.row(3);
     app.click("bot-확인 명령");
     app.text("git push");
     app.keys("enter");
@@ -4743,10 +4752,8 @@ async fn the_app_runs_the_command_of_the_bot_and_shows_what_ran(cx: &mut TestApp
 
     // 세션을 다시 시키지 않고, 바꾼 명령으로 다시 확인한다.
     app.calls();
-    app.keys("escape");
-    app.click("봇");
-    app.click("bot-맡은 일");
-    app.click("desk-0-다시 확인");
+    app.click("bot-tab-일");
+    app.click("desk-0-결과만 다시 확인");
     settle(&mut app);
     assert_eq!(app.errands()[0].status, Status::Done);
     assert_eq!(asked.lock().unwrap().0.len(), 2);
@@ -4778,13 +4785,12 @@ async fn an_errand_of_a_closed_session_is_checked_again(cx: &mut TestAppContext)
     app.view.update(&mut app.cx, |v, cx| {
         v.set_facts(vec![external(owner, 5)], cx)
     });
-    app.keys("cmd-shift-b");
     app.now();
-    app.click("bot-맡은 일");
+    app.open_first_bot("bot-tab-일");
 
     let again = |app: &mut App, code: i32| {
         app.log.lock().unwrap().code = code;
-        app.click("desk-0-다시 확인");
+        app.click("desk-0-결과만 다시 확인");
         app.wait(300);
         app.errands()[0].clone()
     };
@@ -4818,7 +4824,7 @@ async fn a_field_shows_only_its_own_warning(cx: &mut TestAppContext) {
     app.load_flows(&repo, &[]);
     let bot = keeper::templates()[0].0.clone();
     app.library(&repo).save_bot(&bot).unwrap();
-    app.keys("cmd-shift-b");
+    app.open_first_bot("bot-tab-설정");
     let broken = repo.0.join("broken.json");
     std::fs::write(&broken, "{").unwrap();
     app.view.update(&mut app.cx, |v, _| v.load_settings(broken));
@@ -4841,9 +4847,9 @@ async fn a_renamed_bot_does_not_number_the_next_name(cx: &mut TestAppContext) {
     app.library(&repo).save_bot(&old).unwrap();
     app.keys("cmd-shift-b");
     for name in ["새 봇", "새 봇 2"] {
-        app.click("crew-new");
+        app.click("press-새 봇");
         app.click("template-4");
-        app.keys("escape");
+        app.keys("escape escape");
         let bots = app.library(&repo).bots().0;
         assert!(bots.iter().any(|b| b.name == name), "{name} 없음");
     }
@@ -4875,7 +4881,7 @@ async fn an_errand_can_be_dropped_and_given_again(cx: &mut TestAppContext) {
         "그만둔 일은 확인하지 않는다"
     );
 
-    app.click("desk-0-다시 맡기기");
+    app.click("desk-0-처음부터 다시 시키기");
     assert_eq!(app.sessions(), 2);
     let spec = app.log.lock().unwrap().specs[1].clone();
     assert_eq!(spec.grant, Grant::Edits);
@@ -4960,18 +4966,18 @@ async fn a_scheduled_errand_runs_once_and_never_piles_up(cx: &mut TestAppContext
     app.edit_settings(|s| s.recent_folders = vec![repo.top().display().to_string()]);
     app.click("봇");
     app.click("template-3");
-    app.row(12);
+    app.row(10);
     app.click("bot-저절로 시작");
     assert!(app.warning().contains("먼저 정하세요"), "{}", app.warning());
-    app.row(9);
+    app.row(7);
     app.click("bot-매번 할 일");
     app.keys("cmd-a");
     app.text("어제 바뀐 것 정리");
     app.keys("enter");
-    app.row(10);
+    app.row(8);
     app.click("bot-일할 폴더");
     app.keys("enter");
-    app.row(11);
+    app.row(9);
     app.click("bot-시작할 때");
     app.keys("cmd-a");
     app.text("아무 때나");
@@ -4980,7 +4986,7 @@ async fn a_scheduled_errand_runs_once_and_never_piles_up(cx: &mut TestAppContext
     app.keys("cmd-a");
     app.text("매일 9:00");
     app.keys("enter");
-    app.row(12);
+    app.row(10);
     app.click("bot-저절로 시작");
     let bot = app.library(&repo).bots().0.remove(0);
     assert!(bot.on, "{}", app.warning());
@@ -5012,10 +5018,9 @@ async fn a_person_decides_what_a_bot_remembers(cx: &mut TestAppContext) {
     app.give(&repo, Vec::new());
     app.reply("끝\n기억: 문서는 docs에 있음\n기억: 배포는 make ship");
     assert_eq!(app.library(&repo).memory("manager"), "");
-    app.click("봇");
-    app.click("bot-기억");
-    app.click("desk-0-쓰기");
-    app.click("desk-0-버리기");
+    app.open_first_bot("bot-tab-기억");
+    app.click("desk-0-기억하기");
+    app.click("desk-0-기억하지 않기");
     let memory = app.library(&repo).memory("manager");
     assert_eq!(memory.lines().count(), 1, "{memory}");
     app.text("테스트는 make test로 돌림");
@@ -5067,7 +5072,7 @@ async fn a_bot_is_edited_in_its_own_row(cx: &mut TestAppContext) {
     set.cron = Some("0 9 * * *".into());
     app.library(&repo).save_bot(&set).unwrap();
     app.now();
-    app.row(11);
+    app.row(9);
     app.click("bot-시작할 때");
     assert_eq!(app.typed(), "매일 오전 9:00");
     app.keys("enter");
@@ -5093,6 +5098,8 @@ async fn bots_are_on_the_map_with_their_sessions(cx: &mut TestAppContext) {
     assert_eq!(app.purpose(), Purpose::Find, "봇은 끝내거나 미루지 않는다");
     app.keys("enter");
     assert_eq!(app.purpose(), Purpose::Crew);
+    app.keys("escape");
+    assert!(app.sees("press-새 봇"), "봇 하나에서 나가면 목록으로 간다");
     app.keys("escape");
     app.right_click("node-jihwi-bot:manager");
     app.click("menu-맡은 일");
@@ -5147,8 +5154,8 @@ async fn a_waiting_session_is_answered_with_the_mouse(cx: &mut TestAppContext) {
     app.ask(0, "r", None);
     app.keys("escape cmd-i");
     app.wait(500);
-    assert_eq!(app.purpose(), Purpose::Answer);
-    app.click("press-허용");
+    assert_eq!(app.purpose(), Purpose::Inbox);
+    app.click("ask-0-허용");
     assert_eq!(app.calls(), ["0 answer r true"]);
     app.keys("cmd-n");
     assert_eq!(
@@ -5189,7 +5196,7 @@ async fn asking_about_everything_lives_in_the_bots_screen(cx: &mut TestAppContex
     app.event(id, Update::Idle);
     app.keys("escape escape cmd-shift-b");
     assert_eq!(app.purpose(), Purpose::Crew);
-    app.click("crew-whole");
+    app.click("press-전체에 묻기");
     assert_eq!(app.purpose(), Purpose::Bot);
     // 지도가 없어도 보낼 세션을 눌러서 고른다.
     app.click("bot-target-0");
@@ -5197,12 +5204,13 @@ async fn asking_about_everything_lives_in_the_bots_screen(cx: &mut TestAppContex
     app.keys("enter");
     assert_eq!(app.calls(), ["0 send 안녕"]);
     app.keys("tab");
-    assert_eq!(app.purpose(), Purpose::Crew, "tab은 다음 봇으로 간다");
-    app.keys("tab tab");
-    assert_eq!(app.purpose(), Purpose::Bot, "끝까지 가면 처음으로 돌아온다");
-    app.click("crew-new");
+    assert_eq!(app.purpose(), Purpose::Crew, "tab은 봇 목록으로 간다");
+    app.keys("tab");
+    assert_eq!(app.purpose(), Purpose::Bot, "목록에서는 다시 전체에 묻는다");
+    app.click("desk-back");
+    app.click("press-새 봇");
     assert_eq!(app.purpose(), Purpose::Crew);
-    app.keys("escape");
+    app.keys("escape escape");
     assert_eq!(app.purpose(), Purpose::Find);
 }
 
@@ -5231,15 +5239,21 @@ async fn the_word_for_one_request_does_not_allow_another(cx: &mut TestAppContext
     app.ask(1, "b", Some("rm"));
     app.keys("escape cmd-i");
     app.text("rm");
-    app.keys("cmd-i");
+    app.keys("down");
     app.wait(500);
     app.keys("cmd-y");
     assert!(app.calls().is_empty());
     app.text("rm");
     app.keys("cmd-y");
-    let last = app.selected().replace("claude:", "");
-    let at = if last == "a" { 0 } else { 1 };
-    assert_eq!(app.calls(), [format!("{at} answer {last} true")]);
+    let first = app.calls();
+    assert_eq!(first.len(), 1, "{first:?}");
+    app.wait(500);
+    app.keys("cmd-y");
+    assert!(app.calls().is_empty(), "남은 것에는 낱말을 다시 적는다");
+    // 고르지 않은 요청의 단추를 눌러도 앞에 적은 낱말은 쓰이지 않는다.
+    app.text("rm");
+    app.click("ask-0-허용");
+    assert_eq!(app.calls().len(), 1);
 }
 
 #[gpui::test]
@@ -5285,7 +5299,7 @@ async fn a_mention_goes_to_the_session_it_was_written_for(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-async fn pressing_another_session_empties_the_word(cx: &mut TestAppContext) {
+async fn pressing_allow_on_another_request_needs_its_own_word(cx: &mut TestAppContext) {
     let mut app = App::open(cx).await;
     app.begin("가", "claude:a");
     app.begin("나", "claude:b");
@@ -5293,22 +5307,11 @@ async fn pressing_another_session_empties_the_word(cx: &mut TestAppContext) {
     app.ask(1, "b", Some("rm"));
     app.keys("escape cmd-i");
     app.text("rm");
-    let other = if app.selected() == "claude:a" {
-        "session-claude:b"
-    } else {
-        "session-claude:a"
-    };
-    let spot = app.cx.debug_bounds(other).unwrap().center();
-    app.cx.simulate_click(
-        spot,
-        Modifiers {
-            platform: true,
-            ..Default::default()
-        },
-    );
     app.wait(500);
-    app.keys("cmd-y");
+    app.click("ask-1-허용");
     assert!(app.calls().is_empty());
+    assert!(app.warning().contains("rm 입력"), "{}", app.warning());
+    assert_eq!(app.typed(), "");
 }
 
 #[gpui::test]
@@ -5316,7 +5319,8 @@ async fn leaving_the_bots_screen_keeps_what_was_typed(cx: &mut TestAppContext) {
     let repo = Repo::new("bot-keep");
     let mut app = App::open(cx).await;
     app.with_bot(&repo, true);
-    app.keys("escape escape cmd-shift-b");
+    app.keys("escape escape");
+    app.open_first_bot("bot-tab-설정");
     app.click("bot-이름");
     app.keys("cmd-a");
     app.text("새 이름");
@@ -5799,23 +5803,21 @@ async fn one_key_reaches_everything_that_waits_for_a_person(cx: &mut TestAppCont
         .unwrap();
     app.tick("2026-12-30T09:00:00");
     app.keys("escape escape");
-    let mut seen = Vec::new();
-    for _ in 0..3 {
-        app.keys("cmd-i");
-        seen.push(app.purpose());
-    }
-    assert_eq!(
-        seen,
-        [Purpose::Answer, Purpose::Run, Purpose::Flows],
-        "{}",
-        app.warning()
-    );
     app.keys("cmd-i");
+    for button in ["ask-0-허용", "ask-1-받아들이기", "ask-2-열어 보기"] {
+        assert!(app.sees(button), "{button}: {}", app.warning());
+    }
+    app.click("ask-2-열어 보기");
+    assert_eq!(app.purpose(), Purpose::Flows);
+    app.keys("escape escape escape cmd-i");
+    app.wait(500);
+    app.keys("enter");
     assert_eq!(
         app.purpose(),
         Purpose::Answer,
-        "끝까지 가면 처음으로 돌아온다"
+        "↩는 세션을 열 뿐 허용하지 않는다"
     );
+    assert!(app.calls().iter().all(|c| !c.contains("answer")));
 }
 
 #[gpui::test]
@@ -5862,8 +5864,10 @@ async fn opening_the_next_request_closes_the_menu(cx: &mut TestAppContext) {
     app.keys("escape escape");
     app.right_click("session-claude:a");
     app.keys("cmd-i");
+    assert_eq!(app.purpose(), Purpose::Inbox, "{}", app.warning());
+    app.click("ask-0-세션 보기");
     assert_eq!(app.selected(), "claude:b");
-    assert_eq!(app.purpose(), Purpose::Answer, "{}", app.warning());
+    assert_eq!(app.purpose(), Purpose::Answer);
 }
 
 #[gpui::test]
@@ -5997,10 +6001,107 @@ async fn every_waiting_bot_is_reached_before_going_round(cx: &mut TestAppContext
         .propose(Some("tidy"), Some(flow.version), None, flow.sheet())
         .unwrap();
     app.load_flows(&repo, &[]);
-    let mut seen = Vec::new();
-    for _ in 0..3 {
-        app.keys("cmd-i");
-        seen.push(app.purpose());
+    app.keys("cmd-i");
+    for button in [
+        "ask-0-완료로 하기",
+        "ask-1-완료로 하기",
+        "ask-2-완료로 하기",
+        "ask-3-열어 보기",
+    ] {
+        assert!(app.sees(button), "{button}");
     }
-    assert_eq!(seen[2], Purpose::Flows, "{seen:?}");
+    app.wait(500);
+    app.click("ask-1-그만두기");
+    // 줄이 밀려 올라온 요청에 같은 자리의 두 번째 누름이 답하지 않는다.
+    app.click("ask-1-그만두기");
+    let left = journal.errands(9).unwrap().into_iter();
+    let left = left.filter(|e| e.status == errand::Status::Person);
+    assert_eq!(left.count(), 2);
+}
+
+#[gpui::test]
+async fn proposals_and_memories_of_bots_are_answered_in_one_place(cx: &mut TestAppContext) {
+    let repo = Repo::new("inbox-bots");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, false);
+    app.library(&repo)
+        .remember("manager", "기억: 문서는 docs에 있음", "가")
+        .unwrap();
+    app.deciders(vec![order(keeper::Act::Tell, "테스트도 돌리세요")]);
+    app.event(key, Update::Text("일함".into()));
+    app.event(key, Update::Idle);
+    app.wait(100);
+    app.keys("escape escape cmd-i");
+    app.wait(500);
+    assert!(app.sees("ask-0-보내기") && app.sees("ask-1-기억하기"));
+    app.click("ask-1-기억하기");
+    assert!(app.library(&repo).memory("manager").contains("docs"));
+    app.wait(500);
+    app.click("ask-0-보내기");
+    let calls = app.calls();
+    assert!(calls[0].contains("테스트도 돌리세요"), "{calls:?}");
+    assert_eq!(app.purpose(), Purpose::Inbox, "답해도 화면을 떠나지 않는다");
+    assert!(!app.sees("ask-0"));
+}
+
+#[gpui::test]
+async fn a_proposal_can_be_passed_over(cx: &mut TestAppContext) {
+    let repo = Repo::new("inbox-pass");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, false);
+    app.deciders(vec![order(keeper::Act::Tell, "더 하세요")]);
+    app.event(key, Update::Text("일함".into()));
+    app.event(key, Update::Idle);
+    app.wait(100);
+    app.keys("escape escape cmd-i");
+    app.wait(500);
+    app.keys("cmd-shift-y");
+    assert!(app.calls().is_empty());
+    assert!(!app.sees("ask-0"));
+}
+
+#[gpui::test]
+async fn a_session_waiting_outside_is_shown_apart(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.ask(0, "r", None);
+    app.keys("escape cmd-i");
+    // 세션 밖에서 띄운 것이 답을 기다리면 답할 수 없다고 알린다.
+    let mut away = external("claude:out", 7);
+    if let Fact::Node { state, .. } = &mut away {
+        *state = "waiting".into();
+    }
+    app.view
+        .update(&mut app.cx, |v, cx| v.set_facts(vec![away], cx));
+    app.cx.run_until_parked();
+    app.click("away-0");
+    assert_eq!(app.selected(), "claude:out");
+}
+
+#[gpui::test]
+async fn every_page_is_reached_from_every_other_page(cx: &mut TestAppContext) {
+    let repo = Repo::new("pages");
+    let mut app = App::open(cx).await;
+    app.with_bot(&repo, false);
+    app.load_flows(&repo, &[("fix", SOLO)]);
+    let pages = [
+        ("cmd-i", Purpose::Inbox),
+        ("cmd-shift-b", Purpose::Crew),
+        ("cmd-r", Purpose::Flows),
+        ("cmd-b", Purpose::Bot),
+    ];
+    for (from, start) in pages {
+        for (to, end) in pages.into_iter().filter(|(to, _)| *to != from) {
+            app.click("세션 지도");
+            app.keys(from);
+            assert_eq!(app.purpose(), start);
+            app.keys(to);
+            assert_eq!(app.purpose(), end, "{from} 뒤에 {to}");
+        }
+        app.click("세션 지도");
+        app.keys(from);
+        app.keys("cmd-,");
+        assert_eq!(app.purpose(), Purpose::Settings, "{from} 뒤에 설정");
+        app.keys("escape");
+    }
 }

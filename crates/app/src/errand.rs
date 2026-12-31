@@ -212,11 +212,6 @@ impl Jihwi {
     }
 
     /// 사람을 기다리는 일의 수
-    pub(crate) fn stuck_errands(&self) -> usize {
-        let list = self.errands.list.iter();
-        list.filter(|e| e.status == Status::Person).count()
-    }
-
     pub(crate) fn errand_label(&self, address: &str) -> Option<String> {
         let label = match self.errand_of(address)?.status {
             _ if self.errand_judging(address) => "완료 기준 확인 중",

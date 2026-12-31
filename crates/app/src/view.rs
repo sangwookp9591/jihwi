@@ -196,8 +196,7 @@ pub struct Jihwi {
     /// 앱이 꺼져도 세션이 남게 하는 곳. 없으면 앱과 함께 끝난다.
     pub(crate) stay: Option<crate::stay::Stay>,
     pub(crate) awake: Option<jihwi_core::awake::Awake>,
-    /// `⌘I`로 마지막에 연 것
-    pub(crate) waited: Option<crate::run::Wait>,
+    pub(crate) approvals: crate::inbox::Approvals,
     /// 설정 파일을 읽지 못했는지. 처음 저장할 때 그 파일을 따로 남긴다.
     pub(crate) settings_unread: bool,
     scroll: Point<Pixels>,
@@ -277,7 +276,7 @@ impl Jihwi {
             settings_file: None,
             stay: None,
             awake: None,
-            waited: None,
+            approvals: Default::default(),
             reviews: HashMap::new(),
             judged: HashSet::new(),
             menu: None,
@@ -573,6 +572,7 @@ impl Jihwi {
             | Purpose::Proofs
             | Purpose::Processes
             | Purpose::Bot => true,
+            Purpose::Inbox => self.query.is_empty(),
             Purpose::Flows | Purpose::Crew | Purpose::Guide => false,
         }
     }
@@ -937,6 +937,15 @@ impl Jihwi {
             }
             return;
         }
+        if self.purpose() == Purpose::Inbox {
+            match step {
+                Step::Up => self.step_inbox(-1, 0, window, cx),
+                Step::Down => self.step_inbox(1, 0, window, cx),
+                Step::Left => self.step_inbox(0, -1, window, cx),
+                Step::Right => self.step_inbox(0, 1, window, cx),
+            }
+            return;
+        }
         if self.purpose() == Purpose::Crew {
             match step {
                 Step::Up => self.step_crew(-1, 0, cx),
@@ -1185,7 +1194,7 @@ impl Jihwi {
         if self.purpose() == Purpose::Bot {
             // 적은 것이 없으면 다음 봇으로 간다.
             if !self.complete_bot_mention(window, cx) && self.query.is_empty() {
-                self.show_first_bot(window, cx);
+                self.show_roster(window, cx);
             }
             return;
         }
@@ -1235,8 +1244,28 @@ impl Jihwi {
         }
     }
 
+    /// 적을 것이 없어 아래에 키 안내만 두는 화면인지
+    fn bare_bottom(&self) -> bool {
+        self.in_crew()
+            || self.in_inbox()
+            || self.palette.is_none()
+                && (self.field_in_ask()
+                    // 지난 실행과 아직 열지 않은 제안은 고르기만 한다.
+                    || self.purpose() == Purpose::Flows
+                        && !self.flows_take_text()
+                        && (self.flows.history || self.flows.offer_closed())
+                    || matches!(
+                        self.purpose(),
+                        Purpose::Plan
+                            | Purpose::Planning
+                            | Purpose::Run
+                            | Purpose::Runs
+                            | Purpose::Proofs
+                    ))
+    }
+
     pub(crate) fn bottom_height(&self, cx: &Context<Self>) -> f32 {
-        if self.in_crew() {
+        if self.bare_bottom() {
             return CREW_BOTTOM;
         }
         // 오른쪽 칸에서 고치는 글은 아래 카드의 높이와 상관없다.
@@ -1399,6 +1428,9 @@ impl Jihwi {
                 if let Some(crew) = self.render_crew(theme, cx) {
                     return el.child(crew);
                 }
+                if let Some(inbox) = self.render_inbox(theme, cx) {
+                    return el.child(inbox);
+                }
                 if let Some(bot) = self.render_bot(theme, cx) {
                     return el.child(bot);
                 }
@@ -1424,8 +1456,19 @@ impl Jihwi {
                     .flex_col()
                     .items_center()
                     .child(div().w_full().max_w(px(crate::frame::COLUMN)).map(|el| {
-                        match self.in_crew() {
-                            true => el.child(self.render_hints(theme, cx)),
+                        match self.bare_bottom() {
+                            // 키를 받는 곳이라 보이지 않아도 그린다.
+                            true => el
+                                .when(!self.in_crew() && !self.field_lifted(), |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .h(px(0.0))
+                                            .overflow_hidden()
+                                            .child(self.input.clone()),
+                                    )
+                                })
+                                .child(self.render_hints(theme, cx)),
                             false => el.child(self.render_card(theme, cx)),
                         }
                     })),
@@ -2079,6 +2122,17 @@ impl Jihwi {
                             .font_weight(FontWeight::MEDIUM)
                             .child(one_line(&node.label)),
                     )
+                    .when(tone(&node.state) == Tone::Attention && trouble.is_none(), |el| {
+                        el.child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(9.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(color(theme.attention))
+                                .child("이 세션이 답을 기다립니다. 이 앱에서 띄우지 않아 여기서는 답할 수 없습니다. 세션을 띄운 터미널이나 앱에서 답하세요."),
+                        )
+                    })
                     .child(div().flex().flex_col().children(facts.into_iter().map(
                         |(name, value)| {
                             div()
@@ -2362,6 +2416,20 @@ impl Jihwi {
             }
             Purpose::Check => return vec![enter("실행"), close],
             Purpose::Guide => return vec![enter("저장"), close],
+            Purpose::Inbox => {
+                let (yes, no): (ActionOf, ActionOf) = (
+                    || Box::new(crate::command::Approve),
+                    || Box::new(crate::command::Deny),
+                );
+                return vec![
+                    ("⌘Y".into(), "허용", Some(yes)),
+                    ("⌘⇧Y".into(), "거부", Some(no)),
+                    enter("누르기"),
+                    arrows("↑↓", "요청"),
+                    arrows("←→", "단추"),
+                    ("esc".into(), "닫기", Some(|| Box::new(Dismiss))),
+                ];
+            }
             Purpose::Crew if self.crew_editing() => {
                 return vec![enter("저장"), close];
             }
@@ -2376,9 +2444,21 @@ impl Jihwi {
                             "단추"
                         },
                     ),
-                    ("tab".into(), "다음 봇", Some(|| Box::new(NextAttention))),
-                    enter("누르기"),
-                    close,
+                    enter(if self.in_roster() {
+                        "열기"
+                    } else {
+                        "누르기"
+                    }),
+                    (
+                        "tab".into(),
+                        if self.in_roster() {
+                            "전체에 묻기"
+                        } else {
+                            "일·기억·설정"
+                        },
+                        Some(|| Box::new(NextAttention)),
+                    ),
+                    ("esc".into(), "뒤로", Some(|| Box::new(Dismiss))),
                 ];
             }
             Purpose::Planning => return vec![close],
@@ -2410,7 +2490,7 @@ impl Jihwi {
                     (
                         "tab".into(),
                         if self.query.is_empty() {
-                            "다음 봇"
+                            "봇 목록"
                         } else {
                             "자동완성"
                         },

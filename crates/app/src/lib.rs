@@ -14,6 +14,7 @@ mod flow_view;
 pub mod flows;
 mod frame;
 pub mod icons;
+mod inbox;
 pub mod input;
 mod manner;
 mod menu;

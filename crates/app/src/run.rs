@@ -17,7 +17,6 @@ use gpui::{
 };
 use jihwi_core::{
     budget::BudgetState,
-    errand,
     ledger::{self, HandoffRecord, LedgerSummary, Packet, WorkEvent},
     metrics::effective_session_limit,
     model::{Certainty, Fact, LinkKind},
@@ -31,11 +30,11 @@ use jihwi_core::{
 use crate::{
     alert::Alert,
     command::{
-        Approve, Delete, Deny, Dismiss, Flows as OpenFlows, Inbox, Interrupt, MoveRight,
-        NextAttention, Open, PlanWork, Verify,
+        Approve, Delete, Deny, Dismiss, Inbox, Interrupt, MoveRight, NextAttention, Open, PlanWork,
+        Verify,
     },
-    desk::Leaf,
-    flows::{Item, by_agent},
+    dialog::act_bar,
+    flows::by_agent,
     plan::{turn_effort, turn_model},
     progress::short_model,
     theme::{Theme, color},
@@ -381,21 +380,6 @@ enum Need {
     None,
     Look,
     Failed,
-}
-
-/// 사람을 기다리는 것 하나
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Wait {
-    /// 승인을 기다리는 세션
-    Ask(String),
-    /// 멈췄거나 실패한 작업의 단계
-    Step(String, usize),
-    /// 끝났지만 아직 합치지 않은 작업
-    Merge(String),
-    /// 봇이 끝내지 못한 일
-    Errand(String),
-    /// 밖에서 온 워크플로우 제안
-    Offer(String),
 }
 
 impl Need {
@@ -1615,7 +1599,7 @@ impl Jihwi {
             hint("↩", "열기", Some((|| Box::new(Open)) as ActionOf)),
         ];
         if !self.waits().is_empty() {
-            hints.push(hint("⌘I", "확인할 것", Some(|| Box::new(Inbox))));
+            hints.push(hint("⌘I", "승인", Some(|| Box::new(Inbox))));
         }
         hints.push(hint("esc", "닫기", Some(|| Box::new(Dismiss))));
         hints
@@ -1637,6 +1621,8 @@ impl Jihwi {
                     let clashed = run.clash.is_some();
                     let label = if clashed {
                         "충돌 풀기"
+                    } else if run.repo.is_none() {
+                        "끝맺기"
                     } else {
                         "합치기"
                     };
@@ -1684,7 +1670,7 @@ impl Jihwi {
             hints.push(hint("⌘.", "이 작업 멈추기", Some(|| Box::new(Interrupt))));
         }
         if !self.waits().is_empty() {
-            hints.push(hint("⌘I", "확인할 것", Some(|| Box::new(Inbox))));
+            hints.push(hint("⌘I", "승인", Some(|| Box::new(Inbox))));
         }
         hints.push(hint("⌘⌫", "작업 버리기", Some(|| Box::new(Delete))));
         hints.push(hint("esc", "닫기", Some(|| Box::new(Dismiss))));
@@ -1891,6 +1877,27 @@ impl Jihwi {
                         .child(head)
                         .children(steps),
                 )
+                .child(
+                    act_bar(
+                        self.run_hints(),
+                        &[
+                            "작업 버리기",
+                            "이 작업 멈추기",
+                            "세션 보기",
+                            "다시 맡기기",
+                            "거절",
+                            "받아들이기",
+                            "이어 하기",
+                            "충돌 풀기",
+                            "끝맺기",
+                            "합치기",
+                        ],
+                        &["받아들이기", "이어 하기", "충돌 풀기", "끝맺기", "합치기"],
+                        theme,
+                    )
+                    .justify_end()
+                    .p(px(10.0)),
+                )
                 .with_animation(
                     "run-enter",
                     Animation::new(LEAVE).with_easing(ease_out_quint()),
@@ -2004,77 +2011,13 @@ impl Jihwi {
         !self.asking() && !self.runs.editing_check()
     }
 
-    /// 사람이 정하거나 볼 것을 급한 순서로
-    pub(crate) fn waits(&self) -> Vec<Wait> {
-        let nodes = self.layout.nodes.iter().map(|n| &n.node.address);
-        let asks = |a: &&String| self.record(a).is_some_and(|r| !r.asks.is_empty());
-        let mut waits: Vec<Wait> = nodes.filter(asks).cloned().map(Wait::Ask).collect();
-        for run in self.all_runs() {
-            let held = |p: &Phase| matches!(p, Phase::Doubtful(_) | Phase::Failed(_));
-            if let Some(part) = run.parts.iter().position(|p| held(&p.phase)) {
-                waits.push(Wait::Step(run.id.clone(), part));
-            } else if run.done() {
-                waits.push(Wait::Merge(run.id.clone()));
-            }
-        }
-        let stuck = self.errands.list.iter();
-        let stuck = stuck.filter(|e| e.status == errand::Status::Person);
-        for wait in stuck.map(|e| Wait::Errand(e.bot.clone())) {
-            if !waits.contains(&wait) {
-                waits.push(wait);
-            }
-        }
-        let offers = self.flows.offers.iter();
-        waits.extend(offers.map(|(name, _)| Wait::Offer(name.clone())));
-        waits
-    }
-
-    /// 누를 때마다 다음 것을 연다. 답을 하는 화면은 저마다 하나뿐이다.
-    pub(crate) fn open_inbox(&mut self, _: &Inbox, window: &mut Window, cx: &mut Context<Self>) {
-        // 확인 창과 적던 완료 명령을 닫지 않는다.
-        if !self.can_open_inbox() {
-            return;
-        }
-        let waits = self.waits();
-        let last = waits.iter().position(|w| Some(w) == self.waited.as_ref());
-        // 다른 곳에서 답해 없어졌으면 처음부터 본다.
-        let next = last.map_or(0, |at| (at + 1) % waits.len());
-        let Some(next) = waits.into_iter().nth(next) else {
-            self.works.warning = Some(Alert::info("확인할 것이 없음"));
-            cx.notify();
-            return;
-        };
-        // 열린 메뉴를 두면 고르던 것이 다른 세션에 적용된다.
-        self.menu = None;
-        if (!self.browsing() || self.palette.is_some()) && !self.go_home(window, cx) {
-            return;
-        }
-        self.waited = Some(next.clone());
-        match next {
-            Wait::Ask(address) => {
-                let mut nodes = self.layout.nodes.iter();
-                if let Some(at) = nodes.position(|n| n.node.address == address) {
-                    self.select(at, window, cx);
-                    if self.detail != Detail::Open {
-                        self.clear_input(window, cx);
-                        self.open(&Open, window, cx);
-                    }
-                }
-            }
-            Wait::Step(id, part) => self.open_run_at(&id, part + 1, window, cx),
-            Wait::Merge(id) => self.open_run_at(&id, 0, window, cx),
-            Wait::Errand(bot) => self.open_bot_page(&bot, Leaf::Errands, window, cx),
-            Wait::Offer(name) => {
-                self.open_flows(&OpenFlows, window, cx);
-                self.flows.select(
-                    |flows, item| matches!(item, Item::Offer(at) if flows.offers[at].0 == name),
-                );
-            }
-        }
-        cx.notify();
-    }
-
-    fn open_run_at(&mut self, id: &str, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_run_at(
+        &mut self,
+        id: &str,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.detail = Detail::Closed;
         self.runs.look_at(id, row);
         self.works.mode = Mode::Run;

@@ -20,6 +20,7 @@ use crate::{
         Agents, Approve, Connect, Delete, Deny, Dismiss, NewWork, NextAttention, Open, PickFolder,
         Skill, Undo, Verify,
     },
+    dialog::act_bar,
     dialog::{Look, press, press_with},
     flow_tune::rich,
     flows::{Item, Spot, Want},
@@ -806,6 +807,24 @@ impl Jihwi {
                         theme.muted
                     },
                 ));
+                rows.push(
+                    act_bar(
+                        self.flows_hints(),
+                        &[
+                            "흐름으로 돌아가기",
+                            "기록 지우기",
+                            "작업 열기",
+                            "이 단계부터 다시",
+                            "거절",
+                            "승인",
+                        ],
+                        &["승인", "이 단계부터 다시"],
+                        theme,
+                    )
+                    .px(px(MARGIN))
+                    .pb(px(8.0))
+                    .into_any_element(),
+                );
                 shapes = self.replayed(run, theme);
                 ends = Some((
                     format!("시작 · {}", origin.trigger),
@@ -814,17 +833,46 @@ impl Jihwi {
             } else {
                 rows.push(head(
                     "실행 기록이 없음".into(),
-                    "tab으로 돌아가 ↩를 누르면 시작합니다.".into(),
+                    "한 번 시작하면 단계마다 무엇을 했는지 여기에 남습니다.".into(),
                     theme.muted,
                 ));
+                rows.push(
+                    act_bar(self.flows_hints(), &["흐름으로 돌아가기"], &[], theme)
+                        .px(px(MARGIN))
+                        .into_any_element(),
+                );
             }
         } else if let (Some(Item::Offer(i)), None) = (self.flows.item(), &self.flows.proposal) {
             let made = &self.flows.offers[i].1;
             rows.push(head(
                 format!("제안: {}", made.flow.name),
-                "연결한 CLI가 보냈습니다. ↩로 열어 확인하고 저장해야 적용됩니다.".into(),
+                "연결한 CLI가 보냈습니다. 열어서 저장하기 전에는 적용되지 않습니다.".into(),
                 theme.attention,
             ));
+            let steps = made.flow.steps.iter().enumerate();
+            let steps = steps.map(|(at, s)| div().child(format!("{}. {}", at + 1, s.title)));
+            rows.push(
+                div()
+                    .flex_none()
+                    .px(px(MARGIN))
+                    .pb(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().pb(px(6.0)).child(made.flow.about.clone()))
+                    .children(steps)
+                    .into_any_element(),
+            );
+            rows.push(
+                act_bar(
+                    self.flows_hints(),
+                    &["제안 지우기", "제안 보기"],
+                    &["제안 보기"],
+                    theme,
+                )
+                .px(px(MARGIN))
+                .into_any_element(),
+            );
         } else if let Some(flow) = self.flows.flow() {
             let proposal = self.flows.proposal.is_some();
             let (state, ink) = match (proposal, flow.enabled) {
@@ -955,7 +1003,7 @@ impl Jihwi {
         div()
             .id("flow-middle")
             .role(Role::List)
-            .aria_label("흐름")
+            .aria_label("흐름으로 돌아가기")
             .flex_1()
             .min_h_0()
             .flex()
@@ -1660,7 +1708,7 @@ impl Jihwi {
             .px(px(16.0))
             .py(px(10.0))
             .overflow_y_scroll()
-            .border_l_1()
+            .when(!self.flows.offer_closed(), |el| el.border_l_1())
             .border_color(color(theme.line).opacity(0.5))
             .child(
                 div()
@@ -1802,7 +1850,7 @@ impl Jihwi {
             } else if matches!(self.spot(), Some(Spot::Node(_))) {
                 hints.push(hint("↩", "이 단계부터 다시", open));
             }
-            hints.push(hint("tab", "흐름", turn));
+            hints.push(hint("tab", "흐름으로 돌아가기", turn));
             if !live && !self.flows.entries.is_empty() {
                 hints.push(hint("⌘⌫", "기록 지우기", delete));
             }

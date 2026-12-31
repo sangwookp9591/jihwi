@@ -220,7 +220,7 @@ impl Jihwi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.browsing() {
+        if self.leave_page(window, cx) && self.browsing() {
             self.works.mode = Mode::Settings(0);
             self.works.setting_pick = None;
             self.clear_input(window, cx);

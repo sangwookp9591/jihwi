@@ -199,10 +199,12 @@ impl Jihwi {
     }
 
     pub(crate) fn can_open_processes(&self) -> bool {
-        matches!(
-            self.works.mode,
-            Mode::Browse | Mode::Run | Mode::Runs | Mode::Processes { .. }
-        ) && !self.runs.editing_check()
+        (self.on_page()
+            || matches!(
+                self.works.mode,
+                Mode::Browse | Mode::Run | Mode::Runs | Mode::Processes { .. }
+            ))
+            && !self.runs.editing_check()
     }
 
     pub(crate) fn open_processes(
@@ -211,7 +213,7 @@ impl Jihwi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_open_processes() {
+        if !self.can_open_processes() || !self.leave_page(window, cx) {
             return;
         }
         if matches!(self.works.mode, Mode::Processes { .. }) {
