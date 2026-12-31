@@ -549,6 +549,7 @@ impl Jihwi {
         }
         self.fire_schedules(now);
         self.errand_tick(now, cx);
+        self.sync_bots(cx);
         if let Ok(library) = self.flows.library() {
             let (fires, broken) = library.take_inbox();
             for reason in broken {

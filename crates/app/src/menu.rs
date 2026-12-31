@@ -15,6 +15,8 @@ use jihwi_core::{
 
 use crate::{
     command::{COMMANDS, Crew, key_label},
+    crew_map::is_group,
+    desk::Leaf,
     frame::{Icon, icon},
     manner::{METHODS, method_about, method_name},
     progress::short_model,
@@ -85,6 +87,8 @@ pub(crate) struct Menu {
 enum Do {
     Page(Page),
     Open,
+    /// 지도에서 고른 봇의 화면
+    BotPage(Leaf),
     Grant(Grant),
     Model(String),
     Effort(String),
@@ -321,12 +325,19 @@ impl Jihwi {
         let seated = work.is_some_and(|w| w.seat.is_some());
         let tunes = own && !seated;
         let why = if own { "작업에서 정함" } else { TAKE };
+        if self.selected_node().is_some_and(|n| n.agent == "bot") {
+            return vec![
+                Item::new("일 시키기와 설정", Do::BotPage(Leaf::Setup)).value("↩"),
+                Item::new("맡은 일", Do::BotPage(Leaf::Errands)),
+                Item::new("기억", Do::BotPage(Leaf::Memory)),
+            ];
+        }
         let mut list = Vec::new();
         if self.detail != Detail::Open {
             list.push(Item::new("열기", Do::Open).value("↩"));
         }
         let node = self.selected_node();
-        if node.is_none_or(|n| n.agent == "orca-run") {
+        if node.is_none_or(is_group) {
             return list;
         }
         let grant = work.map(|w| w.record.spec.grant.name());
@@ -649,7 +660,7 @@ impl Jihwi {
         let group = group.cloned().unwrap_or_default();
         let nodes = self.layout.nodes.iter().map(|p| &p.node);
         let nodes: Vec<_> = nodes
-            .filter(|n| n.agent != "orca-run")
+            .filter(|n| !is_group(n))
             .filter(|n| !self.works.settings.hands.contains_key(&n.address))
             .collect();
         let mut folders: BTreeSet<String> = group.folders.clone();
@@ -713,6 +724,10 @@ impl Jihwi {
         };
         match act {
             Do::Page(_) => {}
+            Do::BotPage(leaf) => {
+                self.menu = None;
+                self.open_map_bot(leaf, window, cx);
+            }
             Do::Open => {
                 self.detail = Detail::Open;
                 self.clear_input(window, cx);

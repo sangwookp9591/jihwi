@@ -136,6 +136,9 @@ impl Jihwi {
     }
 
     pub(crate) fn open_desk(&mut self, leaf: Leaf, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.keep_field(window, cx) {
+            return;
+        }
         self.crew.leaf = leaf;
         self.crew.item = 0;
         self.crew.act = 0;
@@ -231,8 +234,8 @@ impl Jihwi {
         let entries = self.desk_entries();
         if entries.is_empty() {
             let text = match self.crew.leaf {
-                Leaf::Memory => "아직 없습니다. 알려 줄 것이 있으면 아래에 적으세요.",
-                _ => "아직 없습니다. 시킬 일을 아래에 적거나 일정을 켜세요.",
+                Leaf::Memory => "아직 없습니다. 알려 줄 것이 있으면 위에 적으세요.",
+                _ => "아직 없습니다. 시킬 일을 위에 적거나 일정을 켜세요.",
             };
             return vec![
                 div()

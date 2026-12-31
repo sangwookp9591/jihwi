@@ -18,6 +18,7 @@ use jihwi_core::{
 
 use crate::{
     command::{Dismiss, OpenSettings},
+    crew_map::is_group,
     frame::{COLUMN, Icon, card, entry},
     manner::{METHODS, method_about, method_name},
     theme::{Theme, Tone, color, tone},
@@ -218,7 +219,7 @@ impl Jihwi {
     pub(crate) fn resource_context(&self) -> ResourceContext {
         let mut active_by_provider: HashMap<Provider, usize> = HashMap::new();
         for placed in &self.layout.nodes {
-            if placed.node.agent == "orca-run" || tone(&placed.node.state) != Tone::Active {
+            if is_group(&placed.node) || tone(&placed.node.state) != Tone::Active {
                 continue;
             }
             if let Some(provider) = Provider::of(&placed.node.address) {

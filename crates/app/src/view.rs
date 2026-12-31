@@ -29,6 +29,8 @@ use crate::{
         self, Approve, COMMANDS, Delete, Deny, Dismiss, Finish, HistoryNext, HistoryPrev, MoveDown,
         MoveLeft, MoveRight, MoveUp, NextAttention, Open, Processes, ShowCommands, TogglePick,
     },
+    crew_map::is_group,
+    desk::Leaf,
     flows::Flows,
     frame::{Icon, SIDE, icon},
     input::TextInput,
@@ -83,6 +85,8 @@ pub(crate) const MARGIN: f32 = 24.0;
 const TOP: f32 = 46.0;
 /// 입력 카드와 둘레의 여백
 const BOTTOM: f32 = 106.0;
+/// 봇 화면은 입력칸이 본문에 있어 아래에 키 안내만 둔다.
+const CREW_BOTTOM: f32 = 36.0;
 const DETAIL: f32 = 340.0;
 /// 대화를 읽을 수 있는 너비
 const CHAT: f32 = 520.0;
@@ -131,6 +135,9 @@ pub struct Jihwi {
     /// 다음 새 작업을 할 봇
     pub(crate) bot_next: Option<String>,
     pub(crate) crew: crate::crew::Crew,
+    /// 봇을 뺀 지도의 세션과, 거기에 더한 봇
+    pub(crate) map_facts: Vec<Fact>,
+    pub(crate) map_bots: Vec<Fact>,
     pub(crate) errands: crate::errand::Errands,
     /// 앱을 켠 뒤로 응답이 끝난 세션
     pub(crate) answered: HashSet<String>,
@@ -262,6 +269,8 @@ impl Jihwi {
             method_next: None,
             bot_next: None,
             crew: Default::default(),
+            map_facts: Vec::new(),
+            map_bots: Vec::new(),
             errands: Default::default(),
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
@@ -315,6 +324,9 @@ impl Jihwi {
             }
             Fact::Link { from, to, .. } => !snoozed.contains_key(from) && !snoozed.contains_key(to),
         });
+        self.map_bots = self.bot_facts(&facts);
+        self.map_facts = facts.clone();
+        facts.extend(self.map_bots.iter().cloned());
         let before: Vec<(String, String)> = self
             .layout
             .nodes
@@ -353,9 +365,10 @@ impl Jihwi {
 
     /// 사람이 봐야 하는 세션인지
     fn needs_person(&self, node: &graph::Node) -> bool {
-        tone(&node.state) == Tone::Attention
-            || self.troubles.contains_key(&node.address)
-            || self.care_waits(&node.address)
+        !is_group(node)
+            && (tone(&node.state) == Tone::Attention
+                || self.troubles.contains_key(&node.address)
+                || self.care_waits(&node.address))
     }
 
     fn breathe(&mut self, elapsed: Duration, cx: &mut Context<Self>) -> bool {
@@ -388,13 +401,16 @@ impl Jihwi {
         self.layout = layout;
         self.picked
             .retain(|addr| self.layout.nodes.iter().any(|n| &n.node.address == addr));
-        self.notice = self
-            .layout
-            .nodes
-            .is_empty()
+        let nodes = &self.layout.nodes;
+        self.notice = nodes
+            .iter()
+            .all(|n| is_group(&n.node))
             .then(|| "살아 있는 세션이 없음".into());
         if self.selected_index().is_none() {
-            self.selected = self.layout.nodes.first().map(|n| n.node.address.clone());
+            let nodes = &self.layout.nodes;
+            let first = nodes.iter().find(|n| n.node.agent != "bot");
+            let first = first.or(nodes.first());
+            self.selected = first.map(|n| n.node.address.clone());
             self.aimed = false;
             if self.detail == Detail::Open {
                 self.detail = Detail::Closed;
@@ -496,7 +512,7 @@ impl Jihwi {
     }
 
     pub(crate) fn can_toggle_pick(&self) -> bool {
-        self.browsing() && self.selected_node().is_some_and(|n| n.agent != "orca-run")
+        self.browsing() && self.selected_node().is_some_and(|n| !is_group(n))
     }
 
     pub(crate) fn toggle_pick(&mut self, _: &TogglePick, _: &mut Window, cx: &mut Context<Self>) {
@@ -588,7 +604,7 @@ impl Jihwi {
             let nodes = self.layout.nodes.iter().enumerate();
             entries.extend(
                 nodes
-                    .filter(|(_, n)| n.node.agent != "orca-run" && self.says(&n.node))
+                    .filter(|(_, n)| !is_group(&n.node) && self.says(&n.node))
                     .map(|(i, _)| Entry::Session(i)),
             );
         }
@@ -1019,6 +1035,8 @@ impl Jihwi {
             }
         } else if self.submit(window, cx) {
             // 입력한 글을 썼으므로 상세를 열지 않는다.
+        } else if self.open_map_bot(Leaf::Setup, window, cx) {
+            // 봇은 대화가 없으므로 봇 화면을 연다.
         } else if let Some(index) = self.selected_index() {
             self.detail = Detail::Open;
             // 찾던 말이 세션에 보낼 메시지로 남지 않게 한다.
@@ -1195,6 +1213,9 @@ impl Jihwi {
     }
 
     pub(crate) fn bottom_height(&self, cx: &Context<Self>) -> f32 {
+        if self.in_crew() {
+            return CREW_BOTTOM;
+        }
         let lines = self.input.read(cx).line_count().clamp(1, 6);
         BOTTOM + 24.0 * (lines - 1) as f32
     }
@@ -1363,12 +1384,12 @@ impl Jihwi {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(crate::frame::COLUMN))
-                            .child(self.render_card(theme, cx)),
-                    ),
+                    .child(div().w_full().max_w(px(crate::frame::COLUMN)).map(|el| {
+                        match self.in_crew() {
+                            true => el.child(self.render_hints(theme, cx)),
+                            false => el.child(self.render_card(theme, cx)),
+                        }
+                    })),
             )
             .children(self.over(px(bottom + 4.0), theme, cx))
             .children(self.render_palette(theme, cx))
@@ -1533,7 +1554,7 @@ impl Jihwi {
             return;
         }
         let node = &self.layout.nodes[index].node;
-        let (address, run) = (node.address.clone(), node.agent == "orca-run");
+        let (address, run) = (node.address.clone(), is_group(node));
         self.select(index, window, cx);
         if self.bot_open() && !run {
             self.insert_session_mention(&address, window, cx);
@@ -1656,6 +1677,10 @@ impl Jihwi {
         };
         div()
             .id(id.clone())
+            .debug_selector({
+                let name = id.to_string();
+                move || name
+            })
             .role(Role::ListItem)
             .aria_label(SharedString::from(format!(
                 "{}{label}, {status}, {spoken}",
@@ -1966,6 +1991,9 @@ impl Jihwi {
         if agent == "orca-run" {
             return div().flex_none().w(px(0.0)).into_any_element();
         }
+        if agent == "bot" {
+            return icon(Icon::Bot, size - 4.0, theme.message).into_any_element();
+        }
         let service = service(agent);
         if let Some(path) = self.icons.get(service) {
             return img(path.clone())
@@ -2210,6 +2238,9 @@ impl Jihwi {
             }
             Purpose::Check => return vec![enter("실행"), close],
             Purpose::Guide => return vec![enter("저장"), close],
+            Purpose::Crew if self.crew_editing() => {
+                return vec![enter("저장"), close];
+            }
             Purpose::Crew => {
                 return vec![
                     arrows("↑↓", "항목"),
@@ -2492,7 +2523,8 @@ impl Render for Jihwi {
         let multiline = matches!(
             self.purpose(),
             Purpose::Instruct | Purpose::Compose | Purpose::Bot
-        ) || self.flows_take_lines();
+        ) || self.flows_take_lines()
+            || self.crew_takes_lines();
         self.input.update(cx, |input, _| {
             input.dress(placeholder, theme);
             input.set_show_cursor(show_cursor);
@@ -2637,6 +2669,7 @@ fn curve(
 pub(crate) fn service(agent: &str) -> &str {
     match agent.trim_end_matches("-sub") {
         "orca-run" => "작업 묶음",
+        "bot" => "봇",
         other => other,
     }
 }

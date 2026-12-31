@@ -8,6 +8,7 @@ use jihwi_core::{budget::BudgetState, session::Provider};
 
 use crate::{
     command::{self, Bot, Crew, Dismiss, Flows, Inbox, NewWork, Open, OpenSettings, ShowCommands},
+    crew_map::is_group,
     theme::{Theme, Tone, color, tone},
     view::{ActionOf, Detail, Jihwi, mark, one_line},
     work::{Mode, Purpose},
@@ -281,7 +282,7 @@ impl Jihwi {
         let mut resting = 0;
         for (index, placed) in self.layout.nodes.iter().enumerate() {
             let node = &placed.node;
-            if node.agent == "orca-run" || (finding && !self.matches(placed)) {
+            if is_group(node) || (finding && !self.matches(placed)) {
                 continue;
             }
             let quiet = matches!(tone(&node.state), Tone::Idle | Tone::Unknown)

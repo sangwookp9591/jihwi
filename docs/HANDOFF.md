@@ -17,7 +17,8 @@
 - **세션 메뉴와 끝나면 리뷰(2026-12-30):** 세션을 오른쪽 클릭하거나 `세션 설정`을 눌러 권한, 모델, 리뷰, 결과 넘기기, 나누기를 바꾼다. 리뷰 프롬프트는 `claude`(haiku)와 `codex`(gpt-6-luna)로 한 번씩 불러 심어 둔 버그를 찾는 것을 봤다. 앱 창에서 끝까지 돌려 보지는 않았다.
 - **끝나면 QA와 봇(2026-12-31):** 세션마다 QA와 도구를 정하고, `봇`(`⌘⇧B`) 화면에서 봇을 만들어 세션 묶음을 맡기거나 직접 시킨다. 앱이 판단해 세션을 더 띄우는 일은 봇의 `묻지 않고 시키기`로 정하며 처음에는 꺼져 있다. `qa` 예제로 확인한 것: claude(sonnet)가 `ego-browser`로 시험 페이지를 눌러 심어 둔 버그 2개를 찾았고, 봇의 판단도 한 번 맞았다. codex는 `명령까지 허용`에서 서버와 브라우저를 띄우지 못했다. 앱 창에서 끝까지 돌려 보지는 않았다. 앱을 끄면 돌던 QA와 세션을 돌보던 봇의 판단은 결과를 잃는다.
 - **봇의 책임과 기억(2026-12-31):** 봇이 직접 하는 일을 장부에 남기고, 다른 모델이 완료 기준을 확인해야 끝낸다. 되풀이하는 일은 봇의 일정으로 시작한다. 기억은 사람이 승인한 것만 쓴다. 이유와 만들지 않은 것은 [DECISIONS.md](DECISIONS.md) 33번에 있다. `errand` 예제로 claude(sonnet), codex(gpt-6.2-sol), agy(gemini-helium-low)가 빠진 항목과 다 된 일을 맞게 가리는 것을 봤다. codex는 파일을 명령으로 읽으므로 프롬프트에서 명령을 모두 막으면 아무것도 확인하지 못한다. 앱 창에서 끝까지 돌려 보지는 않았다.
-- 테스트 **340개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
+- **봇 화면의 입력칸과 지도의 봇(2026-12-31):** 봇을 만들고 고칠 때 아래 입력줄 대신 누른 줄에서 바로 적는다. 봇은 세션 지도에 노드로 나온다.
+- 테스트 **344개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
 - 실제 CLI 및 로컬 검증(2026-12-30)으로 확인한 것:
   - 분담(claude, codex, agy, `mixed`), 토론(세 구독) — 이전 확인
   - 작업판(codex 이전 확인 + **claude 43초/3세션, agy 49초/4세션 통과**; 두 쪽 모두 `packets/step-*.md` 파일 패킷 읽기 확인)
@@ -25,7 +26,7 @@
   - `probe`(48.1초, 활성 세션 9개·`Antigravity.app` 포함·관계 84개/전체 2092개·3개 구독 예산 수집)
   - `preview` 릴리스 측정(CPU 프레임 시간 중앙값 10.28ms, 99% 80.64ms, 최대 812.99ms — 활성 세션 9개 동시 실행 환경 기준; 한가할 때 이전 기준은 4.86ms)
   - 실제 `/Applications/Jihwi.app` 종료(`osascript -e 'tell application "Jihwi" to quit'`, 2.06초 종료) 중 `claude -p /usage`가 PPID 1로 남는 버그를 발견해 `crates/core/src/provider/command.rs`를 수정했다.
-- `/Applications/Jihwi.app`은 봇의 책임과 기억까지 든 버전으로 2026-12-31에 다시 설치했다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
+- `/Applications/Jihwi.app`은 봇 화면의 입력칸과 지도의 봇까지 든 버전으로 2026-12-31에 다시 설치했다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
 - GitHub Actions(`.github/workflows/test.yml`): 최근 push(`ad406ff`, `f608e57`)는 코드 오류가 아니라 `macos-26` hosted runner 용량 부족 대기 타임아웃으로 실패했다(`The job was not acquired by Runner of type hosted even after multiple attempts`).
 - 정해진 다음 단계는 없다. 아래 "남은 일"에서 사용자가 고른다.
 
@@ -79,6 +80,7 @@
 | 끝나면 QA | 도구와 글은 `crates/core/src/qa.rs`, 띄우기와 판정은 `after.rs`. 실제 CLI로는 `cargo run -p jihwi-core --example qa` |
 | 봇 화면, 세션 돌보기, 직접 일하기 | `crates/app/src/crew.rs`. 판단의 글과 답, 본보기는 `crates/core/src/keeper.rs`, 봇의 저장은 `workflow.rs`의 `Library` |
 | 봇이 맡은 일의 장부와 완료 판정 | 규칙과 글은 `crates/core/src/errand.rs`, 세션과 잇기는 `crates/app/src/errand.rs`. 실제 CLI로는 `cargo run -p jihwi-core --example errand` |
+| 세션 지도의 봇 | `crates/app/src/crew_map.rs`. 자리 정하기는 `core/src/layout.rs` |
 | 봇의 기억 | `crates/core/src/memory.rs`. 장부와 기억 화면은 `crates/app/src/desk.rs` |
 | 노드에 보이는 상태 | `crates/app/src/progress.rs` |
 | 왼쪽 메뉴, 머리말, 입력 카드, 아이콘 | `crates/app/src/frame.rs` |

@@ -53,7 +53,9 @@ impl Jihwi {
         self.browsing()
             && self.selected_node().is_some_and(|n| {
                 let seated = self.selected_work().is_some_and(|w| w.seat.is_some());
-                !seated && !matches!(tone(&n.state), Tone::Active | Tone::Attention)
+                !seated
+                    && n.agent != "bot"
+                    && !matches!(tone(&n.state), Tone::Active | Tone::Attention)
             })
     }
 

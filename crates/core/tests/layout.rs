@@ -114,3 +114,23 @@ fn terminal_hosting_a_known_session_is_not_duplicated() {
     ]);
     assert_eq!(g.node_count(), 1);
 }
+
+#[test]
+fn a_bot_stands_alone_and_never_replaces_a_leader() {
+    let facts = [
+        node("bot:a", "bot"),
+        node("bot:b", "bot"),
+        node("lead", "claude"),
+        node("w", "codex"),
+        node("own", "claude"),
+        link("bot:a", "w", LinkKind::Coordinates),
+        link("bot:a", "own", LinkKind::Spawned),
+        link("lead", "w", LinkKind::Spawned),
+    ];
+    let made = layout(&graph::build(&facts));
+    let at = |a: &str| &made.nodes[made.position(a).unwrap()];
+    assert_eq!(made.nodes.len(), 5, "하는 일이 없는 봇도 보인다");
+    let parent = |a: &str| at(a).parent.map(|p| made.nodes[p].node.address.as_str());
+    assert_eq!(parent("w"), Some("lead"));
+    assert_eq!(parent("own"), Some("bot:a"));
+}

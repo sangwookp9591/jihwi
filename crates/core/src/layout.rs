@@ -54,7 +54,7 @@ pub enum Step {
 }
 
 pub fn is_session(node: &Node) -> bool {
-    node.live && !matches!(node.agent.as_str(), "orca-run" | "terminal")
+    node.live && !matches!(node.agent.as_str(), "orca-run" | "terminal" | "bot")
 }
 
 pub fn layout(graph: &Graph) -> Layout {
@@ -63,6 +63,7 @@ pub fn layout(graph: &Graph) -> Layout {
         .node_indices()
         .filter(|&i| {
             is_session(&graph[i])
+                || graph[i].agent == "bot" && graph[i].live
                 || (graph[i].live && graph.neighbors_undirected(i).any(|n| is_session(&graph[n])))
         })
         .collect();
@@ -137,6 +138,8 @@ fn parents(graph: &Graph, visible: &HashSet<NodeIndex>) -> HashMap<NodeIndex, No
                 let w = e.weight();
                 let source = e.source();
                 (
+                    // 세션끼리의 관계가 있으면 봇보다 그것을 따른다.
+                    graph[source].agent == "bot",
                     w.certainty == Certainty::Inferred,
                     std::cmp::Reverse(w.count),
                     graph[source].address.clone(),

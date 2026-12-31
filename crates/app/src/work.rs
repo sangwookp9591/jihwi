@@ -43,6 +43,7 @@ use crate::{
         NextAttention, Open, PickBranch, PickFolder, PickGrant, PickMethod, PickModel, PlanWork,
         Quit, SwitchSession, ToggleChatWide, Verify,
     },
+    crew_map::is_group,
     flow_edit::Act,
     frame::{COLUMN, Icon, card, icon},
     manner::method_name,
@@ -3659,9 +3660,7 @@ impl Jihwi {
                         .layout
                         .nodes
                         .iter()
-                        .filter(|n| {
-                            n.node.agent != "orca-run" && n.node.cwd.as_ref() == Some(&path)
-                        })
+                        .filter(|n| !is_group(&n.node) && n.node.cwd.as_ref() == Some(&path))
                         .count();
                     list =
                         list.child(

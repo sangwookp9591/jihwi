@@ -18,6 +18,7 @@ use jihwi_core::{
 };
 
 use crate::{
+    crew_map::is_group,
     theme::{Tone, state_label, tone},
     view::Jihwi,
 };
@@ -56,6 +57,9 @@ pub enum Progress {
 
 impl Jihwi {
     pub fn progress(&self, node: &Node) -> Progress {
+        if self.bot_stuck(&node.address) {
+            return Progress::Waiting;
+        }
         match tone(&node.state) {
             Tone::Attention => return Progress::Waiting,
             Tone::Active => return Progress::Working,
@@ -108,6 +112,9 @@ impl Jihwi {
     }
 
     pub fn progress_label(&self, node: &Node) -> String {
+        if let Some(label) = self.bot_label(&node.address) {
+            return label;
+        }
         if let Some(trouble) = self.troubles.get(&node.address) {
             return trouble.label();
         }
@@ -166,6 +173,9 @@ impl Jihwi {
         let mut stirred = Vec::new();
         for placed in &self.layout.nodes {
             let node = &placed.node;
+            if is_group(node) {
+                continue;
+            }
             // 짧은 차례는 관측하는 사이에 시작하고 끝나 상태만 봐서는 알 수 없다.
             let answer = self
                 .vitals

@@ -176,6 +176,13 @@ pub fn from_words(text: &str) -> Option<String> {
     let (days, clock) = text.rsplit_once(' ')?;
     let (hour, minute) = clock.split_once(':')?;
     let (hour, minute): (u8, u8) = (hour.parse().ok()?, minute.parse().ok()?);
+    let half = ["오전", "오후"].into_iter().zip([0, 12]);
+    let mut half = half.filter_map(|(word, add)| Some((days.strip_suffix(word)?, add)));
+    let (days, hour) = match half.next() {
+        Some(_) if !(1..=12).contains(&hour) => return None,
+        Some((days, add)) => (days, hour % 12 + add),
+        None => (days, hour),
+    };
     let days = days.trim();
     let (day, weekday) = match days {
         "매일" => ("*".to_owned(), "*".to_owned()),

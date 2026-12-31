@@ -91,8 +91,17 @@ fn plain_words_become_cron_and_back() {
     ] {
         assert_eq!(cron::from_words(words).as_deref(), Some(cron), "{words}");
         assert_eq!(Cron::describe(cron), shown);
+        if words != "매시" {
+            assert_eq!(cron::from_words(shown).as_deref(), Some(cron), "{shown}");
+        }
     }
-    for wrong in ["7분마다", "매주 9:00", "아무 때나", "매일 25:00"] {
+    for wrong in [
+        "7분마다",
+        "매주 9:00",
+        "아무 때나",
+        "매일 25:00",
+        "매일 오후 13:00",
+    ] {
         assert_eq!(cron::from_words(wrong), None, "{wrong}");
     }
     assert!(matches!(

@@ -29,7 +29,8 @@ use jihwi_core::{
 
 use crate::{
     after::Care,
-    command::Crew as OpenCrew,
+    command::{Crew as OpenCrew, Dismiss, Open},
+    crew_map::is_group,
     desk::Leaf,
     flow_edit::Act as Todo,
     flows::Gone,
@@ -114,6 +115,20 @@ const ROWS: [Row; 15] = [
     Row::Grant,
     Row::Remove,
 ];
+
+impl Want {
+    /// 고치는 칸이 들어갈 줄
+    fn row(self) -> Option<Row> {
+        Some(match self {
+            Self::Work => return None,
+            Self::Name => Row::Name,
+            Self::Role => Row::Role,
+            Self::Done => Row::Done,
+            Self::Duty => Row::Duty,
+            Self::When => Row::When,
+        })
+    }
+}
 
 impl Row {
     /// 이 줄에서 시작하는 묶음의 이름
@@ -335,7 +350,7 @@ impl Jihwi {
         const MOST: usize = 20;
         let nodes = self.layout.nodes.iter().map(|p| &p.node);
         nodes
-            .filter(|n| n.address != but && n.agent != "orca-run")
+            .filter(|n| n.address != but && !is_group(n))
             .filter(|n| {
                 let folder = n.cwd.as_deref().map(Path::new);
                 self.works.settings.keeper_of(&n.address, folder) == Some(bot)
@@ -537,7 +552,7 @@ impl Jihwi {
                                 .cursor_pointer()
                                 .text_color(color(theme.accent))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_book(&id, window, cx);
+                                    this.open_bot_page(&id, Leaf::Errands, window, cx);
                                 }))
                                 .child("장부 보기"),
                         )
@@ -660,14 +675,20 @@ impl Jihwi {
         cx.notify();
     }
 
-    /// 이 봇의 장부를 연다.
-    fn open_book(&mut self, bot: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// 이 봇의 화면을 연다.
+    pub(crate) fn open_bot_page(
+        &mut self,
+        bot: &str,
+        leaf: Leaf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_crew(&OpenCrew, window, cx);
         if let Some(at) = self.flows.bots.iter().position(|b| b.id == bot)
             && self.in_crew()
         {
             self.show_crew(at, window, cx);
-            self.open_desk(Leaf::Errands, window, cx);
+            self.open_desk(leaf, window, cx);
         }
     }
 
@@ -731,6 +752,9 @@ impl Jihwi {
     }
 
     fn show_crew(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.keep_field(window, cx) {
+            return;
+        }
         self.crew = Crew {
             at,
             ..Crew::default()
@@ -755,6 +779,10 @@ impl Jihwi {
     }
 
     pub(crate) fn step_crew(&mut self, down: isize, right: isize, cx: &mut Context<Self>) {
+        // 적는 동안 다른 줄로 옮겨 가지 않는다.
+        if self.crew_editing() {
+            return;
+        }
         let at = if self.crew.leaf != Leaf::Setup {
             self.step_desk(down, right)
         } else {
@@ -886,10 +914,46 @@ impl Jihwi {
             self.teach_bot(text, window, cx);
             return;
         }
+        if self.crew.want == Want::Work {
+            if text.is_empty() {
+                self.press_row(ROWS[self.crew.row], window, cx);
+            } else {
+                self.bot_next = Some(bot.id);
+                self.draft(text.to_owned(), window, cx);
+            }
+            return;
+        }
+        self.save_field(text, window, cx);
+    }
+
+    /// 줄 안에서 이름이나 역할을 고치는 중인지
+    pub(crate) fn crew_editing(&self) -> bool {
+        self.in_crew() && self.crew.want != Want::Work
+    }
+
+    pub(crate) fn crew_takes_lines(&self) -> bool {
+        self.in_crew() && matches!(self.crew.want, Want::Role | Want::Done | Want::Duty)
+    }
+
+    /// 다른 곳을 누르면 적던 것을 저장한다. 저장할 수 없는 글이면 `false`
+    pub(crate) fn keep_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.crew_editing() || self.shown_bot().is_none() {
+            return true;
+        }
+        let text = self.input.read(cx).text().trim().to_owned();
+        self.save_field(&text, window, cx)
+    }
+
+    fn save_field(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(bot) = self.shown_bot().cloned() else {
+            return true;
+        };
         match self.crew.want {
+            Want::Work => return true,
             Want::Name if text.is_empty() => {
                 self.works.warning = Some("이름을 적으세요".into());
-                return;
+                cx.notify();
+                return false;
             }
             Want::Name => self.change_bot(|bot| bot.name = one_line(text)),
             Want::Role => self.change_bot(|bot| bot.role = text.to_owned()),
@@ -906,7 +970,7 @@ impl Jihwi {
                 let Some(cron) = cron::from_words(text) else {
                     self.works.warning = Some("매일 9:00, 매주 월 9:00처럼 적으세요".into());
                     cx.notify();
-                    return;
+                    return false;
                 };
                 self.works.warning = None;
                 if let Some(journal) = &self.runs.journal {
@@ -915,19 +979,11 @@ impl Jihwi {
                 }
                 self.change_bot(|bot| bot.cron = Some(cron));
             }
-            Want::Work if text.is_empty() => {
-                self.press_row(ROWS[self.crew.row], window, cx);
-                return;
-            }
-            Want::Work => {
-                self.bot_next = Some(bot.id);
-                self.draft(text.to_owned(), window, cx);
-                return;
-            }
         }
         self.crew.want = Want::Work;
         self.clear_input(window, cx);
         cx.notify();
+        true
     }
 
     fn make_bot(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -959,6 +1015,9 @@ impl Jihwi {
     }
 
     fn press_row(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.keep_field(window, cx) {
+            return;
+        }
         let Some(bot) = self.shown_bot().cloned() else {
             return;
         };
@@ -983,7 +1042,11 @@ impl Jihwi {
             }
             Row::When => {
                 self.crew.want = Want::When;
-                self.clear_input(window, cx);
+                let cron = bot.cron.unwrap_or_default();
+                let words = Cron::describe(&cron);
+                // 말로 바꾼 것이 같은 때를 뜻할 때만 말로 보여 준다.
+                let same = cron::from_words(&words).as_ref() == Some(&cron);
+                self.type_text(if same { &words } else { &cron }, window, cx);
             }
             Row::Group | Row::Folder => {
                 let at = window.viewport_size();
@@ -1055,18 +1118,18 @@ impl Jihwi {
 
     pub(crate) fn crew_placeholder(&self) -> String {
         match (self.shown_bot(), self.crew.want) {
-            (None, _) => "만들 봇을 고르세요".into(),
-            (Some(_), Want::Name) => "봇 이름을 적고 ↩".into(),
-            (Some(_), Want::Done) => {
-                "끝났다고 볼 수 있는 상태를 적고 ↩. 비우면 맡긴 일이 기준".into()
-            }
-            (Some(_), Want::Duty) => "정해 둔 때마다 할 일을 적고 ↩".into(),
+            (None, _) => String::new(),
+            (Some(_), Want::Name) => "봇 이름".into(),
+            (Some(_), Want::Done) => "끝났다고 볼 수 있는 상태. 비우면 맡긴 일이 기준".into(),
+            (Some(_), Want::Duty) => "정해 둔 때마다 할 일".into(),
             (Some(_), Want::When) => "예: 매일 9:00, 매주 월 9:00. 비우면 지웁니다".into(),
             (Some(_), _) if self.crew.leaf == Leaf::Memory => {
-                "이 봇이 늘 알아야 할 것을 적고 ↩. 바로 씁니다".into()
+                "이 봇이 늘 알아야 할 것. 적으면 바로 씁니다".into()
             }
-            (Some(_), Want::Role) => "무엇을 보고 어떻게 할지 적고 ↩".into(),
-            (Some(bot), Want::Work) => format!("{}에게 직접 시킬 일을 적고 ↩", bot.name),
+            (Some(_), Want::Role) => "무엇을 보고 어떻게 할지".into(),
+            (Some(bot), Want::Work) => {
+                format!("{}에게 시킬 일. 폴더와 권한은 다음 화면에서 확인", bot.name)
+            }
         }
     }
 
@@ -1090,6 +1153,7 @@ impl Jihwi {
             Some(bot) => self.render_bot_rows(bot, theme, cx),
             None => self.render_templates(theme, cx),
         };
+        let top = self.render_top_field(theme, cx);
         let inner = self.shown_bot().filter(|_| self.crew.leaf != Leaf::Setup);
         let about = inner.map(|b| self.desk_about(&b.id));
         let head = inner.map(|b| self.render_desk_head(&b.name, theme, cx));
@@ -1170,6 +1234,7 @@ impl Jihwi {
                                 .text_color(muted)
                                 .child(text)
                         }))
+                        .child(top)
                         .child(
                             card(theme)
                                 .id("crew-rows")
@@ -1378,6 +1443,7 @@ impl Jihwi {
                     .child(value.clone())
                     .into_any_element(),
             };
+            let editing = self.crew.want.row() == Some(row);
             let waits = match row {
                 Row::Errands => stuck > 0,
                 Row::Memory => waiting > 0,
@@ -1385,8 +1451,14 @@ impl Jihwi {
             };
             let body = line(i, self.crew.row == i, format!("{name} {value}"), theme)
                 .debug_selector(move || format!("bot-{name}"))
-                .on_click(cx.listener(move |this, _, window, cx| this.press_row(row, window, cx)))
-                .child(words(name.to_owned(), about, theme))
+                .map(|el| match editing {
+                    true => el.child(self.render_edit(name, theme)),
+                    false => el
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.press_row(row, window, cx)),
+                        )
+                        .child(words(name.to_owned(), about, theme)),
+                })
                 .when(waits, |el| {
                     el.child(
                         div()
@@ -1396,7 +1468,7 @@ impl Jihwi {
                             .bg(color(theme.attention)),
                     )
                 })
-                .child(control);
+                .when(!editing, |el| el.child(control));
             // 줄마다 자식 하나여야 키로 옮길 때 스크롤을 맞출 수 있다.
             div()
                 .children(row.head().map(|head| {
@@ -1414,6 +1486,108 @@ impl Jihwi {
                 .into_any_element()
         });
         rows.collect()
+    }
+
+    /// 줄 안에서 바로 고치는 칸
+    fn render_edit(&self, name: &'static str, theme: Theme) -> impl IntoElement + use<> {
+        let press = |label: &'static str, act: fn() -> Box<dyn gpui::Action>, ink: u32| {
+            div()
+                .id(label)
+                .debug_selector(move || format!("field-{label}"))
+                .role(Role::Button)
+                .aria_label(label)
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_color(color(ink))
+                .hover(|el| el.bg(color(theme.background)))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(act(), cx);
+                })
+                .child(label)
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(div().font_weight(FontWeight::MEDIUM).child(name))
+            .child(self.field(true, theme))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(4.0))
+                    .child(press("취소", || Box::new(Dismiss), theme.muted))
+                    .child(press("저장", || Box::new(Open), theme.text)),
+            )
+    }
+
+    /// 입력칸. 명령 창이 떠 있으면 입력줄은 그 안에 있다.
+    fn field(&self, on: bool, theme: Theme) -> gpui::Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .px(px(10.0))
+            .py(px(7.0))
+            .min_h(px(36.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(color(if on { theme.accent } else { theme.border }))
+            .bg(color(theme.background))
+            .line_height(px(20.0))
+            .when(on && self.palette.is_none(), |el| {
+                el.child(self.input.clone())
+            })
+    }
+
+    /// 봇에게 시킬 일이나 알려 줄 것을 적는 칸
+    fn render_top_field(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.shown_bot().is_none() {
+            // 키를 받는 곳이라 보이지 않아도 그린다.
+            return div()
+                .h(px(0.0))
+                .overflow_hidden()
+                .when(self.palette.is_none(), |el| el.child(self.input.clone()))
+                .into_any_element();
+        }
+        let editing = self.crew_editing();
+        let teach = self.crew.leaf == Leaf::Memory;
+        let (name, send) = match teach {
+            true => ("알려 줄 것", "기억하기"),
+            false => ("일 시키기", "시키기"),
+        };
+        card(theme)
+            .id("crew-ask")
+            .debug_selector(|| "crew-ask".into())
+            .mt(px(12.0))
+            .px(px(18.0))
+            .py(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .child(div().font_weight(FontWeight::MEDIUM).child(name))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(self.field(!editing, theme).when(editing, |el| {
+                        el.text_color(color(theme.muted))
+                            .child("시킬 일을 적으세요")
+                    }))
+                    .when(!editing, |el| el.child(self.render_send(send, theme))),
+            )
+            .when(editing, |el| {
+                el.cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.keep_field(window, cx);
+                    }))
+            })
+            .into_any_element()
     }
 
     fn group_text(&self, group: &keeper::Group) -> String {

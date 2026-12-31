@@ -747,8 +747,15 @@ fn flows(
     crew(&[up; 14], "bots-top")?;
     crew(&[go], "bots-errands")?;
     crew(&[back, next, go], "bots-memory")?;
-    crew(&[back], "bots-back")?;
-    crew(&[|| Box::new(command::Dismiss)], "bots-left")?;
+    crew(&[back, next, next, go], "bots-edit")?;
+    crew(&[back, up, up], "bots-back")?;
+    window.update(cx, |view, _, cx| view.flow_tick(&jiff::Zoned::now(), cx))?;
+    cx.update_window(any, |_, window, cx| {
+        window.dispatch_action(Box::new(Dismiss), cx)
+    })?;
+    cx.run_until_parked();
+    cx.capture_screenshot(any)?
+        .save(out.join(format!("{name}-bots-map.png")))?;
     let steps: [(&str, &str); 4] = [
         ("", "flow-new"),
         ("문서 링크 점검", "flow-first"),

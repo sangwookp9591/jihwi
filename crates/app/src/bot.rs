@@ -22,6 +22,7 @@ use jihwi_core::{
 
 use crate::{
     command::Bot,
+    crew_map::is_group,
     theme::{Theme, color, state_label},
     view::{Detail, Jihwi, one_line, row},
     work::Mode,
@@ -91,7 +92,7 @@ impl Jihwi {
             .layout
             .nodes
             .iter()
-            .filter(|p| p.node.agent != "orca-run")
+            .filter(|p| !is_group(&p.node))
             .map(|p| {
                 (
                     p.node.address.clone(),
@@ -105,7 +106,7 @@ impl Jihwi {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.node.agent != "orca-run")
+            .filter(|(_, p)| !is_group(&p.node))
             .filter_map(|(i, p)| {
                 let tag = tags.get(&p.node.address)?.clone();
                 Some((p.node.address.clone(), tag, i))

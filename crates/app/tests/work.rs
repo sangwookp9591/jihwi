@@ -4707,3 +4707,87 @@ async fn a_person_decides_what_a_bot_remembers(cx: &mut TestAppContext) {
     assert!(!app.library(&repo).memory("manager").contains("hunter2"));
     assert!(!app.warning().is_empty());
 }
+
+#[gpui::test]
+async fn a_bot_is_edited_in_its_own_row(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-inline");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    app.click("봇");
+    app.click("template-0");
+    let bot = |app: &App| app.library(&repo).bots().0.remove(0);
+    app.click("bot-이름");
+    app.keys("cmd-a");
+    app.text("정리 봇");
+    app.click("field-취소");
+    assert_eq!(bot(&app).name, "관리 봇");
+    app.click("bot-이름");
+    app.keys("cmd-a");
+    app.text("정리 봇");
+    app.click("field-저장");
+    assert_eq!(bot(&app).name, "정리 봇");
+
+    // 다른 줄을 눌러도 적던 것이 사라지지 않는다.
+    app.click("bot-역할");
+    app.keys("cmd-a");
+    app.text("문서를 본다");
+    app.click("bot-이름");
+    assert_eq!(bot(&app).role, "문서를 본다");
+    app.keys("cmd-a backspace");
+    app.click("bot-역할");
+    assert_eq!(bot(&app).name, "정리 봇", "빈 이름은 저장하지 않는다");
+    assert!(app.warning().contains("이름"), "{}", app.warning());
+    app.keys("escape");
+
+    // 때를 열었다가 그냥 나가도 그대로다.
+    let mut set = bot(&app);
+    set.cron = Some("0 9 * * *".into());
+    app.library(&repo).save_bot(&set).unwrap();
+    app.now();
+    app.row(9);
+    app.click("bot-시작할 때");
+    assert_eq!(app.typed(), "매일 오전 9:00");
+    app.keys("enter");
+    assert_eq!(bot(&app).cron.as_deref(), Some("0 9 * * *"));
+}
+
+#[gpui::test]
+async fn bots_are_on_the_map_with_their_sessions(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-map");
+    let mut app = App::open(cx).await;
+    app.with_bot(&repo, false);
+    app.click("세션 지도");
+    app.now();
+    app.wait(300);
+    const BOT: &str = "jihwi-bot:manager";
+    assert_eq!(app.label(BOT), "세션 1개 돌봄");
+    assert_eq!(app.selected(), "claude:a", "봇이 저절로 골라지지 않는다");
+    app.click("node-jihwi-bot:manager");
+    assert_eq!(app.selected(), BOT);
+    app.keys("cmd-e");
+    app.keys("cmd-backspace");
+    app.keys("cmd-shift-l");
+    assert_eq!(app.purpose(), Purpose::Find, "봇은 끝내거나 미루지 않는다");
+    app.keys("enter");
+    assert_eq!(app.purpose(), Purpose::Crew);
+    app.keys("escape");
+    app.right_click("node-jihwi-bot:manager");
+    app.click("menu-맡은 일");
+    assert_eq!(app.purpose(), Purpose::Crew);
+    assert!(app.cx.debug_bounds("desk-back").is_some());
+}
+
+#[gpui::test]
+async fn a_bot_shows_its_own_work_on_the_map(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-map-work");
+    let mut app = App::open(cx).await;
+    app.give(&repo, vec![verdict(Mark::Unknown)]);
+    app.now();
+    const BOT: &str = "jihwi-bot:manager";
+    assert_eq!(app.label(BOT), "직접 일하는 중");
+    assert_eq!(app.progress(BOT), Progress::Working);
+    app.reply("다 했습니다");
+    app.now();
+    assert_eq!(app.label(BOT), "사람이 정할 일 1개");
+    assert_eq!(app.progress(BOT), Progress::Waiting);
+}
