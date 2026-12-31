@@ -74,6 +74,9 @@ pub(crate) fn press(
 
 /// 확인창에서 진행하는 단추의 말
 fn go(confirm: &Confirm) -> &'static str {
+    if let Some(go) = confirm.go {
+        return go;
+    }
     if let Some((_, end)) = &confirm.end {
         return match end {
             End::Merge => "합치기",

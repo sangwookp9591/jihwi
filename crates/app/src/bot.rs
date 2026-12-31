@@ -1,4 +1,4 @@
-//! 전체 세션을 관찰하는 감독 봇 화면과 `@세션` 멘션 자동완성·전달.
+//! 전체 세션에 대해 묻는 탭과 `@세션` 멘션 자동완성·전달.
 
 use std::{
     sync::{
@@ -23,6 +23,7 @@ use jihwi_core::{
 use crate::{
     command::Bot,
     crew_map::is_group,
+    frame::COLUMN,
     theme::{Theme, color, state_label},
     view::{Detail, Jihwi, one_line, row},
     work::Mode,
@@ -30,7 +31,6 @@ use crate::{
 
 const MAX_LOG: usize = 100;
 const MAX_MENTIONS: usize = 8;
-const BOT_WIDTH: f32 = 420.0;
 
 #[derive(Default)]
 pub(crate) struct BotState {
@@ -58,7 +58,10 @@ fn now_secs() -> i64 {
 
 impl Jihwi {
     pub(crate) fn can_open_bot(&self) -> bool {
-        matches!(self.works.mode, Mode::Browse | Mode::Bot { .. }) && !self.runs.editing_check()
+        matches!(
+            self.works.mode,
+            Mode::Browse | Mode::Bot { .. } | Mode::Crew
+        ) && !self.runs.editing_check()
     }
 
     pub(crate) fn bot_open(&self) -> bool {
@@ -72,7 +75,8 @@ impl Jihwi {
     }
 
     pub(crate) fn open_bot(&mut self, _: &Bot, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_open_bot() {
+        // 봇 이름이나 역할을 적던 중이면 먼저 저장한다.
+        if !self.can_open_bot() || self.in_crew() && !self.keep_field(window, cx) {
             return;
         }
         if self.bot_open() {
@@ -313,14 +317,14 @@ impl Jihwi {
 
     fn ask_supervisor(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.bot.thinking.is_some() {
-            self.works.warning = Some("감독 봇이 아직 답하는 중입니다".into());
+            self.works.warning = Some("아직 답하는 중입니다".into());
             cx.notify();
             return;
         }
         let Some(choice) = self.default_ai_choice() else {
             self.bot.push(
                 BotRole::System,
-                "감독 봇에 쓸 기본 AI 구독이 연결되어 있지 않습니다".into(),
+                "답할 기본 AI 구독이 연결되어 있지 않습니다".into(),
                 now_secs(),
             );
             self.clear_input(window, cx);
@@ -409,7 +413,11 @@ impl Jihwi {
         .detach();
     }
 
-    pub(crate) fn render_bot(&self, theme: Theme) -> Option<impl IntoElement + use<>> {
+    pub(crate) fn render_bot(
+        &self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         if !self.bot_open() {
             return None;
         }
@@ -436,7 +444,7 @@ impl Jihwi {
                     div()
                         .text_size(px(11.0))
                         .text_color(muted)
-                        .child(format!("감독 봇 · {}", ago_at(turn.at))),
+                        .child(format!("Jihwi · {}", ago_at(turn.at))),
                 )
                 .child(turn.text.clone()),
             BotRole::System => div()
@@ -449,91 +457,118 @@ impl Jihwi {
                 .text_color(muted)
                 .child(turn.text.clone()),
         });
+        let title = self.render_crew_title(None, theme, cx);
+        // 지도가 보이지 않으므로 바로 보낼 세션을 눌러서 고르게 한다.
+        let targets: Vec<_> = self
+            .bot_sessions()
+            .into_iter()
+            .take(MAX_MENTIONS)
+            .enumerate()
+            .map(|(i, (address, tag, at))| {
+                let name = one_line(&self.layout.nodes[at].node.label);
+                div()
+                    .id(("bot-target", i))
+                    .debug_selector(move || format!("bot-target-{i}"))
+                    .role(Role::Button)
+                    .aria_label(format!("@{tag}에 보내기"))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(color(theme.border))
+                    .max_w(px(280.0))
+                    .flex()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .hover(|el| el.bg(color(theme.selection)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.insert_session_mention(&address, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(color(theme.message))
+                            .child(format!("@{tag}")),
+                    )
+                    .child(div().min_w_0().truncate().child(name))
+            })
+            .collect();
         Some(
             div()
                 .id("bot-panel")
                 .role(Role::Group)
-                .aria_label("감독 봇")
-                .w(px(BOT_WIDTH))
+                .aria_label("전체에 묻기")
+                .flex_1()
+                .min_w_0()
                 .h_full()
-                .flex_none()
-                .bg(color(theme.panel))
-                .border_l_1()
-                .border_color(color(theme.selection))
-                .flex()
-                .flex_col()
+                .px(px(32.0))
+                .pt(px(28.0))
                 .text_size(px(13.0))
+                .line_height(px(20.0))
                 .child(
                     div()
-                        .flex_none()
-                        .px(px(20.0))
-                        .pt(px(20.0))
-                        .pb(px(12.0))
-                        .border_b_1()
-                        .border_color(color(theme.selection))
+                        .size_full()
+                        .max_w(px(COLUMN))
+                        .mx_auto()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .child(title)
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child("감독 봇"),
-                                )
-                                .child(
-                                    div()
-                                        .ml_auto()
-                                        .text_size(px(12.0))
-                                        .text_color(muted)
-                                        .child(format!("세션 {count}개 관찰 중")),
-                                ),
+                                .flex_none()
+                                .mt(px(12.0))
+                                .text_size(px(12.0))
+                                .text_color(muted)
+                                .child(format!("세션 {count}개를 봄 · 답하는 모델 {model_name}")),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .text_color(muted)
-                                .child(format!("기본 AI: {model_name} · 직접 보낼 때만 호출")),
+                                .id("bot-log")
+                                .role(Role::Log)
+                                .aria_label("전체에 묻기 대화")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.bot.scroll)
+                                .py(px(16.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(14.0))
+                                .when(empty, |el| {
+                                    el.child(
+                                        div().text_color(muted).child(
+                                            "예: 지금 멈춘 세션이 있어? 어느 작업부터 볼까?",
+                                        ),
+                                    )
+                                    .when(
+                                        !targets.is_empty(),
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .mt(px(8.0))
+                                                    .text_color(muted)
+                                                    .child("세션에 바로 보내기"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(6.0))
+                                                    .children(targets),
+                                            )
+                                        },
+                                    )
+                                })
+                                .children(lines)
+                                .when_some(thinking, |el, model| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(muted)
+                                            .child(format!("{model} 답하는 중…")),
+                                    )
+                                }),
                         ),
-                )
-                .child(
-                    div()
-                        .id("bot-log")
-                        .role(Role::Log)
-                        .aria_label("감독 봇 대화")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.bot.scroll)
-                        .p(px(20.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .when(empty, |el| {
-                            el.child(
-                                div()
-                                    .text_color(muted)
-                                    .line_height(px(20.0))
-                                    .child(
-                                        "전체 세션을 관찰하는 감독 봇입니다. \
-                                         그냥 입력하면 봇에게 묻고, @를 치거나 그래프 노드를 클릭해 \
-                                         @세션명 메시지를 입력하면 해당 세션에 바로 전달합니다.",
-                                    ),
-                            )
-                        })
-                        .children(lines)
-                        .when_some(thinking, |el, model| {
-                            el.child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(muted)
-                                    .child(format!("{model}가 생각하는 중…")),
-                            )
-                        }),
                 ),
         )
     }

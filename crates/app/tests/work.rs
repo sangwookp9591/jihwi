@@ -1926,7 +1926,7 @@ async fn cmd_k_keeps_text_being_typed(cx: &mut TestAppContext) {
     app.text("cargo test");
     app.keys("cmd-k");
     assert_eq!(app.purpose(), Purpose::Check);
-    app.keys("escape escape");
+    app.keys("escape");
     assert_eq!(app.purpose(), Purpose::Instruct);
 
     // 입력줄이 비어 있으면 상세 화면에서도 ⌘K가 열린다.
@@ -4855,4 +4855,64 @@ async fn a_dialog_is_answered_with_the_mouse(cx: &mut TestAppContext) {
             address: "claude:a".into()
         }]
     );
+}
+
+#[gpui::test]
+async fn asking_about_everything_lives_in_the_bots_screen(cx: &mut TestAppContext) {
+    let repo = Repo::new("bots-ask");
+    let mut app = App::open(cx).await;
+    app.with_bot(&repo, true);
+    let id = app.begin("테스트 세션", "claude:target");
+    app.event(id, Update::Idle);
+    app.keys("escape escape cmd-shift-b");
+    assert_eq!(app.purpose(), Purpose::Crew);
+    app.click("crew-whole");
+    assert_eq!(app.purpose(), Purpose::Bot);
+    // 지도가 없어도 보낼 세션을 눌러서 고른다.
+    app.click("bot-target-0");
+    app.text("안녕");
+    app.keys("enter");
+    assert_eq!(app.calls(), ["0 send 안녕"]);
+    app.keys("tab");
+    assert_eq!(app.purpose(), Purpose::Crew, "tab은 다음 봇으로 간다");
+    app.keys("tab tab");
+    assert_eq!(app.purpose(), Purpose::Bot, "끝까지 가면 처음으로 돌아온다");
+    app.click("crew-new");
+    assert_eq!(app.purpose(), Purpose::Crew);
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Find);
+}
+
+#[gpui::test]
+async fn cancel_closes_a_dialog_at_once(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let id = app.begin("가", "claude:a");
+    app.keys("cmd-backspace");
+    app.text("삭");
+    app.click("press-취소");
+    assert_ne!(app.purpose(), Purpose::Confirm);
+    app.event(id, Update::Idle);
+    app.keys("cmd-t");
+    app.text("make test");
+    app.keys("escape");
+    assert_ne!(app.purpose(), Purpose::Check);
+    assert_eq!(app.view.read_with(&app.cx, |v, cx| v.input_text(cx)), "");
+}
+
+#[gpui::test]
+async fn the_word_for_one_request_does_not_allow_another(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.begin("나", "claude:b");
+    app.ask(0, "a", Some("rm"));
+    app.ask(1, "b", Some("rm"));
+    app.keys("escape cmd-i up");
+    app.text("rm");
+    app.keys("down");
+    app.wait(500);
+    app.keys("cmd-y");
+    assert!(app.calls().is_empty());
+    app.text("rm");
+    app.keys("cmd-y");
+    assert_eq!(app.calls(), ["1 answer b true"]);
 }

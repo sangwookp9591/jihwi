@@ -1410,6 +1410,7 @@ impl Jihwi {
             detail,
             word,
             end: run.map(|r| (r.id.clone(), end)),
+            go: repo.is_none().then_some("끝맺기"),
             note,
             ..Confirm::default()
         }
@@ -2022,7 +2023,11 @@ impl Jihwi {
                     .py(px(4.0))
                     .rounded(px(5.0))
                     .when(selected, |el| el.bg(color(theme.selection)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.selected.as_ref() != Some(&address) {
+                            // 한 요청에 적은 확인어가 다른 요청에 쓰이지 않게 한다.
+                            this.clear_input(window, cx);
+                        }
                         this.selected = Some(address.clone());
                         cx.notify();
                     }))

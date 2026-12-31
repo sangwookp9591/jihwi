@@ -749,6 +749,7 @@ fn flows(
     crew(&[back, next, go], "bots-memory")?;
     crew(&[back, next, next, go], "bots-edit")?;
     crew(&[back, up, up], "bots-back")?;
+    crew(&[|| Box::new(command::Bot)], "bots-ask")?;
     window.update(cx, |view, _, cx| view.flow_tick(&jiff::Zoned::now(), cx))?;
     cx.update_window(any, |_, window, cx| {
         window.dispatch_action(Box::new(Dismiss), cx)

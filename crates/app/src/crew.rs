@@ -1,6 +1,6 @@
 //! 사용자가 만든 봇. 맡은 세션의 답을 보고 다음 일을 정하거나, 직접 세션을 띄워 일한다.
 //!
-//! 감독 봇(`bot.rs`)은 전체를 보며 묻는 말에 답하는 창이고 여기와 상관없다.
+//! 전체에 묻는 탭은 `bot.rs`에 있다.
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -29,7 +29,7 @@ use jihwi_core::{
 
 use crate::{
     after::Care,
-    command::{Crew as OpenCrew, Dismiss, Open},
+    command::{Bot as AskAll, Crew as OpenCrew, Dismiss, Open},
     crew_map::is_group,
     desk::Leaf,
     flow_edit::Act as Todo,
@@ -648,7 +648,7 @@ impl Jihwi {
     // 봇 화면
 
     pub(crate) fn can_open_crew(&self) -> bool {
-        (self.browsing() || self.in_crew()) && self.flows.library().is_ok()
+        (self.browsing() || self.in_crew() || self.bot_open()) && self.flows.library().is_ok()
     }
 
     pub(crate) fn in_crew(&self) -> bool {
@@ -744,7 +744,11 @@ impl Jihwi {
     }
 
     pub(crate) fn turn_crew(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_crew((self.crew.at + 1) % (self.flows.bots.len() + 1), window, cx);
+        if self.crew.at < self.flows.bots.len() {
+            self.show_crew(self.crew.at + 1, window, cx);
+        } else {
+            self.open_bot(&AskAll, window, cx);
+        }
     }
 
     pub(crate) fn new_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1137,6 +1141,96 @@ impl Jihwi {
         self.shown_bot().is_some()
     }
 
+    /// 봇 화면의 제목과 탭. `at`이 없으면 전체에 묻는 탭이다.
+    pub(crate) fn render_crew_title(
+        &self,
+        at: Option<usize>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let muted = color(theme.muted);
+        let count = self.flows.bots.len();
+        let names = self.flows.bots.iter().map(|b| b.name.clone());
+        let tab = |id: gpui::ElementId, on: bool, label: SharedString| {
+            div()
+                .id(id)
+                .role(Role::Tab)
+                .aria_label(label.clone())
+                .flex_none()
+                .px(px(12.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .map(|el| match on {
+                    true => el
+                        .bg(color(theme.selection))
+                        .font_weight(FontWeight::MEDIUM),
+                    false => el.text_color(muted),
+                })
+                .hover(|el| el.bg(color(theme.selection)))
+                .child(label)
+        };
+        let whole = tab("crew-whole".into(), at.is_none(), "전체에 묻기".into())
+            .debug_selector(|| "crew-whole".into())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if at.is_some() {
+                    this.open_bot(&AskAll, window, cx);
+                }
+            }));
+        let tabs = names
+            .chain(["＋ 새 봇".into()])
+            .enumerate()
+            .map(|(i, name)| {
+                tab(("crew-tab", i).into(), at == Some(i), name.clone().into())
+                    .debug_selector(move || match i == count {
+                        true => "crew-new".into(),
+                        false => format!("crew-{name}"),
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_crew_tab(i, window, cx);
+                    }))
+            });
+        let about = match at {
+            None => "모든 세션의 상태를 보고 질문에 답합니다. 보낼 때만 사용량을 씁니다.",
+            Some(_) => "세션을 맡겨 돌보게 하거나, 일을 직접 시킵니다.",
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .line_height(px(26.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("봇"),
+            )
+            .child(div().mt(px(2.0)).text_color(muted).child(about))
+            .child(
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .child(whole)
+                    .children(tabs.collect::<Vec<_>>()),
+            )
+    }
+
+    /// 전체에 묻는 탭에서 누르면 봇 화면으로 바꾼 뒤 그 봇을 보인다.
+    fn show_crew_tab(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.in_crew() {
+            self.open_crew(&OpenCrew, window, cx);
+        }
+        if self.in_crew() {
+            self.show_crew(at, window, cx);
+        }
+    }
+
+    pub(crate) fn show_first_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_crew_tab(0, window, cx);
+    }
+
     pub(crate) fn render_crew(
         &self,
         theme: Theme,
@@ -1146,8 +1240,6 @@ impl Jihwi {
             return None;
         }
         let muted = color(theme.muted);
-        let count = self.flows.bots.len();
-        let names = self.flows.bots.iter().map(|b| b.name.clone());
         let body = match self.shown_bot() {
             Some(_) if self.crew.leaf != Leaf::Setup => self.render_desk(theme, cx),
             Some(bot) => self.render_bot_rows(bot, theme, cx),
@@ -1157,33 +1249,7 @@ impl Jihwi {
         let inner = self.shown_bot().filter(|_| self.crew.leaf != Leaf::Setup);
         let about = inner.map(|b| self.desk_about(&b.id));
         let head = inner.map(|b| self.render_desk_head(&b.name, theme, cx));
-        let tabs = names
-            .chain(["＋ 새 봇".into()])
-            .enumerate()
-            .map(|(i, name)| {
-                let label = SharedString::from(name.clone());
-                div()
-                    .id(("crew-tab", i))
-                    .debug_selector(move || match i == count {
-                        true => "crew-new".into(),
-                        false => format!("crew-{name}"),
-                    })
-                    .role(Role::Tab)
-                    .aria_label(label.clone())
-                    .flex_none()
-                    .px(px(12.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .when(i == self.crew.at, |el| {
-                        el.bg(color(theme.selection))
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(i != self.crew.at, |el| el.text_color(muted))
-                    .hover(|el| el.bg(color(theme.selection)))
-                    .on_click(cx.listener(move |this, _, window, cx| this.show_crew(i, window, cx)))
-                    .child(label)
-            });
+        let title = self.render_crew_title(Some(self.crew.at), theme, cx);
         Some(
             div()
                 .id("crew")
@@ -1203,27 +1269,7 @@ impl Jihwi {
                         .mx_auto()
                         .flex()
                         .flex_col()
-                        .child(
-                            div()
-                                .text_size(px(18.0))
-                                .line_height(px(26.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("봇"),
-                        )
-                        .child(
-                            div()
-                                .mt(px(2.0))
-                                .text_color(muted)
-                                .child("세션을 맡겨 돌보게 하거나, 일을 직접 시킵니다."),
-                        )
-                        .child(
-                            div()
-                                .mt(px(16.0))
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(4.0))
-                                .children(tabs),
-                        )
+                        .child(title)
                         .children(head)
                         .children(about.map(|text| {
                             div()

@@ -284,6 +284,8 @@ pub(crate) struct Confirm {
     pub scope: Option<Scope>,
     /// 여러 세션의 작업을 끝맺을 때의 방법
     pub end: Option<(String, End)>,
+    /// 진행하는 단추의 말. 없으면 하는 일에 맞춰 정한다.
+    pub go: Option<&'static str>,
     /// 확인 기록을 지우는지
     pub forget: bool,
     /// 워크플로우 화면에서 확인받는 일
@@ -1222,7 +1224,7 @@ impl Jihwi {
             Purpose::Crew => self.crew_placeholder(),
             Purpose::Guide => "예: npm run dev, http://localhost:3000/cart. 비우면 지웁니다".into(),
             Purpose::Processes => "프로세스 이름이나 PID로 찾기".into(),
-            Purpose::Bot => "감독 봇에게 질문, 또는 @세션명 메시지".into(),
+            Purpose::Bot => "세션 전체에 대해 묻기. @를 치면 그 세션에 바로 보냅니다".into(),
             Purpose::Run if self.doubtful_row().is_some() => {
                 "⌘Y 받아들이기, tab 다시 맡기기".into()
             }
@@ -2532,6 +2534,7 @@ impl Jihwi {
         detail.extend(self.end_effects());
         self.works.mode = Mode::Confirm(Confirm {
             act: None,
+            go: None,
             title: format!("이어받기: {}", node_name(node)),
             detail,
             word: None,
@@ -2797,6 +2800,7 @@ impl Jihwi {
         };
         Confirm {
             act: None,
+            go: None,
             title: format!("{kind} {}개 정리", nodes.len()),
             detail,
             word: None,
@@ -2878,6 +2882,7 @@ impl Jihwi {
         let action = if delete { "지우기" } else { "끝내기" };
         self.works.mode = Mode::Confirm(Confirm {
             act: None,
+            go: None,
             title: format!("{action}: {}", node_name(node)),
             detail,
             word: delete.then_some("삭제"),
@@ -2973,6 +2978,7 @@ impl Jihwi {
         let action = if delete { "지우기" } else { "끝내기" };
         self.works.mode = Mode::Confirm(Confirm {
             act: None,
+            go: None,
             title: format!("선택한 세션 {}개 {action}", targets.len()),
             detail,
             word: delete.then_some("삭제"),
@@ -3037,9 +3043,9 @@ impl Jihwi {
             confirm.own.retain(|key| own.contains(key));
             confirm.jobs.retain(|job| jobs.contains(job));
             confirm.hide.retain(|address| in_app.contains(address));
-            if !confirm.hide.is_empty() {
-                self.hide(confirm.hide, cx);
-            }
+        }
+        if !confirm.hide.is_empty() {
+            self.hide(std::mem::take(&mut confirm.hide), cx);
         }
         let own = confirm.own.iter();
         let closing: Vec<Work> = own.filter_map(|key| self.works.remove(*key)).collect();

@@ -7,7 +7,7 @@ use gpui::{
 use jihwi_core::{budget::BudgetState, session::Provider};
 
 use crate::{
-    command::{self, Bot, Crew, Dismiss, Flows, Inbox, NewWork, Open, OpenSettings, ShowCommands},
+    command::{self, Crew, Dismiss, Flows, Inbox, NewWork, Open, OpenSettings, ShowCommands},
     crew_map::is_group,
     theme::{Theme, Tone, color, tone},
     view::{ActionOf, Detail, Jihwi, mark, one_line},
@@ -186,7 +186,7 @@ impl Jihwi {
         let asks: usize = self.works.list.iter().map(|w| w.record.asks.len()).sum();
         let stuck = self.stuck_errands();
         let home = self.browsing() && self.detail != Detail::Open && self.palette.is_none();
-        let menu: [(Icon, &'static str, &'static str, bool, Option<ActionOf>); 7] = [
+        let menu: [(Icon, &'static str, &'static str, bool, Option<ActionOf>); 6] = [
             (
                 Icon::New,
                 "새 작업",
@@ -212,12 +212,13 @@ impl Jihwi {
                 matches!(self.works.mode, Mode::Inbox),
                 Some(|| Box::new(Inbox)),
             ),
-            (Icon::Bot, "봇", "cmd-shift-b", self.in_crew(), {
-                Some(|| Box::new(Crew))
-            }),
-            (Icon::Eye, "감독 봇", "cmd-b", self.bot_open(), {
-                Some(|| Box::new(Bot))
-            }),
+            (
+                Icon::Bot,
+                "봇",
+                "cmd-shift-b",
+                self.in_crew() || self.bot_open(),
+                Some(|| Box::new(Crew)),
+            ),
         ];
         let menu = menu.map(|(shape, label, key, current, action)| {
             let count = match shape {
@@ -514,7 +515,7 @@ impl Jihwi {
         match &self.works.mode {
             Mode::Settings(at) => return ("설정".into(), Some(self.settings_place(*at).into())),
             Mode::Flows => return ("워크플로우".into(), None),
-            Mode::Crew => return ("봇".into(), None),
+            Mode::Crew | Mode::Bot { .. } => return ("봇".into(), None),
             Mode::Compose | Mode::Draft(_) => return ("새 작업".into(), None),
             _ => {}
         }

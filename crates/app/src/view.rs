@@ -887,6 +887,8 @@ impl Jihwi {
                 Step::Down => self.step_inbox(1),
                 Step::Left | Step::Right => {}
             }
+            // 한 요청에 적은 확인어가 다른 요청에 쓰이지 않게 한다.
+            self.clear_input(window, cx);
             cx.notify();
             return;
         }
@@ -1074,7 +1076,11 @@ impl Jihwi {
             cx.notify();
             return;
         }
-        if self.palette.take().is_some() || !self.query.is_empty() {
+        if self.palette.is_none() && self.in_dialog() {
+            // 적던 글이 있어도 취소는 한 번에 닫는다.
+            self.works.mode = Mode::Browse;
+            self.clear_input(window, cx);
+        } else if self.palette.take().is_some() || !self.query.is_empty() {
             self.clear_input(window, cx);
         } else if self.browsing() && !self.picked.is_empty() {
             self.picked.clear();
@@ -1165,7 +1171,11 @@ impl Jihwi {
             self.toggle_process_sort(cx);
             return;
         }
-        if self.purpose() == Purpose::Bot && self.complete_bot_mention(window, cx) {
+        if self.purpose() == Purpose::Bot {
+            // 적은 것이 없으면 다음 봇으로 간다.
+            if !self.complete_bot_mention(window, cx) && self.query.is_empty() {
+                self.show_first_bot(window, cx);
+            }
             return;
         }
         if self.purpose() == Purpose::Instruct && self.complete_file_mention(window, cx) {
@@ -1366,14 +1376,16 @@ impl Jihwi {
                 if let Some(crew) = self.render_crew(theme, cx) {
                     return el.child(crew);
                 }
+                if let Some(bot) = self.render_bot(theme, cx) {
+                    return el.child(bot);
+                }
                 match self.render_flows(theme, window, cx) {
                     Some(flows) => el.child(flows),
                     None => el
                         .when(!covered, |el| {
                             el.child(self.render_graph(theme, window, cx))
                         })
-                        .children(self.render_detail(theme, window, cx))
-                        .children(self.render_bot(theme)),
+                        .children(self.render_detail(theme, window, cx)),
                 }
             }))
             .child(
@@ -1999,7 +2011,13 @@ impl Jihwi {
                 .size(px(size))
                 .into_any_element();
         }
-        let letter: String = service.chars().take(1).collect();
+        // claude와 codex는 첫 글자가 같다.
+        let letters = match service {
+            "claude" => "Cl".into(),
+            "codex" => "Cx".into(),
+            "agy" => "Ag".into(),
+            other => other.chars().take(1).collect::<String>().to_uppercase(),
+        };
         div()
             .flex_none()
             .size(px(size))
@@ -2008,9 +2026,11 @@ impl Jihwi {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.0))
-            .text_color(color(theme.muted))
-            .child(letter.to_uppercase())
+            .text_size(px((size * 0.56).min(12.0)))
+            .line_height(px(size))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color(theme.text))
+            .child(letters)
             .into_any_element()
     }
 
@@ -2291,7 +2311,15 @@ impl Jihwi {
             Purpose::Bot => {
                 return vec![
                     arrows("↑↓", "세션 고르기"),
-                    ("tab".into(), "자동완성", Some(|| Box::new(NextAttention))),
+                    (
+                        "tab".into(),
+                        if self.query.is_empty() {
+                            "다음 봇"
+                        } else {
+                            "자동완성"
+                        },
+                        Some(|| Box::new(NextAttention)),
+                    ),
                     enter("보내기"),
                     close,
                 ];
@@ -2409,7 +2437,7 @@ impl Jihwi {
         let target_badge = self.bot_open().then(|| match self.mention_state(cx) {
             MentionState::Target { tag, .. } => (format!("→ @{tag}로 전송"), theme.message),
             MentionState::Picking { .. } => ("@세션 고르는 중".into(), theme.message),
-            MentionState::None => ("→ 감독 봇".into(), theme.muted),
+            MentionState::None => ("→ Jihwi".into(), theme.muted),
         });
         let hints = self
             .hints()
