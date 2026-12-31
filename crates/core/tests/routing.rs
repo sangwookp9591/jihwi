@@ -259,6 +259,14 @@ fn spare_quota_is_used_only_for_easily_checked_work() {
 }
 
 #[test]
+fn a_plan_we_could_not_read_is_not_taken_for_a_spare_one() {
+    // Codex가 표의 앞이지만 사용량을 모르면 넉넉하다고 확인된 쪽에 먼저 맡긴다.
+    assert_eq!(pick("정렬 기능 추가", &[(Claude, Ample)]), "sonnet low");
+    let judged = pick("모듈 설계 검토", &[(Codex, Ample)]);
+    assert_eq!(judged, "opus high", "어려운 일은 품질을 먼저 본다");
+}
+
+#[test]
 fn review_goes_to_another_provider_when_possible() {
     let mut need = Need::from(Duty::T1Judge);
     need.avoid.insert(Codex);

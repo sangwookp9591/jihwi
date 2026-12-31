@@ -22,6 +22,10 @@ pub struct Theme {
     /// 실패와 되돌릴 수 없는 일
     pub danger: u32,
     pub active: u32,
+    /// 워크플로우의 단계 종류. 파란색(`message`)은 고치는 단계다.
+    pub find: u32,
+    pub choose: u32,
+    pub command: u32,
 }
 
 pub const DARK: Theme = Theme {
@@ -39,6 +43,9 @@ pub const DARK: Theme = Theme {
     attention: 0xf5b342,
     danger: 0xf87171,
     active: 0x4ade80,
+    find: 0xb8a1f8,
+    choose: 0xf08fb8,
+    command: 0x4fc7c9,
 };
 
 pub const LIGHT: Theme = Theme {
@@ -56,6 +63,9 @@ pub const LIGHT: Theme = Theme {
     attention: 0x925400,
     danger: 0xb42318,
     active: 0x116b32,
+    find: 0x6a3dc2,
+    choose: 0xa62a62,
+    command: 0x0a656a,
 };
 
 impl Theme {
@@ -141,6 +151,9 @@ mod tests {
                     theme.attention,
                     theme.danger,
                     theme.active,
+                    theme.find,
+                    theme.choose,
+                    theme.command,
                 ] {
                     let ratio = contrast(ink, surface);
                     assert!(ratio >= 4.5, "{ink:06x} on {surface:06x}: {ratio:.2}");

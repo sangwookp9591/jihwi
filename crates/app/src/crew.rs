@@ -17,14 +17,15 @@ use gpui::{
 use jihwi_core::{
     cron::{self, Cron},
     errand::{Status, Task, schedule_mark},
-    keeper::{self, Act, MAX_ORDERS, Order, Scene},
+    keeper::{self, Act, Handler, MAX_ORDERS, Order, Scene},
     memory,
     plan::Assigned,
     qa,
     routing::{Duty, Need},
-    run::Proof,
+    run::{Proof, Run},
     session::{Grant, Line, State},
-    workflow::{Bot, PER_DAY, valid_id},
+    workflow::{Bot, Fire, PER_DAY, valid_id},
+    worktree,
 };
 
 use crate::{
@@ -87,6 +88,7 @@ enum Row {
     Role,
     Done,
     Group,
+    Handle,
     Auto,
     Duty,
     Folder,
@@ -99,13 +101,14 @@ enum Row {
     Remove,
 }
 
-const ROWS: [Row; 15] = [
+const ROWS: [Row; 16] = [
     Row::Errands,
     Row::Memory,
     Row::Name,
     Row::Role,
     Row::Done,
     Row::Group,
+    Row::Handle,
     Row::Auto,
     Row::Duty,
     Row::Folder,
@@ -233,6 +236,7 @@ impl Jihwi {
     pub(crate) fn person_spoke(&mut self, address: &str) {
         if let Some(review) = self.reviews.get_mut(address) {
             review.orders = 0;
+            review.handled = None;
         }
     }
 
@@ -272,6 +276,18 @@ impl Jihwi {
             others: self.group_facts(&bot.id, address),
             ..Scene::default()
         };
+        // 앞에 시작한 것이 끝나기 전에는 같은 세션의 일로 또 시작하지 않는다.
+        let handlers = match self.handling(address) {
+            Some(name) => {
+                scene
+                    .checked
+                    .push(format!("앞에서 시작한 워크플로우: {name}"));
+                Vec::new()
+            }
+            None => self.handlers_of(&bot),
+        };
+        let handled = self.reviews.get(address).and_then(|r| r.handled.clone());
+        scene.checked.extend(handled);
         let memory = self.flows.memory(&bot.id);
         let stop = Arc::new(AtomicBool::new(false));
         let review = self.reviews.entry(address.to_owned()).or_default();
@@ -296,7 +312,14 @@ impl Jihwi {
                         _ => None,
                     };
                     scene.last = lines.iter().rev().find_map(said);
-                    decide(&by, cwd, &keeper::prompt(&asked, &memory, &scene), &stop)
+                    // 다른 저장소의 워크플로우를 돌리면 엉뚱한 코드를 고친다.
+                    scene.handlers = handlers
+                        .into_iter()
+                        .filter(|h| worktree::same_project(&h.folder, &cwd))
+                        .collect();
+                    let prompt = keeper::prompt(&asked, &memory, &scene);
+                    let order = decide(&by, cwd, &prompt, &stop)?.within(&scene.handlers);
+                    Ok((order, scene.last))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -304,12 +327,154 @@ impl Jihwi {
                 let now =
                     matches!(care, Some(Care::Thinking { stop, .. }) if Arc::ptr_eq(stop, &mine));
                 if now {
+                    // 터미널에서 한 말은 앱을 거치지 않으므로 기록에서 알아낸다.
+                    let outside = !this.works.list.iter().any(|w| w.record.address == address);
+                    let order = order.map(|(order, last)| {
+                        if outside && let Some(review) = this.reviews.get_mut(&address) {
+                            // 읽은 기록에 사람의 말이 없으면 새로 말한 것인지 알 수 없다.
+                            let last = last.or_else(|| review.heard.clone()).unwrap_or_default();
+                            if review.heard.as_ref().is_some_and(|heard| *heard != last) {
+                                review.orders = 0;
+                            }
+                            review.heard = Some(last);
+                        }
+                        order
+                    });
                     this.ordered(&address, &bot, order, cx);
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// 봇에 연결했고 켜져 있는 워크플로우
+    fn handlers_of(&self, bot: &Bot) -> Vec<Handler> {
+        let flows = self.flows.list.iter();
+        flows
+            .filter(|f| f.enabled && bot.workflows.contains(&f.id))
+            .map(|f| Handler {
+                id: f.id.clone(),
+                name: f.name.clone(),
+                about: f.about.clone(),
+                input: f.input.clone(),
+                folder: f.folder.clone(),
+            })
+            .collect()
+    }
+
+    /// 이 세션의 문제를 처리하는 중인 워크플로우와 그 상태
+    pub(crate) fn handling(&self, address: &str) -> Option<String> {
+        let mut queued = self.flows.queue.iter().map(|(_, fire)| fire);
+        if let Some(fire) = queued.find(|f| f.back.as_deref() == Some(address)) {
+            return Some(format!("{} 차례 기다림", self.flows.name(&fire.workflow)));
+        }
+        self.all_runs().find_map(|r| {
+            let origin = r.origin.as_ref()?;
+            let mine = origin.back.as_deref() == Some(address) && !origin.told;
+            // 멈춘 것도 사람이 이어 할 수 있으므로 끝난 것이 아니다.
+            let state = match r.halted {
+                true => "멈춤",
+                false if r.done() => "합치기를 기다림",
+                false => "진행 중",
+            };
+            mine.then(|| format!("{} #{} {state}", origin.name, origin.number))
+        })
+    }
+
+    /// 봇에 워크플로우를 잇거나 끊는다.
+    pub(crate) fn turn_handler(&mut self, bot: &str, flow: &str, cx: &mut Context<Self>) {
+        let Some(mut bot) = self.worker(bot) else {
+            return;
+        };
+        if !bot.workflows.remove(flow) {
+            bot.workflows.insert(flow.to_owned());
+        }
+        let saved = self.flows.library().and_then(|l| l.save_bot(&bot));
+        if let Err(e) = saved {
+            self.works.warning = Some(Alert::failed(format!("봇을 저장하지 못함. {e:#}")));
+        }
+        self.reload_flows();
+        cx.notify();
+    }
+
+    /// 봇이 시작한 워크플로우가 끝나면 이어받은 세션을 보게 한다.
+    pub(crate) fn move_handler(&mut self, old: &str, new: &str) {
+        for (id, fire) in &mut self.flows.queue {
+            if fire.back.as_deref() != Some(old) {
+                continue;
+            }
+            fire.back = Some(new.to_owned());
+            if let (Some(row), Some(journal)) = (*id, &self.runs.journal) {
+                // 새로 적은 뒤에 지워야 도중에 꺼져도 잃지 않는다.
+                if let Ok(next) = journal.push_fire(fire) {
+                    journal.drop_fire(row).ok();
+                    *id = Some(next);
+                }
+            }
+        }
+        let mut moved = Vec::new();
+        for run in self.runs.runs_mut() {
+            let origin = run.origin.as_mut();
+            if let Some(origin) = origin.filter(|o| o.back.as_deref() == Some(old)) {
+                origin.back = Some(new.to_owned());
+                moved.push(run.id.clone());
+            }
+        }
+        for id in moved {
+            self.save_run(&id);
+        }
+    }
+
+    fn set_acted(&mut self, address: &str, on: bool) {
+        let care = self.reviews.get_mut(address).map(|r| &mut r.care);
+        if let Some(Care::Said { acted, .. }) = care {
+            *acted = on;
+        }
+    }
+
+    pub(crate) fn unlink_flow(&mut self, flow: &str) {
+        let mut bots = self.flows.bots.clone();
+        for bot in bots.iter_mut().filter(|b| b.workflows.contains(flow)) {
+            bot.workflows.remove(flow);
+            if let Err(e) = self.flows.library().and_then(|l| l.save_bot(bot)) {
+                self.works.warning = Some(Alert::failed(format!("봇을 저장하지 못함. {e:#}")));
+            }
+        }
+    }
+
+    /// 봇이 시킨 워크플로우가 시작하지 못했다. 다시 누를 수 있게 하고 사람을 부른다.
+    pub(crate) fn handler_failed(&mut self, address: &str, why: &str, cx: &mut Context<Self>) {
+        // 그사이 봇이 다시 판단했으면 그 판단을 되돌리지 않는다.
+        let care = self.reviews.get(address).map(|r| &r.care);
+        if !matches!(care, Some(Care::Said { order, .. }) if order.act == Act::Flow) {
+            return;
+        }
+        self.set_acted(address, false);
+        self.call_person(address, format!("워크플로우를 시작하지 못함. {why}"), cx);
+    }
+
+    /// 봇이 시작한 워크플로우가 끝났다. 결과를 적고, `again`이면 봇이 그 세션을 다시 보게 한다.
+    pub(crate) fn handled(&mut self, run: &Run, how: &str, again: bool, cx: &mut Context<Self>) {
+        const MOST: usize = 2_000;
+        let Some(origin) = &run.origin else {
+            return;
+        };
+        let Some(address) = &origin.back else {
+            return;
+        };
+        let title = format!("워크플로우 '{} #{}': {how}", origin.name, origin.number);
+        let last = run.parts.iter().rev().find(|p| !p.result.is_empty());
+        let result = last.map(|p| jihwi_core::run::clip(&p.result, MOST));
+        self.note(address, &title);
+        let review = self.reviews.entry(address.clone()).or_default();
+        review.handled = Some(match result {
+            Some(result) => format!("{title}\n그 워크플로우의 마지막 답: {result}"),
+            None => title,
+        });
+        if again {
+            self.look_after(address, cx);
+        }
     }
 
     pub(crate) fn assigned_to(&self, bot: &Bot, duty: Duty) -> Result<Assigned> {
@@ -395,7 +560,9 @@ impl Jihwi {
         let own = own.any(|w| w.record.address == address);
         let review = self.reviews.entry(address.to_owned()).or_default();
         let room = review.orders < MAX_ORDERS;
-        let free = auto && own && room;
+        // 워크플로우는 세션에 보내는 것이 아니라 밖에서 띄운 세션의 문제도 처리한다.
+        let own = own || order.act == Act::Flow;
+        let free = auto && own && room && !self.works.settings.hold;
         review.care = Care::Said {
             bot: bot.id.clone(),
             order: order.clone(),
@@ -406,12 +573,12 @@ impl Jihwi {
             Act::Person => {
                 self.call_person(address, format!("{}이 물음: {}", bot.name, order.text), cx);
             }
-            Act::Tell | Act::Job if free => {
+            Act::Tell | Act::Job | Act::Flow if free => {
                 review.orders += 1;
                 self.carry_out(address, cx);
             }
-            Act::Tell | Act::Job => {
-                let why = match auto && own {
+            Act::Tell | Act::Job | Act::Flow => {
+                let why = match auto && own && !room {
                     true => format!("{}이 {MAX_ORDERS}번 시켜서 멈춤", bot.name),
                     false => format!("{}의 제안이 있음", bot.name),
                 };
@@ -438,6 +605,7 @@ impl Jihwi {
             (Act::Job, _) if self.runs.journal.is_none() => {
                 Err(anyhow::anyhow!("장부를 열지 못함"))
             }
+            (Act::Flow, _) => self.start_handler(address, &bot, &order, cx),
             (Act::Tell, None) => return false,
             (Act::Tell, Some(_)) => {
                 self.send_back(address, &format!("{}이 시킴", bot.name), &order.text, cx);
@@ -460,24 +628,20 @@ impl Jihwi {
                     grant,
                     back: own.map(|_| address.to_owned()),
                 };
-                self.add_errand(&task);
+                let id = self.add_errand(&task);
+                if self.works.settings.hold {
+                    self.errands.pressed.extend(id);
+                }
                 self.start_errands(jiff::Timestamp::now().as_second(), cx);
                 Ok(())
             }
             (Act::Done | Act::Person, _) => Ok(()),
         };
         match done {
-            Ok(()) => {
-                let care = self.reviews.get_mut(address).map(|r| &mut r.care);
-                if let Some(Care::Said { acted, .. }) = care {
-                    *acted = true;
-                }
-            }
+            Ok(()) if order.act == Act::Flow => {}
+            Ok(()) => self.set_acted(address, true),
             Err(e) => {
-                let care = self.reviews.get_mut(address).map(|r| &mut r.care);
-                if let Some(Care::Said { acted, .. }) = care {
-                    *acted = false;
-                }
+                self.set_acted(address, false);
                 self.call_person(
                     address,
                     format!("{}의 일을 시작하지 못함. {e:#}", bot.name),
@@ -487,6 +651,46 @@ impl Jihwi {
         }
         cx.notify();
         true
+    }
+
+    fn start_handler(
+        &mut self,
+        address: &str,
+        bot: &Bot,
+        order: &Order,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if let Some(name) = self.handling(address) {
+            anyhow::bail!("앞에서 시작한 워크플로우가 끝나지 않음: {name}");
+        }
+        // 봇이 판단하는 사이나 제안을 둔 사이에 사람이 연결을 끊었을 수 있다.
+        anyhow::ensure!(
+            bot.workflows.contains(&order.flow),
+            "이 봇에 연결한 워크플로우가 아님"
+        );
+        let label = self.node(address).map(|n| one_line(&n.label));
+        let folder = self.folder_of(address).unwrap_or_default();
+        self.enqueue(Fire {
+            workflow: order.flow.clone(),
+            trigger: bot.name.clone(),
+            input: format!(
+                "{}\n\n찾은 세션: {}\n세션의 폴더: {}\n봇의 근거: {}",
+                order.text.trim(),
+                label.unwrap_or_else(|| address.to_owned()),
+                folder.display(),
+                order.why
+            ),
+            // 세션의 답에는 밖에서 읽은 글이 섞일 수 있다.
+            external: true,
+            back: Some(address.to_owned()),
+            // 멈춰 둔 동안 봇은 스스로 하지 않으므로 사람이 누른 것이다.
+            pressed: self.works.settings.hold,
+            ..Fire::default()
+        })?;
+        // 바로 시작하지 못하면 `handler_failed`가 되돌리므로 먼저 적는다.
+        self.set_acted(address, true);
+        self.start_flows(cx);
+        Ok(())
     }
 
     /// 맡은 봇이 어디까지 봤는지
@@ -499,10 +703,17 @@ impl Jihwi {
             Care::Thinking { bot, .. } => format!("{bot}이 보는 중"),
             Care::Said {
                 order, acted: true, ..
+            } if order.act == Act::Flow => match self.handling(address) {
+                Some(name) => name,
+                None => act_name(order.act).to_owned(),
+            },
+            Care::Said {
+                order, acted: true, ..
             } => act_name(order.act).to_owned(),
             Care::Said { order, .. } => match order.act {
                 Act::Tell => "다음 지시를 제안함".into(),
                 Act::Job => "새 세션을 제안함".into(),
+                Act::Flow => format!("워크플로우를 제안함: {}", self.flows.name(&order.flow)),
                 act => act_name(act).to_owned(),
             },
             Care::Broken { bot, .. } => format!("{bot}이 판단하지 못함"),
@@ -579,6 +790,7 @@ impl Jihwi {
             Some(Care::Said { order, .. }) if waits => match order.act {
                 Act::Tell => Some("이대로 시키기"),
                 Act::Job => Some("새 세션 띄우기"),
+                Act::Flow => Some("워크플로우 시작"),
                 _ => None,
             },
             _ => None,
@@ -1056,11 +1268,12 @@ impl Jihwi {
                 let same = cron::from_words(&words).as_ref() == Some(&cron);
                 self.type_text(if same { &words } else { &cron }, window, cx);
             }
-            Row::Group | Row::Folder => {
+            Row::Group | Row::Folder | Row::Handle => {
                 let at = window.viewport_size();
                 let at = gpui::point(at.width * 0.5, at.height * 0.3);
                 let page = match row {
                     Row::Group => Page::Group,
+                    Row::Handle => Page::Handle,
                     _ => Page::Place,
                 };
                 self.open_menu(at, page, cx);
@@ -1353,11 +1566,16 @@ impl Jihwi {
                     self.group_text(&group),
                     "고르기".into(),
                 ),
+                Row::Handle => (
+                    "문제가 생기면 쓸 워크플로우",
+                    self.handlers_text(bot),
+                    "고르기".into(),
+                ),
                 Row::Auto => (
                     "묻지 않고 시키기",
                     match group.auto {
                         true => format!(
-                            "다음 지시를 보내고 새 세션을 띄웁니다. 사람이 말을 걸기 전까지 세션마다 {MAX_ORDERS}번까지입니다."
+                            "다음 지시를 보내고, 새 세션을 띄우고, 연결한 워크플로우를 시작합니다. 사람이 말을 걸기 전까지 세션마다 {MAX_ORDERS}번까지입니다."
                         ),
                         false => "제안만 하고, 사람이 눌러야 보냅니다.".into(),
                     },
@@ -1644,7 +1862,28 @@ impl Jihwi {
             .into_any_element()
     }
 
-    fn group_text(&self, group: &keeper::Group) -> String {
+    fn handlers_text(&self, bot: &Bot) -> String {
+        let flows = self
+            .flows
+            .list
+            .iter()
+            .filter(|f| bot.workflows.contains(&f.id));
+        let names: Vec<_> = flows
+            .map(|f| match f.enabled {
+                true => f.name.clone(),
+                false => format!("{}(꺼져 있어 쓰지 않음)", f.name),
+            })
+            .collect();
+        match names.is_empty() {
+            true => "없음. 맡은 세션에서 문제를 찾으면 시작할 워크플로우를 고르세요.".into(),
+            false => format!(
+                "{}. 같은 저장소의 세션에서 찾은 문제에만 씁니다.",
+                names.join(", ")
+            ),
+        }
+    }
+
+    pub(crate) fn group_text(&self, group: &keeper::Group) -> String {
         if group.is_empty() {
             return "없음. 답을 마칠 때마다 이 봇이 볼 세션이나 폴더를 고르세요.".into();
         }
@@ -1699,6 +1938,7 @@ fn act_name(act: Act) -> &'static str {
         Act::Done => "끝났다고 봄",
         Act::Tell => "이어서 시킴",
         Act::Job => "새 세션에 맡김",
+        Act::Flow => "워크플로우에 맡김",
         Act::Person => "사람에게 물음",
     }
 }

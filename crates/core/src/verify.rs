@@ -51,6 +51,8 @@ pub fn run(command: &str, cwd: &Path, stop: &AtomicBool) -> Result<Outcome> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // 명령 안에서 CLI를 부를 수 있다.
+    crate::session::own_plan(&mut shell);
     let (mut child, _living) = living::spawn(&mut shell).context("확인 명령을 실행할 수 없음")?;
     let mut stdout = child.stdout.take().context("출력을 읽을 수 없음")?;
     let kept: Arc<Mutex<Vec<u8>>> = Arc::default();

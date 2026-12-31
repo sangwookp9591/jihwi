@@ -62,6 +62,9 @@ pub struct Workflow {
     pub steps: Vec<Node>,
 }
 
+/// 워크플로우마다 남겨 둘 앞 버전의 수
+const KEPT: usize = 20;
+
 fn one() -> u32 {
     1
 }
@@ -145,6 +148,9 @@ pub enum Trigger {
         cron: String,
         #[serde(default = "yes")]
         on: bool,
+        /// 앱이 꺼져 있어 놓친 때를 켠 뒤에 한 번 할지
+        #[serde(default = "yes")]
+        late: bool,
     },
     After {
         workflow: String,
@@ -260,7 +266,11 @@ impl Trigger {
             }
         }
         let cron = crate::cron::from_words(text)?;
-        Some(Self::Schedule { cron, on: true })
+        Some(Self::Schedule {
+            cron,
+            on: true,
+            late: true,
+        })
     }
 }
 
@@ -295,6 +305,9 @@ pub struct Bot {
     /// 일정대로 저절로 시작할지
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on: bool,
+    /// 맡은 세션에서 문제를 찾으면 시작할 수 있는 워크플로우의 ID
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub workflows: BTreeSet<String>,
 }
 
 fn is_ask(grant: &Grant) -> bool {
@@ -314,6 +327,12 @@ pub struct Fire {
     pub depth: u32,
     #[serde(default)]
     pub reply: Option<String>,
+    /// 봇이 문제를 찾은 세션. 끝나면 그 세션을 다시 본다.
+    #[serde(default)]
+    pub back: Option<String>,
+    /// 멈춰 둔 동안에도 사람이 눌러 시작한 것
+    #[serde(default)]
+    pub pressed: bool,
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -598,6 +617,7 @@ impl Workflow {
             at: jiff::Timestamp::now().as_second(),
             told: false,
             reply: fire.reply.clone(),
+            back: fire.back.clone(),
         }
     }
 
@@ -758,7 +778,32 @@ impl Library {
         if let Some(ids) = cycle(&all) {
             bail!("서로 끝나기를 기다려 끝없이 돌게 됨: {}", ids.join(" → "));
         }
-        write(&self.file(&flow.id), &toml::to_string_pretty(flow)?)
+        let file = self.file(&flow.id);
+        // 단계가 바뀌면 앞 버전을 남겨 되돌릴 수 있게 한다.
+        if let Ok(text) = std::fs::read_to_string(&file)
+            && let Ok(old) = Workflow::parse(&flow.id, &text)
+            && old.steps != flow.steps
+        {
+            let kept = self.kept(&flow.id);
+            write(&kept.join(format!("{:06}.toml", old.version)), &text)?;
+            let old = files_in(&kept, "toml");
+            for file in old.iter().rev().skip(KEPT) {
+                std::fs::remove_file(file).ok();
+            }
+        }
+        write(&file, &toml::to_string_pretty(flow)?)
+    }
+
+    fn kept(&self, id: &str) -> PathBuf {
+        self.root.join("versions").join(id)
+    }
+
+    /// 단계를 고치기 전의 버전. 새것부터
+    pub fn versions(&self, id: &str) -> Vec<Workflow> {
+        let parse = |_: &str, text: &str| Workflow::parse(id, text);
+        let (mut found, _) = read_all(&self.kept(id), parse);
+        found.reverse();
+        found
     }
 
     pub fn save_bot(&self, bot: &Bot) -> Result<()> {
@@ -768,6 +813,8 @@ impl Library {
 
     pub fn remove(&self, id: &str) -> Result<()> {
         std::fs::remove_file(self.file(id))?;
+        // ID를 다시 쓰는 새 워크플로우에 남의 버전이 보이지 않게 한다.
+        std::fs::remove_dir_all(self.kept(id)).ok();
         self.drop_secret(id)
     }
 
@@ -839,6 +886,8 @@ impl Library {
                     external: true,
                     depth: 0,
                     reply: Some(name.into_owned()),
+                    back: None,
+                    pressed: false,
                 }),
                 None => broken.push(format!("해석할 수 없는 요청 파일: {name}.json")),
             }
@@ -1286,6 +1335,7 @@ pub fn accept(
             "schedule" => Trigger::Schedule {
                 cron: t.cron,
                 on: true,
+                late: true,
             },
             "after" => Trigger::After {
                 workflow: t.workflow,

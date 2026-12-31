@@ -22,6 +22,7 @@ pub mod plan;
 pub mod planner;
 pub mod provider;
 pub mod qa;
+pub mod rehearse;
 pub mod review;
 pub mod routing;
 pub mod run;

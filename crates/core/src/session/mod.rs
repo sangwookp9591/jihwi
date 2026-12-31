@@ -37,6 +37,38 @@ const PARENT_ENV: [&str; 5] = [
     "ORCA_TERMINAL_HANDLE",
     "ORCA_AGENT_SESSION_ID",
 ];
+/// 있으면 로그인한 구독 대신 쓴 만큼 돈을 내는 길로 부르게 하는 값
+const PAID_ENV: [&str; 6] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CODEX_API_KEY",
+];
+/// 세션을 붙드는 프로세스에도 사람이 허락했음을 전한다.
+const PAID_OK: &str = "JIHWI_PAID_KEYS";
+/// 앱이 설정을 읽어 정한 값. 세션을 붙드는 프로세스는 정하지 않고 물려받은 값을 따른다.
+static PAID: Mutex<Option<bool>> = Mutex::new(None);
+
+/// 환경 변수의 키로 부르게 할지. 사람이 설정에서 켠 때만 켠다.
+pub fn allow_paid(on: bool) {
+    *PAID.lock().unwrap_or_else(PoisonError::into_inner) = Some(on);
+}
+
+/// 사람이 허락하지 않았으면 구독으로만 부르게 키를 물려주지 않는다.
+pub(crate) fn own_plan(command: &mut Command) -> &mut Command {
+    let set = *PAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if set.unwrap_or_else(|| std::env::var_os(PAID_OK).is_some()) {
+        return command.env(PAID_OK, "1");
+    }
+    command.env_remove(PAID_OK);
+    for name in PAID_ENV {
+        command.env_remove(name);
+    }
+    command
+}
+
 const MAX_LINES: usize = 500;
 
 #[derive(
@@ -431,6 +463,7 @@ impl Session {
         for name in PARENT_ENV {
             command.env_remove(name);
         }
+        own_plan(command);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -706,6 +739,15 @@ pub fn risk(command: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// 결과를 이 컴퓨터 밖으로 내보내는 명령의 낱말
+pub fn outbound(command: &str) -> Option<String> {
+    const WORDS: [&str; 4] = ["push", "deploy", "publish", "pay"];
+    command
+        .split(|c: char| !c.is_alphanumeric())
+        .find(|word| WORDS.contains(&word.to_lowercase().as_str()))
+        .map(str::to_owned)
+}
+
 /// 입력한 글로 고를 수 있는 폴더. `~`나 `/`로 시작하면 실제 폴더를 찾는다.
 pub fn folders(query: &str, known: &[PathBuf], home: &Path) -> Vec<PathBuf> {
     let path = match query.strip_prefix('~') {
@@ -776,5 +818,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn paid_keys_are_not_handed_to_a_cli() {
+        let has = |command: &Command, key: &str| {
+            let mut all = command.get_envs();
+            all.any(|(k, v)| k == key && v.is_none())
+        };
+        let mut command = Command::new("claude");
+        own_plan(&mut command);
+        assert!(PAID_ENV.iter().all(|key| has(&command, key)));
+        assert!(!has(&command, "CLAUDE_CODE_OAUTH_TOKEN"), "구독 로그인이다");
     }
 }

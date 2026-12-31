@@ -53,6 +53,8 @@ pub enum Act {
     Tell,
     /// 따로 할 일을 새 세션에 맡긴다.
     Job,
+    /// 사람이 이 봇에 연결한 워크플로우로 처리한다.
+    Flow,
     /// 사람이 정해야 한다.
     Person,
 }
@@ -63,6 +65,30 @@ pub struct Order {
     /// 보낼 지시나 새 세션에 맡길 일
     pub text: String,
     pub why: String,
+    /// 시작할 워크플로우의 ID
+    #[serde(default)]
+    pub flow: String,
+}
+
+impl Order {
+    /// 보여 주지 않은 워크플로우를 고르면 시작하지 않고 사람에게 넘긴다.
+    pub fn within(mut self, handlers: &[Handler]) -> Self {
+        if self.act == Act::Flow && !handlers.iter().any(|h| h.id == self.flow) {
+            self.act = Act::Person;
+        }
+        self
+    }
+}
+
+/// 봇이 시작할 수 있는 워크플로우
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Handler {
+    pub id: String,
+    pub name: String,
+    pub about: String,
+    /// 시작할 때 받는 글의 설명
+    pub input: String,
+    pub folder: PathBuf,
 }
 
 /// 봇에게 보여 주는 것
@@ -76,6 +102,7 @@ pub struct Scene {
     pub checked: Vec<String>,
     /// 같은 봇이 맡은 다른 세션
     pub others: Vec<String>,
+    pub handlers: Vec<Handler>,
 }
 
 /// 봇의 역할과 지난 기억. 역할을 적지 않았고 기억도 없으면 비어 있다.
@@ -141,6 +168,19 @@ pub fn prompt(bot: &Bot, memory: &str, scene: &Scene) -> String {
          - why에는 근거를 한 문장으로 적으세요.\n",
         bot.name
     );
+    if !scene.handlers.is_empty() {
+        text += "\n문제를 처리할 워크플로우\n\
+                 사람이 이런 문제를 처리하라고 정해 둔 절차입니다. 세션이 문제를 만들었거나 일하다 발견했고 그 문제가 아래 쓰임에 맞으면, 맡긴 일이 끝났거나 맡긴 일과 상관없는 문제여도 tell이나 job 대신 act를 flow로 하고, flow에 ID를, text에 무엇이 어떻게 잘못됐는지와 근거, 관련 파일을 적으세요. 정해 둔 절차를 쓰는 것이므로 맡긴 일을 넓히는 것이 아닙니다. 이미 고친 문제이거나 쓰임이 맞지 않으면 고르지 마세요.\n";
+        for handler in &scene.handlers {
+            text += &format!("- {}: {}", handler.id, handler.name);
+            for more in [&handler.about, &handler.input] {
+                if !more.trim().is_empty() {
+                    text += &format!(". {}", more.trim().replace('\n', " "));
+                }
+            }
+            text += "\n";
+        }
+    }
     let role = role(bot, memory);
     if !role.is_empty() {
         text += &format!("\n당신의 역할\n{role}\n");
@@ -164,11 +204,12 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "act": {"type": "string", "enum": ["done", "tell", "job", "person"]},
+            "act": {"type": "string", "enum": ["done", "tell", "job", "flow", "person"]},
             "text": {"type": "string"},
             "why": {"type": "string"},
+            "flow": {"type": "string", "description": "act가 flow일 때 워크플로우의 ID. 아니면 빈 글"},
         },
-        "required": ["act", "text", "why"],
+        "required": ["act", "text", "why", "flow"],
         "additionalProperties": false,
     })
 }
@@ -176,7 +217,7 @@ fn schema() -> Value {
 pub fn parse(answer: Value) -> Result<Order> {
     let mut order: Order = serde_json::from_value(answer).context("정한 형식의 답이 아님")?;
     // 시킬 말이 없는 지시는 보낼 수 없으므로 사람에게 넘긴다.
-    if matches!(order.act, Act::Tell | Act::Job) && order.text.trim().is_empty() {
+    if matches!(order.act, Act::Tell | Act::Job | Act::Flow) && order.text.trim().is_empty() {
         order.act = Act::Person;
     }
     Ok(order)
@@ -256,6 +297,28 @@ mod tests {
         assert_eq!(order("job", "문서 고치기").unwrap(), Act::Job);
         assert_eq!(order("done", "").unwrap(), Act::Done);
         assert!(order("delete", "모두").is_err());
+    }
+
+    #[test]
+    fn only_a_linked_workflow_can_be_chosen() {
+        let handler = Handler {
+            id: "fix".into(),
+            name: "에러 대응".into(),
+            ..Handler::default()
+        };
+        let order = |flow: &str| {
+            let answer = json!({"act": "flow", "text": "깨짐", "why": "까닭", "flow": flow});
+            parse(answer).unwrap()
+        };
+        let known = std::slice::from_ref(&handler);
+        assert_eq!(order("fix").within(known).act, Act::Flow);
+        assert_eq!(order("deploy").within(known).act, Act::Person);
+        assert_eq!(order("fix").within(&[]).act, Act::Person);
+        let mut scene = Scene::default();
+        let bot = Bot::default();
+        assert!(!prompt(&bot, "", &scene).contains("문제를 처리할 워크플로우"));
+        scene.handlers.push(handler);
+        assert!(prompt(&bot, "", &scene).contains("- fix: 에러 대응"));
     }
 
     #[test]

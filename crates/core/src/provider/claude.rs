@@ -113,7 +113,7 @@ fn subagents(dir: &Path, parent: &str, facts: &mut Vec<Fact>) {
 /// `/usage`는 모델을 호출하지 않으므로 사용량이 들지 않는다.
 pub(crate) fn budgets() -> Result<Vec<Budget>> {
     let output = run_budget(
-        Command::new("claude")
+        crate::session::own_plan(&mut Command::new("claude"))
             .args([
                 "-p",
                 "/usage",

@@ -214,6 +214,8 @@ pub struct Origin {
     pub told: bool,
     /// 호출한 쪽에 결과를 돌려줄 이름
     pub reply: Option<String>,
+    /// 봇이 문제를 찾은 세션
+    pub back: Option<String>,
 }
 
 /// 세션의 승인 요청을 앱이 대신 받아 주는 범위
@@ -283,6 +285,8 @@ struct Seat {
     /// 실패한 변경이 남아 다른 단계가 쓰면 안 된다.
     spoiled: bool,
 }
+
+const CUT: &str = "명령을 실행하는 중에 앱이 꺼져 끝났는지 알 수 없음";
 
 /// 화면이 대신 할 일. 자리 안의 `who`는 토론 참가자이고 보통은 0이다.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1351,6 +1355,10 @@ impl Run {
             Phase::Failed(_) | Phase::Doubtful(_)
         );
         if failed {
+            // 다시 하는 결과도 시작한 쪽에 알린다.
+            if let Some(origin) = &mut self.origin {
+                origin.told = false;
+            }
             self.parts[part].phase = Phase::Waiting;
             self.parts[part].attempts = 0;
             self.parts[part].reviews = 0;
@@ -1543,8 +1551,7 @@ impl Run {
                 }
                 // 배포처럼 두 번 하면 안 되는 명령일 수 있다.
                 Phase::Checking if self.plan.steps[part].flow.kind == Kind::Command => {
-                    let reason = "명령을 실행하는 중에 앱이 꺼져 끝났는지 알 수 없음";
-                    actions.extend(self.hold(part, reason.into()));
+                    actions.extend(self.hold(part, CUT.into()));
                 }
                 Phase::Checking => {
                     let command = self.plan.steps[part].check.clone();
@@ -1568,6 +1575,14 @@ impl Run {
 
     /// 앱이 꺼졌다 켜지면 돌던 세션은 없다. 사람이 이어 하기를 고를 때까지 기다린다.
     pub fn restore(mut self) -> Self {
+        for part in 0..self.parts.len() {
+            // 배포처럼 두 번 하면 안 되는 명령일 수 있다. 이어 할 때 저절로 되풀이하지 않는다.
+            if self.parts[part].phase == Phase::Checking
+                && self.plan.steps[part].flow.kind == Kind::Command
+            {
+                self.hold(part, CUT.into());
+            }
+        }
         if self.active() {
             self.halt();
         }

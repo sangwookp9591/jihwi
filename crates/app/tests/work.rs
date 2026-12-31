@@ -1003,7 +1003,7 @@ async fn cleanup_hides_sessions_inside_another_app(cx: &mut TestAppContext) {
     assert_eq!(app.jobs(), [end]);
     // 설정에서 다시 보이게 한다.
     app.keys("cmd-,");
-    app.keys(&"down ".repeat(18));
+    app.keys(&"down ".repeat(20));
     app.keys("right");
     assert!(app.hidden().is_empty());
 }
@@ -1243,26 +1243,33 @@ async fn a_debate_only_reads(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn requests_from_every_session_are_answered_in_one_place(cx: &mut TestAppContext) {
+async fn requests_are_answered_one_session_after_another(cx: &mut TestAppContext) {
     let repo = Repo::new("inbox");
     let mut app = App::open(cx).await;
     app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[], "b")]);
     app.ask(0, "r0", None);
     app.ask(1, "r1", Some("rm"));
     app.keys("cmd-i");
-    assert_eq!(app.purpose(), Purpose::Inbox);
+    assert_eq!(app.purpose(), Purpose::Answer);
     app.keys("cmd-y");
     assert!(app.calls().is_empty(), "읽기 전에 눌린 키는 무시한다");
     app.wait(500);
     app.keys("cmd-y");
     assert_eq!(app.calls(), ["0 answer r0 true"]);
+    assert!(app.warning().contains("1개 더 있음"), "{}", app.warning());
+    app.keys("cmd-i");
     app.wait(500);
     app.keys("cmd-y");
     assert!(app.calls().is_empty(), "위험한 명령은 낱말이 필요하다");
     app.text("rm");
     app.keys("cmd-y");
     assert_eq!(app.calls(), ["1 answer r1 true"]);
-    assert_eq!(app.purpose(), Purpose::Find, "다 답하면 닫힌다");
+    app.keys("cmd-i");
+    assert!(
+        app.warning().contains("확인할 것이 없음"),
+        "없으면 없다고 알린다: {}",
+        app.warning()
+    );
 }
 
 #[gpui::test]
@@ -3422,7 +3429,7 @@ async fn sidebar_opens_sessions_and_places(cx: &mut TestAppContext) {
     assert!(!open(&app));
     app.click("워크플로우");
     assert_eq!(app.purpose(), Purpose::Flows);
-    app.click("승인 요청");
+    app.click("세션 지도");
     assert_ne!(app.purpose(), Purpose::Flows);
     app.click("새 작업");
     assert_eq!(app.purpose(), Purpose::Compose);
@@ -3576,7 +3583,7 @@ async fn snoozed_session_returns_when_due_or_asking(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn cut_session_goes_on_by_itself_only_when_asked(cx: &mut TestAppContext) {
     let mut app = App::open(cx).await;
-    app.turn_on(17);
+    app.turn_on(19);
     assert!(app.settings().go_on);
     let mut old = kept("claude:old", None, false);
     old.cut = true;
@@ -3608,7 +3615,7 @@ async fn mac_stays_awake_only_while_sessions_work(cx: &mut TestAppContext) {
     app.event(key, Update::Working);
     assert!(!wants(&app), "켜야만 한다");
     app.keys("escape escape");
-    app.turn_on(16);
+    app.turn_on(18);
     assert!(wants(&app));
     app.event(
         key,
@@ -3642,7 +3649,7 @@ async fn new_work_starts_in_its_own_worktree_and_sweep_keeps_it(cx: &mut TestApp
     let cwd = app.log.lock().unwrap().specs[0].cwd.clone();
     assert!(cwd.to_string_lossy().contains("sessions"), "{cwd:?}");
     app.keys("escape escape cmd-,");
-    app.keys(&"down ".repeat(15));
+    app.keys(&"down ".repeat(16));
     app.keys("right left");
     assert!(
         !app.warning().contains("워크트리"),
@@ -4069,6 +4076,7 @@ fn order(act: keeper::Act, text: &str) -> Order {
         act,
         text: text.into(),
         why: "까닭".into(),
+        flow: String::new(),
     }
 }
 
@@ -4237,6 +4245,123 @@ async fn bot_suggests_and_waits_for_a_click(cx: &mut TestAppContext) {
     assert!(app.calls()[0].contains("테스트도 추가하세요"));
 }
 
+fn handler(flow: &str) -> Order {
+    let mut order = order(keeper::Act::Flow, "결제 테스트가 깨짐");
+    order.flow = flow.into();
+    order
+}
+
+impl App {
+    fn link_flow(&mut self, repo: &Repo, flow: &str) {
+        let library = self.library(repo);
+        let mut bot = library.bots().0.remove(0);
+        bot.workflows.insert(flow.into());
+        library.save_bot(&bot).unwrap();
+        self.load_flows(repo, &[]);
+    }
+}
+
+#[gpui::test]
+async fn bot_starts_the_linked_workflow_and_looks_again(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-flow");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, true);
+    app.load_flows(&repo, &[("fix", SOLO), ("other", SOLO)]);
+    app.link_flow(&repo, "fix");
+    let log = app.deciders(vec![handler("fix"), order(keeper::Act::Done, "고쳐짐")]);
+    app.event(key, Update::Text("테스트가 깨진 채 끝냄".into()));
+    app.event(key, Update::Idle);
+    app.wait(200);
+    let asked = log.lock().unwrap().0[0].clone();
+    assert!(asked.contains("- fix:"), "{asked}");
+    assert!(!asked.contains("- other:"), "연결한 것만 보인다");
+    assert_eq!(app.sessions(), 2, "{}", app.warning());
+    let spec = app.log.lock().unwrap().specs.last().unwrap().clone();
+    assert!(
+        spec.prompt.contains("결제 테스트가 깨짐"),
+        "{}",
+        spec.prompt
+    );
+    assert!(
+        app.label("claude:a").contains("진행 중"),
+        "{}",
+        app.label("claude:a")
+    );
+    assert!(app.calls().is_empty(), "원래 세션에는 보내지 않는다");
+    // 끝나면 결과를 보고 다시 판단한다.
+    app.answer(1);
+    app.now();
+    app.now();
+    let log = log.lock().unwrap().0.clone();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(log[1].contains("워크플로우"), "{}", log[1]);
+}
+
+#[gpui::test]
+async fn bot_offers_the_workflow_when_it_may_not_act_alone(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-flow-ask");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, false);
+    app.load_flows(&repo, &[("fix", SOLO)]);
+    app.link_flow(&repo, "fix");
+    app.deciders(vec![handler("fix")]);
+    app.event(key, Update::Text("깨짐".into()));
+    app.event(key, Update::Idle);
+    app.wait(200);
+    assert_eq!(app.sessions(), 1, "누르기 전에는 시작하지 않는다");
+    assert!(app.label("claude:a").starts_with("워크플로우를 제안함"));
+    app.click("care-do");
+    app.wait(200);
+    assert_eq!(app.sessions(), 2, "{}", app.warning());
+}
+
+#[gpui::test]
+async fn bot_cannot_start_what_is_not_linked_or_elsewhere(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-flow-far");
+    let far = Repo::new("bot-flow-other");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, true);
+    app.load_flows(&repo, &[("fix", SOLO), ("far", SOLO)]);
+    app.link_flow(&repo, "far");
+    let library = app.library(&repo);
+    let mut flows = library.flows().0;
+    let flow = flows.iter_mut().find(|f| f.id == "far").unwrap();
+    flow.folder = far.top().to_owned();
+    library.save(flow).unwrap();
+    app.load_flows(&repo, &[]);
+    let log = app.deciders(vec![handler("far"), handler("fix")]);
+    for _ in 0..2 {
+        app.event(key, Update::Text("깨짐".into()));
+        app.event(key, Update::Idle);
+        app.wait(300);
+        assert_eq!(app.sessions(), 1, "사람에게 넘긴다");
+        app.event(key, Update::Working);
+    }
+    let asked = log.lock().unwrap().0.clone();
+    assert_eq!(asked.len(), 2);
+    assert!(!asked[0].contains("- far:"), "다른 저장소의 것은 안 보인다");
+}
+
+#[gpui::test]
+async fn workflows_are_linked_to_a_bot_by_pressing(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-flow-link");
+    let mut app = App::open(cx).await;
+    app.with_bot(&repo, false);
+    app.load_flows(&repo, &[("fix", SOLO)]);
+    let linked = |app: &App| app.library(&repo).bots().0[0].workflows.contains("fix");
+    app.keys("escape escape cmd-r");
+    app.click("flow-bots");
+    app.click("tune-관리 봇");
+    assert!(linked(&app), "{}", app.warning());
+    app.keys("escape escape cmd-shift-b");
+    app.click("bot-문제가 생기면 쓸 워크플로우");
+    let name = app
+        .view
+        .read_with(&app.cx, |v, _| v.workflows()[0].name.clone());
+    app.click(Box::leak(format!("menu-{name}").into_boxed_str()));
+    assert!(!linked(&app), "{}", app.warning());
+}
+
 #[gpui::test]
 async fn bot_stops_after_three_orders(cx: &mut TestAppContext) {
     let repo = Repo::new("bot-auto");
@@ -4323,9 +4448,9 @@ async fn bots_are_made_changed_and_removed_in_the_app(cx: &mut TestAppContext) {
     app.keys("cmd-a");
     app.text("화면 봇");
     app.keys("enter");
-    app.row(13);
+    app.row(14);
     app.click("bot-직접 일할 때의 권한");
-    app.row(11);
+    app.row(12);
     app.click("bot-모델");
     let bot = app.library(&repo).bots().0.remove(0);
     assert_eq!((bot.name.as_str(), bot.grant), ("화면 봇", Grant::Edits));
@@ -4646,18 +4771,18 @@ async fn a_scheduled_errand_runs_once_and_never_piles_up(cx: &mut TestAppContext
     app.edit_settings(|s| s.recent_folders = vec![repo.top().display().to_string()]);
     app.click("봇");
     app.click("template-3");
-    app.row(10);
+    app.row(11);
     app.click("bot-저절로 시작");
     assert!(app.warning().contains("먼저 정하세요"), "{}", app.warning());
-    app.row(7);
+    app.row(8);
     app.click("bot-매번 할 일");
     app.keys("cmd-a");
     app.text("어제 바뀐 것 정리");
     app.keys("enter");
-    app.row(8);
+    app.row(9);
     app.click("bot-일할 폴더");
     app.keys("enter");
-    app.row(9);
+    app.row(10);
     app.click("bot-시작할 때");
     app.keys("cmd-a");
     app.text("아무 때나");
@@ -4666,7 +4791,7 @@ async fn a_scheduled_errand_runs_once_and_never_piles_up(cx: &mut TestAppContext
     app.keys("cmd-a");
     app.text("매일 9:00");
     app.keys("enter");
-    app.row(10);
+    app.row(11);
     app.click("bot-저절로 시작");
     let bot = app.library(&repo).bots().0.remove(0);
     assert!(bot.on, "{}", app.warning());
@@ -4753,7 +4878,7 @@ async fn a_bot_is_edited_in_its_own_row(cx: &mut TestAppContext) {
     set.cron = Some("0 9 * * *".into());
     app.library(&repo).save_bot(&set).unwrap();
     app.now();
-    app.row(9);
+    app.row(10);
     app.click("bot-시작할 때");
     assert_eq!(app.typed(), "매일 오전 9:00");
     app.keys("enter");
@@ -4827,13 +4952,13 @@ async fn an_approval_is_answered_on_its_card(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn the_inbox_is_answered_with_the_mouse(cx: &mut TestAppContext) {
+async fn a_waiting_session_is_answered_with_the_mouse(cx: &mut TestAppContext) {
     let mut app = App::open(cx).await;
     app.begin("가", "claude:a");
     app.ask(0, "r", None);
     app.keys("escape cmd-i");
     app.wait(500);
-    assert_eq!(app.purpose(), Purpose::Inbox);
+    assert_eq!(app.purpose(), Purpose::Answer);
     app.click("press-허용");
     assert_eq!(app.calls(), ["0 answer r true"]);
     app.keys("cmd-n");
@@ -4915,15 +5040,17 @@ async fn the_word_for_one_request_does_not_allow_another(cx: &mut TestAppContext
     app.begin("나", "claude:b");
     app.ask(0, "a", Some("rm"));
     app.ask(1, "b", Some("rm"));
-    app.keys("escape cmd-i up");
+    app.keys("escape cmd-i");
     app.text("rm");
-    app.keys("down");
+    app.keys("cmd-i");
     app.wait(500);
     app.keys("cmd-y");
     assert!(app.calls().is_empty());
     app.text("rm");
     app.keys("cmd-y");
-    assert_eq!(app.calls(), ["1 answer b true"]);
+    let last = app.selected().replace("claude:", "");
+    let at = if last == "a" { 0 } else { 1 };
+    assert_eq!(app.calls(), [format!("{at} answer {last} true")]);
 }
 
 #[gpui::test]
@@ -4975,7 +5102,7 @@ async fn pressing_another_session_empties_the_word(cx: &mut TestAppContext) {
     app.begin("나", "claude:b");
     app.ask(0, "a", Some("rm"));
     app.ask(1, "b", Some("rm"));
-    app.keys("escape cmd-i up");
+    app.keys("escape cmd-i");
     app.text("rm");
     let other = if app.selected() == "claude:a" {
         "session-claude:b"
@@ -5024,13 +5151,12 @@ async fn a_flow_is_changed_with_the_mouse_alone(cx: &mut TestAppContext) {
     app.click("press-저장");
     assert_eq!(flow(&app).name, "새 이름", "{}", app.warning());
     // 자동 허용
-    app.click("flow-set-0");
+    app.click("flow-auto");
     app.click("tune-모두 물어보기");
     assert_eq!(flow(&app).auto.label(), "모두 물어보기");
     // 시작하는 때
     let before = flow(&app).triggers.len();
-    let add = ["flow-set-2", "flow-set-3", "flow-set-4"][before];
-    app.click(add);
+    app.click("flow-start-add");
     app.click("tune-정한 시각");
     assert_eq!(flow(&app).triggers.len(), before + 1);
     assert!(!last(&app).on(), "켜진 워크플로우에는 꺼 둔 채로 더한다");
@@ -5065,10 +5191,7 @@ async fn a_hook_drops_the_old_secret_when_the_sender_changes(cx: &mut TestAppCon
     let mut app = App::open(cx).await;
     app.load_flows(&repo, &[("tidy", SOLO)]);
     app.keys("cmd-r");
-    let count = app
-        .view
-        .read_with(&app.cx, |v, _| v.workflows()[0].triggers.len());
-    app.click(["flow-set-2", "flow-set-3", "flow-set-4"][count]);
+    app.click("flow-start-add");
     app.click("tune-웹훅");
     app.click("tune-GitHub");
     app.click("press-비밀값 정하기");
@@ -5171,7 +5294,7 @@ async fn deleting_a_hook_ends_its_secret(cx: &mut TestAppContext) {
         .set_secret("tidy", "예전".into())
         .unwrap();
     app.keys("cmd-r");
-    app.click("flow-set-2");
+    app.click("flow-start-0");
     app.click("press-비밀값 정하기");
     app.text("적다 만 것");
     app.click("press-지우기");
@@ -5265,11 +5388,10 @@ async fn turning_off_a_default_stays_visible(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn the_side_panel_keeps_the_picked_session_on_the_map(cx: &mut TestAppContext) {
+    let repo = Repo::new("panel-map");
     let mut app = App::open(cx).await;
-    app.begin("승인받을 일", "ask-1");
-    app.event(0, asking("명령", Wants::Command));
-    app.keys("escape escape cmd-i");
-    assert_eq!(app.purpose(), Purpose::Inbox);
+    app.run_in(&repo, vec![piece("가", &[], "a"), piece("나", &[], "b")]);
+    assert_eq!(app.purpose(), Purpose::Run);
     let address = app
         .view
         .read_with(&app.cx, |v, _| v.selected().map(str::to_owned))
@@ -5292,4 +5414,404 @@ async fn every_key_can_be_pressed_from_the_full_list(cx: &mut TestAppContext) {
     app.click("all-hint-⌘M");
     assert!(app.cx.debug_bounds("all-hints").is_none());
     assert_eq!(app.purpose(), Purpose::Tune);
+}
+
+// 봇 운영 문서가 출시 전에 재현하라고 한 상황
+
+const SHIP: &str = r#"
+name = "배포"
+[[steps]]
+key = "ask"
+title = "배포할지"
+kind = "approval"
+task = "배포할까요?"
+[[steps]]
+key = "go"
+title = "알리기"
+task = "알려"
+after = ["ask"]
+"#;
+
+#[gpui::test]
+async fn the_same_event_after_a_restart_does_not_start_again(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-twice");
+    let mut app = App::open(cx).await;
+    let hook =
+        "triggers = [{ kind = \"webhook\", auth = \"sentry\", key = \"data.event.issue_id\" }]\n";
+    app.load_flows(&repo, &[("error-response", &format!("{hook}{SOLO}"))]);
+    app.tick("2026-12-30T09:00:00");
+    app.deliver("1", 7);
+    assert_eq!(app.started(), 1, "{}", app.warning());
+    // 앱을 껐다 켠다.
+    app.load_flows(&repo, &[]);
+    app.deliver("1", 7);
+    app.deliver("2", 7);
+    app.tick("2026-12-30T09:00:01");
+    assert_eq!(app.started(), 1);
+}
+
+#[gpui::test]
+async fn an_approval_is_still_waiting_after_a_restart(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-approval");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("ship", SHIP)]);
+    app.keys("cmd-r enter enter");
+    assert!(matches!(app.flow_phases()[0][0], Phase::Doubtful(_)));
+    app.load_flows(&repo, &[]);
+    assert!(
+        matches!(app.flow_phases()[0][0], Phase::Doubtful(_)),
+        "{:?}",
+        app.flow_phases()
+    );
+    assert_eq!(app.started(), 0, "답하지 않은 승인은 허락이 아니다");
+}
+
+#[gpui::test]
+async fn what_changed_after_the_check_is_not_merged(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-changed");
+    let mut app = App::open(cx).await;
+    let mut only = piece("가", &[], "a");
+    only.check = "make test".into();
+    app.run_in(&repo, vec![only, piece("나", &[], "b")]);
+    app.work_and_answer(0, "a.txt");
+    app.work_and_answer(1, "b.txt");
+    app.answer(2);
+    let cwd = app.log.lock().unwrap().specs[0].cwd.clone();
+    std::fs::write(cwd.join("a.txt"), "확인한 뒤에 바뀜").unwrap();
+    app.keys("enter");
+    app.keys("enter");
+    app.wait(200);
+    assert!(
+        repo.top().join("a.txt").exists(),
+        "{} {:?}",
+        app.warning(),
+        app.purpose()
+    );
+    let merged = std::fs::read_to_string(repo.top().join("a.txt")).unwrap();
+    assert_eq!(merged, "a.txt", "확인한 커밋만 합친다");
+}
+
+#[gpui::test]
+async fn a_disconnected_plan_is_not_swapped_for_another(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-off");
+    let mut app = App::open(cx).await;
+    let bot = Bot {
+        id: "fixed".into(),
+        name: "고정 봇".into(),
+        provider: Some(Provider::Codex),
+        ..Bot::default()
+    };
+    app.library(&repo).save_bot(&bot).unwrap();
+    app.load_flows(&repo, &[("tidy", &format!("{SOLO}bot = \"fixed\"\n"))]);
+    app.edit_settings(|s| s.disconnected = vec![Provider::Codex]);
+    app.keys("cmd-r enter enter");
+    assert_eq!(app.started(), 0, "{}", app.warning());
+    assert!(app.warning().contains("쓸 수"), "{}", app.warning());
+}
+
+#[gpui::test]
+async fn holding_stops_only_what_starts_by_itself(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-hold");
+    let mut app = App::open(cx).await;
+    let hook = "triggers = [{ kind = \"webhook\", auth = \"sentry\" }]\n";
+    app.load_flows(
+        &repo,
+        &[("error-response", &format!("{hook}{SOLO}")), ("tidy", SOLO)],
+    );
+    app.edit_settings(|s| s.hold = true);
+    app.deliver("1", 7);
+    app.tick("2026-12-30T09:00:00");
+    assert_eq!(app.started(), 0);
+    app.keys("cmd-r down enter enter");
+    assert_eq!(app.started(), 1, "직접 시작은 된다: {}", app.warning());
+    app.edit_settings(|s| s.hold = false);
+    app.tick("2026-12-30T09:00:01");
+    assert_eq!(app.started(), 2, "기다리던 웹훅이 시작한다");
+}
+
+#[gpui::test]
+async fn a_missed_schedule_can_be_skipped(cx: &mut TestAppContext) {
+    for (late, starts) in [(true, 1), (false, 0)] {
+        let repo = Repo::new(if late { "ops-late" } else { "ops-skip" });
+        let mut app = App::open(cx).await;
+        let when = format!(
+            "triggers = [{{ kind = \"schedule\", cron = \"0 9 * * *\", late = {late} }}]\n"
+        );
+        app.load_flows(&repo, &[("tidy", &format!("{when}{SOLO}"))]);
+        app.tick("2026-12-30T10:00:00");
+        app.tick("2026-12-31T11:00:00");
+        assert_eq!(app.started(), starts, "late = {late}");
+    }
+}
+
+#[gpui::test]
+async fn sending_out_without_a_person_cannot_run_by_itself(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-send");
+    let mut app = App::open(cx).await;
+    let push = "[[steps]]\nkey = \"out\"\ntitle = \"올리기\"\nkind = \"command\"\ncommand = \"git push\"\n";
+    let bare = format!("{SOLO}{push}after = [\"a\"]\n");
+    let asked = format!("{SHIP}{push}after = [\"ask\"]\n");
+    app.load_flows(&repo, &[("asked", &asked), ("bare", &bare)]);
+    let on = |app: &App, at: usize| {
+        app.view
+            .read_with(&app.cx, |v, _| v.workflows()[at].enabled)
+    };
+    app.keys("cmd-r cmd-t");
+    assert!(!on(&app, 0));
+    app.keys("cmd-t");
+    assert!(on(&app, 0), "승인을 받으면 켤 수 있다: {}", app.warning());
+    app.keys("down cmd-t");
+    assert!(!on(&app, 1));
+    app.keys("cmd-t");
+    assert!(!on(&app, 1));
+    assert!(app.warning().contains("승인 없이"), "{}", app.warning());
+}
+
+#[gpui::test]
+async fn an_earlier_version_comes_back_with_a_press(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-back");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("tidy", SOLO)]);
+    let flow = |app: &App| app.view.read_with(&app.cx, |v, _| v.workflows()[0].clone());
+    app.keys("cmd-r");
+    app.click("flow-node-0");
+    app.click("flow-field-제목");
+    app.keys("cmd-a");
+    app.text("바꾼 제목");
+    app.keys("enter");
+    assert_eq!(
+        (flow(&app).version, flow(&app).steps[0].title.as_str()),
+        (2, "바꾼 제목")
+    );
+    app.keys("escape escape cmd-r");
+    assert!(app.cx.debug_bounds("flow-ahead").is_some());
+    app.click("tune-v1 · 1단계");
+    let now = flow(&app);
+    assert_eq!(
+        (now.version, now.steps[0].title.as_str()),
+        (3, "정리하기"),
+        "{}",
+        app.warning()
+    );
+}
+
+#[gpui::test]
+async fn one_key_reaches_everything_that_waits_for_a_person(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-waits");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("ship", SHIP)]);
+    let library = app.library(&repo);
+    app.keys("cmd-r enter enter escape escape");
+    let id = app.begin_in(&repo, "claude:a");
+    app.ask(id, "r", None);
+    let flow = &library.flows().0[0];
+    library
+        .propose(Some("ship"), Some(flow.version), None, flow.sheet())
+        .unwrap();
+    app.tick("2026-12-30T09:00:00");
+    app.keys("escape escape");
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        app.keys("cmd-i");
+        seen.push(app.purpose());
+    }
+    assert_eq!(
+        seen,
+        [Purpose::Answer, Purpose::Run, Purpose::Flows],
+        "{}",
+        app.warning()
+    );
+    app.keys("cmd-i");
+    assert_eq!(
+        app.purpose(),
+        Purpose::Answer,
+        "끝까지 가면 처음으로 돌아온다"
+    );
+}
+
+#[gpui::test]
+async fn a_dropped_result_is_not_started_again_by_the_bot(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-flow-drop");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, true);
+    app.load_flows(&repo, &[("fix", SOLO)]);
+    app.link_flow(&repo, "fix");
+    let log = app.deciders((0..4).map(|_| handler("fix")).collect());
+    app.event(key, Update::Text("깨짐".into()));
+    app.event(key, Update::Idle);
+    app.wait(200);
+    assert_eq!(app.sessions(), 2);
+    app.keys("escape escape cmd-p cmd-backspace");
+    app.text("버리기");
+    app.keys("enter");
+    app.wait(400);
+    app.now();
+    assert_eq!(log.lock().unwrap().0.len(), 1, "{}", app.warning());
+    assert_eq!(app.sessions(), 2);
+}
+
+#[gpui::test]
+async fn removing_a_workflow_unlinks_it(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-flow-gone");
+    let mut app = App::open(cx).await;
+    app.with_bot(&repo, true);
+    app.load_flows(&repo, &[("fix", SOLO)]);
+    app.link_flow(&repo, "fix");
+    app.keys("escape escape cmd-r cmd-backspace");
+    app.text("삭제");
+    app.keys("enter");
+    assert!(app.library(&repo).flows().0.is_empty(), "{}", app.warning());
+    assert!(app.library(&repo).bots().0[0].workflows.is_empty());
+}
+
+#[gpui::test]
+async fn opening_the_next_request_closes_the_menu(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.begin("나", "claude:b");
+    app.ask(1, "b", None);
+    app.keys("escape escape");
+    app.right_click("session-claude:a");
+    app.keys("cmd-i");
+    assert_eq!(app.selected(), "claude:b");
+    assert_eq!(app.purpose(), Purpose::Answer, "{}", app.warning());
+}
+
+#[gpui::test]
+async fn a_workflow_that_cannot_start_goes_to_a_person(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-flow-fail");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, true);
+    app.load_flows(&repo, &[("fix", &format!("{SOLO}bot = \"nobody\"\n"))]);
+    app.link_flow(&repo, "fix");
+    app.deciders(vec![handler("fix")]);
+    app.event(key, Update::Text("깨짐".into()));
+    app.event(key, Update::Idle);
+    app.wait(200);
+    app.now();
+    assert_eq!(app.sessions(), 1);
+    let label = app.label("claude:a");
+    assert!(!label.contains("진행 중"), "{label}");
+    assert!(label.contains("사람") || label.contains("제안"), "{label}");
+}
+
+#[gpui::test]
+async fn an_offer_that_sends_out_is_refused_at_the_door(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-offer");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("tidy", SOLO)]);
+    let library = app.library(&repo);
+    let flow = library.flows().0.remove(0);
+    let mut sheet = flow.sheet();
+    sheet["steps"][0]["kind"] = "command".into();
+    sheet["steps"][0]["command"] = "git push".into();
+    let refused = library.propose(Some("tidy"), Some(flow.version), None, sheet);
+    assert!(refused.unwrap_err().to_string().contains("push"));
+}
+
+#[gpui::test]
+async fn pressing_starts_even_while_held(cx: &mut TestAppContext) {
+    let repo = Repo::new("hold-press");
+    let mut app = App::open(cx).await;
+    let key = app.with_bot(&repo, true);
+    app.load_flows(&repo, &[("fix", SOLO)]);
+    app.link_flow(&repo, "fix");
+    app.edit_settings(|s| s.hold = true);
+    app.deciders(vec![handler("fix")]);
+    app.event(key, Update::Text("깨짐".into()));
+    app.event(key, Update::Idle);
+    app.wait(200);
+    app.now();
+    assert_eq!(app.sessions(), 1, "멈춰 둔 동안 봇은 스스로 하지 않는다");
+    app.click("care-do");
+    app.wait(200);
+    assert_eq!(app.sessions(), 2, "{}", app.warning());
+}
+
+#[gpui::test]
+async fn a_bot_stops_at_three_for_a_session_outside(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-out-cap");
+    let mut app = App::open(cx).await;
+    app.with_bot(&repo, true);
+    app.load_flows(&repo, &[("fix", SOLO)]);
+    app.link_flow(&repo, "fix");
+    app.edit_settings(|s| {
+        let group = s.groups.get_mut("manager").unwrap();
+        group.sessions.insert("claude:out".into());
+    });
+    let log = app.deciders((0..20).map(|_| handler("fix")).collect());
+    let mut fact = idle("claude:out", 5);
+    if let Fact::Node { cwd, label, .. } = &mut fact {
+        *cwd = Some(repo.top().display().to_string());
+        // 사람의 말이 첫 지시뿐이면 새로 한 말이 없다.
+        *label = "claude:out의 지난 질문".into();
+    }
+    for turn in 0..6 {
+        let vital = Vital {
+            answer: Some(format!("u{turn}")),
+            ..Vital::default()
+        };
+        app.view.update(&mut app.cx, |v, _| {
+            v.vitals = [("claude:out".to_owned(), vital)].into();
+        });
+        app.see(vec![fact.clone()]);
+        app.wait(200);
+        // 시작한 것이 있으면 끝낸다.
+        let last = app.sessions() - 1;
+        if last > 0 {
+            app.answer(last);
+        }
+        app.now();
+        app.wait(100);
+    }
+    assert!(log.lock().unwrap().0.len() > 3);
+    assert_eq!(app.sessions(), 1 + 3, "{}", app.warning());
+}
+
+#[gpui::test]
+async fn sending_out_is_not_turned_on_when_it_cannot_be_rehearsed(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-blind");
+    let mut app = App::open(cx).await;
+    let push = "[[steps]]\nkey = \"out\"\ntitle = \"올리기\"\nkind = \"command\"\ncommand = \"git push\"\nafter = [\"a\"]\n";
+    app.load_flows(&repo, &[("bare", &format!("{SOLO}{push}"))]);
+    app.edit_settings(|s| s.disconnected = Provider::ALL.to_vec());
+    app.keys("cmd-r cmd-t");
+    let on = app.view.read_with(&app.cx, |v, _| v.workflows()[0].enabled);
+    assert!(!on, "{}", app.warning());
+}
+
+#[gpui::test]
+async fn every_waiting_bot_is_reached_before_going_round(cx: &mut TestAppContext) {
+    let repo = Repo::new("ops-round");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("tidy", SOLO)]);
+    let library = app.library(&repo);
+    for id in ["one", "two"] {
+        let bot = Bot {
+            id: id.into(),
+            name: id.into(),
+            ..Bot::default()
+        };
+        library.save_bot(&bot).unwrap();
+    }
+    let journal = Journal::open(&repo.0.join("runs.sqlite")).unwrap();
+    for (at, bot) in ["one", "two", "one"].into_iter().enumerate() {
+        let mut task = chore(&repo, &format!("k{at}"));
+        task.bot = bot.into();
+        let id = journal.add_errand(&task, 1).unwrap().unwrap();
+        journal
+            .settle_errand(id, errand::Status::Person, "막힘", 2)
+            .unwrap();
+    }
+    let flow = &library.flows().0[0];
+    library
+        .propose(Some("tidy"), Some(flow.version), None, flow.sheet())
+        .unwrap();
+    app.load_flows(&repo, &[]);
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        app.keys("cmd-i");
+        seen.push(app.purpose());
+    }
+    assert_eq!(seen[2], Purpose::Flows, "{seen:?}");
 }

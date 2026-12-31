@@ -27,8 +27,8 @@ use jihwi_core::{
 use crate::{
     bot::BotState,
     command::{
-        self, Approve, COMMANDS, Delete, Deny, Dismiss, Finish, HistoryNext, HistoryPrev, MoveDown,
-        MoveLeft, MoveRight, MoveUp, NextAttention, Open, Processes, ShowCommands, TogglePick,
+        self, COMMANDS, Delete, Dismiss, Finish, HistoryNext, HistoryPrev, MoveDown, MoveLeft,
+        MoveRight, MoveUp, NextAttention, Open, Processes, ShowCommands, TogglePick,
     },
     crew_map::is_group,
     desk::Leaf,
@@ -196,6 +196,8 @@ pub struct Jihwi {
     /// 앱이 꺼져도 세션이 남게 하는 곳. 없으면 앱과 함께 끝난다.
     pub(crate) stay: Option<crate::stay::Stay>,
     pub(crate) awake: Option<jihwi_core::awake::Awake>,
+    /// `⌘I`로 마지막에 연 것
+    pub(crate) waited: Option<crate::run::Wait>,
     /// 설정 파일을 읽지 못했는지. 처음 저장할 때 그 파일을 따로 남긴다.
     pub(crate) settings_unread: bool,
     scroll: Point<Pixels>,
@@ -275,6 +277,7 @@ impl Jihwi {
             settings_file: None,
             stay: None,
             awake: None,
+            waited: None,
             reviews: HashMap::new(),
             judged: HashSet::new(),
             menu: None,
@@ -567,7 +570,6 @@ impl Jihwi {
             | Purpose::Menu
             | Purpose::Run
             | Purpose::Runs
-            | Purpose::Inbox
             | Purpose::Proofs
             | Purpose::Processes
             | Purpose::Bot => true,
@@ -896,17 +898,6 @@ impl Jihwi {
                 Step::Down => self.step_runs(1),
                 Step::Left | Step::Right => {}
             }
-            cx.notify();
-            return;
-        }
-        if self.purpose() == Purpose::Inbox {
-            match step {
-                Step::Up => self.step_inbox(-1),
-                Step::Down => self.step_inbox(1),
-                Step::Left | Step::Right => {}
-            }
-            // 한 요청에 적은 확인어가 다른 요청에 쓰이지 않게 한다.
-            self.clear_input(window, cx);
             cx.notify();
             return;
         }
@@ -1452,7 +1443,6 @@ impl Jihwi {
             }
             Mode::Run => self.render_run(theme, cx)?.into_any_element(),
             Mode::Runs => self.render_runs(theme, cx)?.into_any_element(),
-            Mode::Inbox => self.render_inbox(theme, cx)?.into_any_element(),
             Mode::Proofs { .. } => self.render_proofs(theme, cx)?.into_any_element(),
             _ => return None,
         };
@@ -1478,11 +1468,6 @@ impl Jihwi {
                 (row, format!("{run} {row}"))
             }
             Mode::Runs => (self.runs.place_of_now(), run),
-            Mode::Inbox => {
-                let mut asking = self.works.asking();
-                let at = asking.position(|r| Some(&r.address) == self.selected.as_ref());
-                (at.unwrap_or(0), self.selected.clone().unwrap_or_default())
-            }
             _ => (0, String::new()),
         };
         let at = self.side_open().then(|| SideAt {
@@ -1513,12 +1498,7 @@ impl Jihwi {
     pub(crate) fn side_open(&self) -> bool {
         matches!(
             self.works.mode,
-            Mode::Plan(_)
-                | Mode::Planning { .. }
-                | Mode::Run
-                | Mode::Runs
-                | Mode::Inbox
-                | Mode::Proofs { .. }
+            Mode::Plan(_) | Mode::Planning { .. } | Mode::Run | Mode::Runs | Mode::Proofs { .. }
         )
     }
 
@@ -2407,16 +2387,6 @@ impl Jihwi {
             Purpose::Run => return self.run_hints(),
             Purpose::Runs => return self.runs_hints(),
             Purpose::Flows => return self.flows_hints(),
-            Purpose::Inbox => {
-                let allow: Option<ActionOf> = Some(|| Box::new(Approve));
-                let deny: Option<ActionOf> = Some(|| Box::new(Deny));
-                return vec![
-                    arrows("↑↓", "고르기"),
-                    ("⌘Y".into(), "허용", allow),
-                    ("⌘⇧Y".into(), "거부", deny),
-                    close,
-                ];
-            }
             Purpose::Proofs => {
                 let erase: Option<ActionOf> = Some(|| Box::new(Delete));
                 return vec![

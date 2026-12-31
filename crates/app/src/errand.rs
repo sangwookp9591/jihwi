@@ -51,6 +51,8 @@ pub(crate) struct Errands {
     fresh: HashSet<i64>,
     /// 지금 시작할 수 없는 일과 다시 볼 때, 이유
     held: HashMap<i64, (i64, String)>,
+    /// 사람이 눌러 맡긴 일. 멈춰 둔 동안에도 시작한다.
+    pub pressed: HashSet<i64>,
     pub inspect: InspectTask,
 }
 
@@ -60,6 +62,7 @@ impl Default for Errands {
             list: Vec::new(),
             judging: HashMap::new(),
             fresh: HashSet::new(),
+            pressed: HashSet::new(),
             held: HashMap::new(),
             inspect: Arc::new(|by, cwd, prompt, stop| errand::inspect(by, &cwd, prompt, stop)),
         }
@@ -247,6 +250,12 @@ impl Jihwi {
             let Some((at, _)) = self.due(&errand::schedule_mark(&bot.id), cron, now) else {
                 continue;
             };
+            if self.works.settings.hold {
+                let why = "멈춰 두어 이번 차례를 거름";
+                self.runs
+                    .record_event("errand", "scheduler", &bot.id, why, "");
+                continue;
+            }
             let mut mine = self.errands.list.iter().filter(|e| e.bot == bot.id);
             // 앞의 것이 남았으면 거른다. 쌓아 두면 밀린 일이 한꺼번에 돈다.
             let busy = |e: &Errand| {
@@ -349,6 +358,9 @@ impl Jihwi {
             let list = &self.errands.list;
             let next = list.iter().rev().find(|e| {
                 e.status == Status::Ready
+                    && (!self.works.settings.hold
+                        || e.key.starts_with("hand:")
+                        || self.errands.pressed.contains(&e.id))
                     && !list
                         .iter()
                         .any(|o| o.bot == e.bot && o.status == Status::Running)
@@ -599,6 +611,7 @@ impl Jihwi {
             _ => errand.note,
         };
         self.errands.held.remove(&id);
+        self.errands.pressed.insert(id);
         let second = now();
         self.book(|j| j.settle_errand(id, to, &note, second));
         self.start_errands(second, cx);

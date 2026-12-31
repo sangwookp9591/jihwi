@@ -335,8 +335,6 @@ pub(crate) enum Mode {
     Run,
     /// 작업이 여럿이면 무엇을 볼지 고른다.
     Runs,
-    /// 모든 세션의 승인 요청을 모아 본다.
-    Inbox,
     /// 앱이 확인한 기록을 본다.
     Proofs {
         list: Vec<Proof>,
@@ -386,7 +384,6 @@ pub enum Purpose {
     EditCheck,
     Run,
     Runs,
-    Inbox,
     Proofs,
     Processes,
     Bot,
@@ -870,7 +867,6 @@ impl Jihwi {
             Mode::Run if self.runs.editing_check() => Purpose::EditCheck,
             Mode::Run => Purpose::Run,
             Mode::Runs => Purpose::Runs,
-            Mode::Inbox => Purpose::Inbox,
             Mode::Proofs { .. } => Purpose::Proofs,
             Mode::Processes { .. } => Purpose::Processes,
             Mode::Bot { .. } => Purpose::Bot,
@@ -1016,7 +1012,6 @@ impl Jihwi {
 
     pub(crate) fn can_answer(&self) -> bool {
         self.purpose() == Purpose::Answer
-            || self.purpose() == Purpose::Inbox && self.selected_ask().is_some()
             || self.purpose() == Purpose::Run && self.doubtful_row().is_some()
             || self.flow_doubt().is_some()
     }
@@ -1163,8 +1158,7 @@ impl Jihwi {
             | Purpose::Plan
             | Purpose::Run
             | Purpose::Runs
-            | Purpose::Planning
-            | Purpose::Inbox => false,
+            | Purpose::Planning => false,
             Purpose::Flows => self.flows_take_text(),
             Purpose::Crew => self.crew_takes_text(),
             Purpose::Confirm => matches!(
@@ -1200,12 +1194,10 @@ impl Jihwi {
                 }
                 _ => "폴더 찾기, 또는 ~/경로 (없으면 새로 만듭니다)".into(),
             },
-            Purpose::Answer | Purpose::Inbox => {
-                match self.selected_ask().and_then(|a| a.risk.as_deref()) {
-                    Some(risk) => risk.into(),
-                    None => "허용하거나 거부하세요".into(),
-                }
-            }
+            Purpose::Answer => match self.selected_ask().and_then(|a| a.risk.as_deref()) {
+                Some(risk) => risk.into(),
+                None => "허용하거나 거부하세요".into(),
+            },
             Purpose::Instruct if self.selected_work().is_none() => {
                 "메시지 입력. 보내면 이 대화를 이어받습니다".into()
             }
@@ -1265,7 +1257,7 @@ impl Jihwi {
             Purpose::Compose if text.is_empty() => {}
             Purpose::Compose => self.draft(text, window, cx),
             Purpose::Folder => self.start(window, cx),
-            Purpose::Answer | Purpose::Inbox | Purpose::Proofs => {}
+            Purpose::Answer | Purpose::Proofs => {}
             Purpose::Processes => self.pick_process(window, cx),
             Purpose::Bot => self.submit_bot(window, cx),
             Purpose::Flows => self.submit_flows(&text, window, cx),
@@ -3270,8 +3262,10 @@ impl Jihwi {
         }
         self.works.calm();
         self.clear_input(window, cx);
-        if self.purpose() == Purpose::Inbox && self.selected_ask().is_none() {
-            self.step_inbox(0);
+        let left = self.works.asking().count();
+        if left > 0 && self.selected_ask().is_none() {
+            let text = format!("확인할 것이 {left}개 더 있음. ⌘I로 엽니다");
+            self.works.warning = Some(text.into());
         }
         self.refresh(cx);
     }

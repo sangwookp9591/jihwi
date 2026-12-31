@@ -70,6 +70,10 @@ pub(crate) struct Review {
     pub care: Care,
     /// 사람이 시킨 뒤로 봇이 시킨 횟수
     pub orders: u32,
+    /// 봇이 시작한 워크플로우가 어떻게 끝났는지
+    pub handled: Option<String>,
+    /// 봇이 마지막으로 본, 사람이 시킨 말
+    pub heard: Option<String>,
 }
 
 /// 맡은 봇이 어디까지 봤는지
@@ -162,6 +166,7 @@ impl Jihwi {
     /// 세션의 주소가 바뀌거나 새 세션이 일을 이어받으면 정한 것도 따라간다.
     pub(crate) fn move_review(&mut self, old: &str, new: &str) {
         self.move_errands(old, new);
+        self.move_handler(old, new);
         if let Some(review) = self.reviews.remove(old) {
             self.reviews.insert(new.to_owned(), review);
         }
@@ -275,6 +280,7 @@ impl Jihwi {
         if review.fails >= MAX_ATTEMPTS {
             let why = format!("완료 명령이 {MAX_ATTEMPTS}번 실패해 멈춤");
             self.call_person(address, why, cx);
+            self.call_keeper(address, cx);
             return;
         }
         let text = format!(
@@ -786,6 +792,7 @@ impl Jihwi {
                         false => format!("{what}에서 문제를{count} 찾음"),
                     };
                     self.call_person(address, why, cx);
+                    self.call_keeper(address, cx);
                 } else {
                     let shown = format!("{what}에서 나온 문제를 돌려보냄");
                     self.send_back(address, &shown, &text, cx);
@@ -793,6 +800,18 @@ impl Jihwi {
             }
         }
         cx.notify();
+    }
+
+    /// 되풀이해도 풀리지 않은 문제를 맡은 봇이 워크플로우로 처리할 수 있으면 보게 한다.
+    fn call_keeper(&mut self, address: &str, cx: &mut Context<Self>) {
+        let hand = self.works.settings.hands.contains_key(address);
+        if !hand
+            && self
+                .keeper_of(address)
+                .is_some_and(|b| !b.workflows.is_empty())
+        {
+            self.look_after(address, cx);
+        }
     }
 
     pub(crate) fn send_back(

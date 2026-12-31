@@ -25,6 +25,15 @@ pub(crate) enum Icon {
     Map,
     Flow,
     Inbox,
+    Plus,
+    Terminal,
+    Person,
+    Wrench,
+    Split,
+    Play,
+    Flag,
+    Shield,
+    Merge,
     Bot,
     Search,
     Settings,
@@ -46,6 +55,19 @@ impl Icon {
             }
             Icon::Map => "M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3M12 6v12M12 6h3M12 18h3",
             Icon::Flow => "M8 3h8v5H8zM3 16h7v5H3zM14 16h7v5h-7zM12 8v4M6.5 16v-4h11v4",
+            Icon::Plus => "M12 5v14M5 12h14",
+            Icon::Terminal => "M4 5h16v14H4zM7.5 9.5L10 12l-2.5 2.5M12.5 15h4",
+            Icon::Person => {
+                "M12 4a4 4 0 1 0 0 8a4 4 0 0 0 0-8M4.5 20c.8-4 3.8-5.5 7.5-5.5s6.7 1.5 7.5 5.5"
+            }
+            Icon::Wrench => "M14.5 5.5l4 4L8 20H4v-4zM12.5 7.5l4 4",
+            Icon::Split => "M12 3l6.5 6.5L12 16 5.5 9.5zM12 16v5M9.5 9.5h5",
+            Icon::Play => "M8 5l11 7-11 7z",
+            Icon::Flag => "M6 21V4h12l-2.5 4L18 12H6",
+            Icon::Shield => {
+                "M12 3.5l7.5 3v5c0 4.5-3 7.5-7.5 9-4.5-1.5-7.5-4.5-7.5-9v-5zM9 12l2.2 2.2L15.2 10"
+            }
+            Icon::Merge => "M7 4v16M7 6c0 6 10 4 10 10v4M14 17l3 3 3-3",
             Icon::Inbox => "M4 13l3-8h10l3 8v6H4zM4 13h5l1 3h4l1-3h5",
             Icon::Bot => "M5 9h14v10H5zM12 9V5M9 13v2M15 13v2M2.5 13v3M21.5 13v3M11 4.5h2",
             Icon::Search => "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 0 0 0-13M15.5 15.5L20 20",
@@ -135,7 +157,7 @@ impl Jihwi {
     }
 
     /// 하던 화면을 닫고 세션 지도로 돌아간다. 적던 것을 저장하지 못하면 그대로 두고 false를 돌린다.
-    fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let kept = match self.in_flows() {
             true => self.keep_flow_field(window, cx),
             false => !self.in_crew() || self.keep_field(window, cx),
@@ -191,10 +213,10 @@ impl Jihwi {
                 .child(self.render_settings_menu(at, theme, cx))
                 .into_any_element();
         }
-        let asks: usize = self.works.list.iter().map(|w| w.record.asks.len()).sum();
+        let asks = self.waits().len();
         let stuck = self.stuck_errands();
         let home = self.browsing() && self.detail != Detail::Open && self.palette.is_none();
-        let menu: [(Icon, &'static str, &'static str, bool, Option<ActionOf>); 6] = [
+        let menu: [(Icon, &'static str, &'static str, bool, Option<ActionOf>); 5] = [
             (
                 Icon::New,
                 "새 작업",
@@ -214,13 +236,6 @@ impl Jihwi {
                 Some(|| Box::new(Flows))
             }),
             (
-                Icon::Inbox,
-                "승인 요청",
-                "cmd-i",
-                matches!(self.works.mode, Mode::Inbox),
-                Some(|| Box::new(Inbox)),
-            ),
-            (
                 Icon::Bot,
                 "봇",
                 "cmd-shift-b",
@@ -228,38 +243,44 @@ impl Jihwi {
                 Some(|| Box::new(Crew)),
             ),
         ];
-        let menu = menu.map(|(shape, label, key, current, action)| {
-            let count = match shape {
-                Icon::Inbox => asks,
-                Icon::Bot => stuck,
-                _ => 0,
-            };
-            let count = (count > 0).then_some(count);
-            entry(label, shape, label, current, theme)
-                .on_click(cx.listener(move |this, _, window, cx| match action {
-                    Some(action) => this.go(action, window, cx),
-                    None => {
-                        this.go_home(window, cx);
-                    }
-                }))
-                .child(div().flex_1().child(label))
-                .child(match count {
-                    Some(count) => div()
-                        .px(px(6.0))
-                        .rounded_full()
-                        .bg(color(theme.attention))
-                        .text_color(color(theme.panel))
-                        .text_size(px(12.0))
-                        .child(count.to_string()),
-                    None => div()
-                        .text_size(px(12.0))
-                        .text_color(color(theme.muted))
-                        .child(match key {
-                            "" => String::new(),
-                            key => command::key_label(key),
-                        }),
-                })
-        });
+        // 기다리는 것이 있을 때만 보인다. 누를 때마다 다음 것이 열린다.
+        let waits: Option<ActionOf> = Some(|| Box::new(Inbox));
+        let waits = (asks > 0).then_some((Icon::Inbox, "확인할 것", "cmd-i", false, waits));
+        let menu = menu
+            .into_iter()
+            .chain(waits)
+            .map(|(shape, label, key, current, action)| {
+                let count = match shape {
+                    Icon::Inbox => asks,
+                    Icon::Bot => stuck,
+                    _ => 0,
+                };
+                let count = (count > 0).then_some(count);
+                entry(label, shape, label, current, theme)
+                    .on_click(cx.listener(move |this, _, window, cx| match action {
+                        Some(action) => this.go(action, window, cx),
+                        None => {
+                            this.go_home(window, cx);
+                        }
+                    }))
+                    .child(div().flex_1().child(label))
+                    .child(match count {
+                        Some(count) => div()
+                            .px(px(6.0))
+                            .rounded_full()
+                            .bg(color(theme.attention))
+                            .text_color(color(theme.panel))
+                            .text_size(px(12.0))
+                            .child(count.to_string()),
+                        None => div()
+                            .text_size(px(12.0))
+                            .text_color(color(theme.muted))
+                            .child(match key {
+                                "" => String::new(),
+                                key => command::key_label(key),
+                            }),
+                    })
+            });
         let settings = entry("open-settings", Icon::Settings, "설정", false, theme)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.go(|| Box::new(OpenSettings), window, cx);
@@ -692,10 +713,7 @@ impl Jihwi {
                             .h(px(24.0))
                             .text_color(color(theme.muted))
                             .when(self.field_in_ask(), |el| {
-                                el.child(match self.works.mode {
-                                    Mode::Inbox => "오른쪽 목록에서 허용하거나 거부하세요",
-                                    _ => "위에서 허용하거나 거부하세요",
-                                })
+                                el.child("위에서 허용하거나 거부하세요")
                             })
                             .when(self.field_in_flow(), |el| el.child(self.flow_field_note())),
                         false => el.child(self.input.clone()),

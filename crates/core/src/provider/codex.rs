@@ -92,7 +92,11 @@ pub(crate) fn budgets() -> Result<Vec<Budget>> {
         json!({"method": "initialized"}),
         json!({"id": 2, "method": "account/rateLimits/read", "params": {}}),
     ];
-    let result = json_lines(Command::new("codex").arg("app-server"), &requests, 2)?;
+    let result = json_lines(
+        crate::session::own_plan(&mut Command::new("codex")).arg("app-server"),
+        &requests,
+        2,
+    )?;
     Ok(vec![parse_budget(&result)])
 }
 

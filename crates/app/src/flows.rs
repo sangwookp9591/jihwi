@@ -1,6 +1,7 @@
 //! 워크플로우를 발동하고, 끝맺고, 화면에서 고치는 일. 단계의 실행은 `core::run`이 한다.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{
@@ -21,6 +22,7 @@ use jihwi_core::{
     hook::{self, Auth, Delivery, Hook, Hooks, Server},
     plan::Kind,
     planner::{Request, Tell},
+    rehearse::{Rehearsal, rehearse, sends_out},
     routing::{Duty, Need},
     run::{Origin, Phase, Run},
     session::Ask,
@@ -45,6 +47,9 @@ pub(crate) const BY_HAND: &str = "직접 시작";
 /// 끝맺지 않은 실행이 이만큼 쌓이면 더 시작하지 않는다.
 const OPEN_RUNS: usize = 5;
 const SHOWN: usize = 50;
+
+/// 미리 돌려 본 워크플로우, 그때 쓸 수 있던 모델의 수, 결과
+type Rehearsed = (Workflow, usize, Result<Rehearsal, String>);
 
 /// 우리말로 워크플로우를 만들거나 고치는 일. 테스트에서는 가짜로 바꾼다.
 pub type DraftTask = Arc<
@@ -108,6 +113,7 @@ impl Want {
 
 /// 켜진 일정을 바꾸면 이만큼(초) 지난 뒤부터 시작한다.
 const SETTLE: i64 = 60;
+const DROPPED: &str = "사람이 버림";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Item {
@@ -122,6 +128,8 @@ pub(crate) enum Spot {
     Name,
     Auto,
     Merge,
+    /// 이 워크플로우를 쓸 봇
+    Bots,
     Trigger(usize),
     /// 시작하는 때를 더할 자리
     Add,
@@ -136,6 +144,10 @@ pub(crate) enum Gone {
 }
 
 pub(crate) struct Flows {
+    rehearsed: RefCell<Option<Rehearsed>>,
+    /// 고른 워크플로우의 앞 버전. 새것부터
+    pub kept: Vec<Workflow>,
+    kept_of: Option<(String, u32)>,
     library: Option<Library>,
     stamp: Option<u64>,
     pub list: Vec<Workflow>,
@@ -148,7 +160,7 @@ pub(crate) struct Flows {
     port: Option<u16>,
     pub hook_error: Option<String>,
     deliver: Option<mpsc::UnboundedSender<Delivery>>,
-    queue: VecDeque<(Option<i64>, Fire)>,
+    pub(crate) queue: VecDeque<(Option<i64>, Fire)>,
     /// 모델 목록을 읽기 전에는 배치할 수 없다.
     pub ready: bool,
     draft: DraftTask,
@@ -198,6 +210,9 @@ impl Default for Flows {
             hook_error: None,
             deliver: None,
             queue: VecDeque::new(),
+            rehearsed: RefCell::default(),
+            kept: Vec::new(),
+            kept_of: None,
             ready: false,
             draft: Arc::new(workflow::draft),
             want: Want::Edit,
@@ -283,6 +298,11 @@ impl Flows {
     pub fn url(&self, id: &str) -> String {
         let port = self.server.as_ref().map_or(hook::PORT, Server::port);
         format!("http://127.0.0.1:{port}/hook/{id}")
+    }
+
+    pub fn name(&self, id: &str) -> String {
+        let flow = self.list.iter().find(|f| f.id == id);
+        flow.map_or_else(|| id.to_owned(), |f| f.name.clone())
     }
 
     pub(crate) fn library(&self) -> Result<&Library> {
@@ -445,7 +465,7 @@ impl Jihwi {
                 stale.push(flow.id.clone());
             }
             for trigger in flow.triggers.iter().filter(|_| flow.enabled) {
-                let Trigger::Schedule { cron, on: true } = trigger else {
+                let Trigger::Schedule { cron, on: true, .. } = trigger else {
                     continue;
                 };
                 let same =
@@ -574,7 +594,8 @@ impl Jihwi {
             input: hook::digest(&delivery),
             external: true,
             ..Fire::default()
-        });
+        })
+        .ok();
         self.start_flows(cx);
         cx.notify();
     }
@@ -585,28 +606,27 @@ impl Jihwi {
     }
 
     /// 시작하지 않기로 한 이유를 남기고 부른 쪽에도 알린다.
-    fn refuse(&mut self, fire: &Fire, reason: &str) {
+    fn refuse(&mut self, fire: &Fire, reason: &str) -> Result<()> {
         self.note_flow(&fire.workflow, reason);
         self.works.warning = Some(format!("{}: {reason}", fire.workflow).into());
         if let (Some(name), Some(library)) = (&fire.reply, &self.flows.library) {
             let state = serde_json::json!({"state": "refused", "reason": reason});
             library.reply(name, &state).ok();
         }
+        Err(anyhow::anyhow!("{}: {reason}", fire.workflow))
     }
 
-    fn enqueue(&mut self, fire: Fire) {
+    /// 시작할 차례를 기다리게 한다. 받지 않으면 이유를 남기고 돌려준다.
+    pub(crate) fn enqueue(&mut self, fire: Fire) -> Result<()> {
         let by_hand = fire.trigger == BY_HAND;
         let Some(flow) = self.flows.list.iter().find(|f| f.id == fire.workflow) else {
-            self.refuse(&fire, "없는 워크플로우");
-            return;
+            return self.refuse(&fire, "없는 워크플로우");
         };
         if !flow.enabled && !by_hand {
-            self.refuse(&fire, "꺼져 있어 시작하지 않음. 앱에서 켜야 함");
-            return;
+            return self.refuse(&fire, "꺼져 있어 시작하지 않음. 앱에서 켜야 함");
         }
         if fire.depth > MAX_DEPTH {
-            self.refuse(&fire, "워크플로우가 너무 깊이 이어져 시작하지 않음");
-            return;
+            return self.refuse(&fire, "워크플로우가 너무 깊이 이어져 시작하지 않음");
         }
         let limit = flow.per_day;
         if !by_hand && let Some(journal) = &self.runs.journal {
@@ -615,16 +635,16 @@ impl Jihwi {
             let queued = self.flows.queue.iter();
             let queued = queued.filter(|(_, f)| f.workflow == fire.workflow).count();
             if started as usize + queued >= limit as usize {
-                self.refuse(
+                return self.refuse(
                     &fire,
                     &format!("하루 상한 {limit}번을 다 써서 시작하지 않음"),
                 );
-                return;
             }
         }
         let journal = self.runs.journal.as_ref();
         let id = journal.and_then(|j| j.push_fire(&fire).ok());
         self.flows.queue.push_back((id, fire));
+        Ok(())
     }
 
     /// 1초마다 부른다. 바뀐 파일, 때가 된 일정, 스킬의 요청, 끝난 실행을 차례로 살핀다.
@@ -645,7 +665,7 @@ impl Jihwi {
                 self.works.warning = Some(Alert::failed(reason));
             }
             for fire in fires {
-                self.enqueue(fire);
+                self.enqueue(fire).ok();
             }
         }
         self.start_flows(cx);
@@ -686,20 +706,35 @@ impl Jihwi {
             }
         }
         self.flows.held.retain(|_, at| second - *at < SETTLE);
-        let mut due = Vec::new();
+        let (mut due, mut passed) = (Vec::new(), Vec::new());
         for flow in self.flows.list.iter().filter(|f| f.enabled) {
             for trigger in &flow.triggers {
-                let Trigger::Schedule { cron, on: true } = trigger else {
+                let Trigger::Schedule {
+                    cron,
+                    on: true,
+                    late: catch,
+                } = trigger
+                else {
                     continue;
                 };
                 let mark = format!("cron:{}:{cron}", flow.id);
                 if self.flows.held.contains_key(&mark) {
                     continue;
                 }
-                if let Some((_, late)) = self.due(&mark, cron, now) {
+                let Some((_, late)) = self.due(&mark, cron, now) else {
+                    continue;
+                };
+                if self.works.settings.hold {
+                    passed.push((flow.id.clone(), "멈춰 두어 이번 차례를 거름"));
+                } else if late && !catch {
+                    passed.push((flow.id.clone(), "앱이 꺼져 있던 동안의 차례를 거름"));
+                } else {
                     due.push((flow.id.clone(), late));
                 }
             }
+        }
+        for (id, why) in passed {
+            self.note_flow(&id, why);
         }
         for (id, late) in due {
             // 앞의 것이 아직 돌면 이번 차례는 거른다. 쌓아 두면 밀린 일이 한꺼번에 돈다.
@@ -717,7 +752,8 @@ impl Jihwi {
                 }
                 .into(),
                 ..Fire::default()
-            });
+            })
+            .ok();
         }
     }
 
@@ -736,11 +772,14 @@ impl Jihwi {
         self.runs_of(id).any(|r| r.active() || r.waits_for_room())
     }
 
-    fn start_flows(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_flows(&mut self, cx: &mut Context<Self>) {
         if self.runs.busy || !self.flows.ready {
             return;
         }
-        let free = |(_, fire): &(Option<i64>, Fire)| !self.flow_busy(&fire.workflow);
+        let hold = self.works.settings.hold;
+        let free = |(_, fire): &(Option<i64>, Fire)| {
+            !self.flow_busy(&fire.workflow) && (!hold || fire.pressed || fire.trigger == BY_HAND)
+        };
         let Some(at) = self.flows.queue.iter().position(free) else {
             return;
         };
@@ -751,9 +790,12 @@ impl Jihwi {
             journal.drop_fire(id).ok();
         }
         if let Err(e) = self.begin_flow(&fire, cx) {
-            self.refuse(&fire, &format!("{e:#}"));
+            self.refuse(&fire, &format!("{e:#}")).ok();
             let level = Alert::from_error(&e);
             self.works.warning = Some(level.reword(format!("{}: {e:#}", fire.workflow)));
+            if let Some(address) = &fire.back {
+                self.handler_failed(address, &format!("{e:#}"), cx);
+            }
         }
     }
 
@@ -878,6 +920,17 @@ impl Jihwi {
             self.tell_person(&run.id, title, "모두 끝남".into(), cx);
             self.follow_flow(run, true);
         }
+        let told = origin.told;
+        let how = match (run.done(), merged, run.changed()) {
+            (true, true, _) => "모두 끝나고 바꾼 것을 합침",
+            (true, _, false) => "바꾼 것 없이 모두 끝남",
+            _ => DROPPED,
+        };
+        // 실패를 이미 알린 실행을 치웠을 뿐이면 다시 부르지 않는다.
+        if !told || run.done() {
+            // 사람이 버렸는데 봇이 다시 시작하면 사람의 결정을 뒤집는다.
+            self.handled(run, how, how != DROPPED, cx);
+        }
         self.start_flows(cx);
     }
 
@@ -901,11 +954,11 @@ impl Jihwi {
                 ),
                 external: origin.external,
                 depth: origin.depth + 1,
-                reply: None,
+                ..Fire::default()
             })
             .collect();
         for fire in fires {
-            self.enqueue(fire);
+            self.enqueue(fire).ok();
         }
     }
 
@@ -928,6 +981,7 @@ impl Jihwi {
         for run in told {
             self.save_run(&run.id);
             self.follow_flow(&run, false);
+            self.handled(&run, "실패함", true, cx);
         }
         if self.runs.busy {
             return;
@@ -1012,9 +1066,24 @@ impl Jihwi {
             (Some(journal), Some(id)) => journal.flow_entries(&id, SHOWN).unwrap_or_default(),
             _ => Vec::new(),
         };
+        self.load_versions();
         let same = shown.and_then(|id| found.iter().position(|e| e.id == id));
         self.flows.entries = found;
         self.show_entry(same.unwrap_or(0));
+    }
+
+    fn load_versions(&mut self) {
+        let shown = self.flows.flow().map(|f| (f.id.clone(), f.version));
+        // 1초마다 부르므로 바뀐 때만 읽는다.
+        if shown == self.flows.kept_of {
+            return;
+        }
+        let id = shown.clone().map(|(id, _)| id);
+        self.flows.kept_of = shown;
+        let library = self.flows.library.as_ref();
+        self.flows.kept = id
+            .and_then(|id| Some(library?.versions(&id)))
+            .unwrap_or_default();
     }
 
     fn show_entry(&mut self, at: usize) {
@@ -1037,9 +1106,13 @@ impl Jihwi {
         let Some(flow) = self.flows.flow() else {
             return Vec::new();
         };
-        let mut spots = vec![Spot::Name, Spot::Auto, Spot::Merge];
+        let mut spots = vec![Spot::Name];
         spots.extend((0..flow.triggers.len()).map(Spot::Trigger));
-        spots.push(Spot::Add);
+        spots.extend([Spot::Add, Spot::Auto, Spot::Merge]);
+        // 봇에는 저장한 것만 이을 수 있다.
+        if self.flows.proposal.is_none() {
+            spots.push(Spot::Bots);
+        }
         spots.extend((0..flow.steps.len()).map(Spot::Node));
         spots
     }
@@ -1228,7 +1301,8 @@ impl Jihwi {
                     trigger: BY_HAND.into(),
                     input: text.into(),
                     ..Fire::default()
-                });
+                })
+                .ok();
                 self.show_newest();
                 if !self.flows.ready {
                     self.works.warning = Some(Alert::info("모델 목록을 읽는 중. 읽으면 바로 시작"));
@@ -1328,6 +1402,18 @@ impl Jihwi {
                     _ => self.change_flow(|f| f.triggers[i].flip()),
                 }
             }
+            Some(Spot::Bots) => {
+                let flow = self.flows.flow().map(|f| f.id.clone()).unwrap_or_default();
+                match &self.flows.bots[..] {
+                    [] => anyhow::bail!("봇이 없음. 봇 화면(⌘⇧B)에서 먼저 만드세요"),
+                    [bot] => {
+                        let bot = bot.id.clone();
+                        self.turn_handler(&bot, &flow, cx);
+                    }
+                    _ => anyhow::bail!("오른쪽에서 봇을 누르거나, 봇 화면(⌘⇧B)에서 고르세요"),
+                }
+                Ok(())
+            }
             Some(Spot::Name) => {
                 self.flows.want = Want::Name;
                 Ok(())
@@ -1345,6 +1431,30 @@ impl Jihwi {
         }
     }
 
+    /// 켜 두면 저절로 돌 수 있으므로 사람 없이 밖으로 내보내는 것은 켜지 못하게 한다.
+    /// 사람이 직접 시작하는 것과 전부터 그렇던 것은 막지 않는다.
+    fn may_run_alone(&self, flow: &Workflow, before: Option<&Workflow>) -> Result<()> {
+        let before = before.filter(|b| b.enabled);
+        if !flow.enabled || before.is_some_and(|b| b.steps == flow.steps) {
+            return Ok(());
+        }
+        if !flow.steps.iter().any(|s| sends_out(s).is_some()) {
+            return Ok(());
+        }
+        let made = self.rehearsed(flow);
+        let made = made.map_err(|e| anyhow::anyhow!("미리 돌려 보지 못해 켤 수 없음. {e}"))?;
+        let was = |b| self.rehearsed(b).is_ok_and(|r| r.unapproved.is_some());
+        if let Some((at, word)) = made.unapproved
+            && !before.is_some_and(was)
+        {
+            anyhow::bail!(
+                "`{}` 단계가 사람의 승인 없이 밖으로 내보냄(`{word}`). 앞에 사람 승인 단계를 두면 켤 수 있습니다",
+                flow.steps[at].title
+            );
+        }
+        Ok(())
+    }
+
     /// 버전은 저장한 것의 단계가 바뀔 때만 올린다.
     pub(crate) fn change_flow(&mut self, change: impl FnOnce(&mut Workflow)) -> Result<()> {
         if let Some(proposal) = &mut self.flows.proposal {
@@ -1358,11 +1468,58 @@ impl Jihwi {
         let before = flow.clone();
         change(&mut flow);
         flow.version += u32::from(flow.steps != before.steps);
+        self.may_run_alone(&flow, Some(&before))?;
         self.flows.library()?.save(&flow)?;
         self.flows.remember(before, flow);
         self.reload_flows();
+        self.load_versions();
         self.listen();
         Ok(())
+    }
+
+    /// 모델과 명령을 부르지 않고 미리 돌려 본 결과. 화면을 그릴 때마다 부르므로 한 번 본 것은 둔다.
+    pub(crate) fn rehearsed(&self, flow: &Workflow) -> Result<Rehearsal, String> {
+        let models = self.usable_models();
+        let mut kept = self.flows.rehearsed.borrow_mut();
+        if let Some((old, count, made)) = &*kept
+            && old == flow
+            && *count == models.len()
+        {
+            return made.clone();
+        }
+        let bots = self.flows.bots.iter();
+        let bots: Vec<_> = bots.map(|b| (b.clone(), String::new())).collect();
+        let fire = Fire {
+            workflow: flow.id.clone(),
+            ..Fire::default()
+        };
+        let made = flow
+            .plan(
+                &fire,
+                &bots,
+                &self.works.rules,
+                &models,
+                &self.budget_states(),
+            )
+            .and_then(|plan| rehearse(flow, &plan))
+            .map_err(|e| format!("{e:#}"));
+        *kept = Some((flow.clone(), models.len(), made.clone()));
+        made
+    }
+
+    /// 단계만 앞 버전으로 되돌린다. 되돌린 것도 새 버전이 된다.
+    pub(crate) fn restore_flow(&mut self, version: u32, cx: &mut Context<Self>) {
+        let old = self.flows.kept.iter().find(|f| f.version == version);
+        let Some(steps) = old.map(|f| f.steps.clone()) else {
+            return;
+        };
+        let restored = self.change_flow(|f| f.steps = steps);
+        self.works.warning = Some(match restored {
+            Ok(()) => Alert::info(format!("v{version}의 단계로 되돌림. ⌘Z로 취소할 수 있음")),
+            Err(e) => Alert::failed(format!("되돌리지 못함. {e:#}")),
+        });
+        self.load_entries();
+        cx.notify();
     }
 
     fn add_trigger(&mut self, words: &str) -> Result<()> {
@@ -1562,6 +1719,7 @@ impl Jihwi {
             "그사이 워크플로우가 바뀜. 제안을 버리고 다시 고쳐야 함"
         );
         made.flow.check()?;
+        self.may_run_alone(&made.flow, now)?;
         for bot in &made.bots {
             library.save_bot(bot)?;
         }
@@ -1738,8 +1896,11 @@ impl Jihwi {
             }
             Gone::Bot(id) => library.remove_bot(id),
         });
-        if let (Gone::Bot(id), Ok(())) = (gone, &removed) {
-            self.dismiss_bot(id);
+        match (gone, &removed) {
+            (Gone::Bot(id), Ok(())) => self.dismiss_bot(id),
+            // ID는 다시 쓰일 수 있다. 연결을 두면 새 워크플로우에 저절로 이어진다.
+            (Gone::Flow(id), Ok(())) => self.unlink_flow(id),
+            _ => {}
         }
         self.works.mode = self.asked_from();
         self.flows.spot = None;
@@ -1856,7 +2017,7 @@ impl Jihwi {
         }
         let now = Zoned::now();
         let times = flow.triggers.iter().filter_map(|t| match t {
-            Trigger::Schedule { cron, on: true } => Cron::parse(cron).ok()?.next(&now),
+            Trigger::Schedule { cron, on: true, .. } => Cron::parse(cron).ok()?.next(&now),
             _ => None,
         });
         times.min()

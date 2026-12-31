@@ -1210,3 +1210,57 @@ after = ["fix"]
     assert!(prompt.contains("2건"), "명령의 출력을 다음 단계가 본다");
     assert!(!run.clean(), "명령으로 확인하지 않은 변경은 사람이 합친다");
 }
+
+#[test]
+fn a_command_cut_by_a_restart_is_not_run_again_by_itself() {
+    let flow = Workflow::parse(
+        "ship",
+        r#"
+name = "배포"
+folder = "/"
+[[steps]]
+key = "out"
+title = "올리기"
+kind = "command"
+command = "git push"
+"#,
+    )
+    .unwrap();
+    let models = [Choice {
+        provider: Provider::Claude,
+        model: "sonnet".into(),
+        name: "sonnet".into(),
+        efforts: vec!["low".into()],
+    }];
+    let plan = flow.plan(
+        &Fire::default(),
+        &[],
+        &Rules::default(),
+        &models,
+        &HashMap::new(),
+    );
+    let mut run = Run::new("1".into(), plan.unwrap(), "/".into(), None);
+    let turn = match &run.start_ready(9, 0)[..] {
+        [Action::Prepare { turn, .. }] => *turn,
+        other => panic!("{other:?}"),
+    };
+    let ground = Ground {
+        cwd: "/".into(),
+        conflicts: Vec::new(),
+        start: None,
+    };
+    run.prepared(0, turn, Ok(ground));
+    assert_eq!(run.parts[0].phase, Phase::Checking);
+    let (kept, actions) = run.clone().recover(|_, _| true);
+    let mut stopped = run.restore();
+    stopped.resume();
+    let more = stopped.start_ready(9, 0);
+    for (run, actions) in [(kept, actions), (stopped, more)] {
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(
+            matches!(run.parts[0].phase, Phase::Doubtful(_)),
+            "{:?}",
+            run.parts[0].phase
+        );
+    }
+}

@@ -265,6 +265,7 @@ fn last_word(line: &Value) -> Option<Value> {
 
 fn command(request: &Request, prompt: &str, schema: &Value, folder: &Path) -> Result<Command> {
     let mut command = Command::new(request.provider.name());
+    crate::session::own_plan(&mut command);
     let schema = schema.to_string();
     match request.provider {
         Provider::Claude => {

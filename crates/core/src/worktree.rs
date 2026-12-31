@@ -435,6 +435,22 @@ pub fn create_session_worktree(
     }
 }
 
+/// 같은 저장소인지(워크트리 포함). 둘 다 git이 아니면 한쪽이 다른 쪽 안에 있는지
+pub fn same_project(a: &Path, b: &Path) -> bool {
+    let common = |dir: &Path| {
+        let dir = ask(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .ok()?;
+        PathBuf::from(dir).canonicalize().ok()
+    };
+    match (common(a), common(b)) {
+        (None, None) => a.starts_with(b) || b.starts_with(a),
+        (one, other) => one == other,
+    }
+}
+
 impl Repo {
     /// git 저장소가 아니거나 커밋이 없으면 None
     pub fn find(cwd: &Path) -> Option<Self> {

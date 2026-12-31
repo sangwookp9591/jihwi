@@ -17,6 +17,7 @@ use gpui::{
 };
 use jihwi_core::{
     budget::BudgetState,
+    errand,
     ledger::{self, HandoffRecord, LedgerSummary, Packet, WorkEvent},
     metrics::effective_session_limit,
     model::{Certainty, Fact, LinkKind},
@@ -30,10 +31,11 @@ use jihwi_core::{
 use crate::{
     alert::Alert,
     command::{
-        Approve, Delete, Deny, Dismiss, Inbox, Interrupt, MoveRight, NextAttention, Open, PlanWork,
-        Verify,
+        Approve, Delete, Deny, Dismiss, Flows as OpenFlows, Inbox, Interrupt, MoveRight,
+        NextAttention, Open, PlanWork, Verify,
     },
-    flows::by_agent,
+    desk::Leaf,
+    flows::{Item, by_agent},
     plan::{turn_effort, turn_model},
     progress::short_model,
     theme::{Theme, color},
@@ -381,6 +383,21 @@ enum Need {
     Failed,
 }
 
+/// 사람을 기다리는 것 하나
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// 승인을 기다리는 세션
+    Ask(String),
+    /// 멈췄거나 실패한 작업의 단계
+    Step(String, usize),
+    /// 끝났지만 아직 합치지 않은 작업
+    Merge(String),
+    /// 봇이 끝내지 못한 일
+    Errand(String),
+    /// 밖에서 온 워크플로우 제안
+    Offer(String),
+}
+
 impl Need {
     fn ink(self, calm: u32, theme: Theme) -> u32 {
         match self {
@@ -627,9 +644,11 @@ impl Jihwi {
             this.update(cx, |this, cx| {
                 this.runs.busy = false;
                 if repo.is_none() && this.works_in(&root) {
-                    this.works.warning = Some(
-                        "git 저장소가 아닌 폴더에서 다른 작업이 돌고 있어 시작하지 않음".into(),
-                    );
+                    let why = "git 저장소가 아닌 폴더에서 다른 작업이 돌고 있어 시작하지 않음";
+                    this.works.warning = Some(why.into());
+                    if let Some(address) = make(id, None).origin.and_then(|o| o.back) {
+                        this.handler_failed(&address, why, cx);
+                    }
                     cx.notify();
                     return;
                 }
@@ -1595,8 +1614,8 @@ impl Jihwi {
             hint("↑↓", "고르기", None),
             hint("↩", "열기", Some((|| Box::new(Open)) as ActionOf)),
         ];
-        if self.has_asks() {
-            hints.push(hint("⌘I", "승인 요청", Some(|| Box::new(Inbox))));
+        if !self.waits().is_empty() {
+            hints.push(hint("⌘I", "확인할 것", Some(|| Box::new(Inbox))));
         }
         hints.push(hint("esc", "닫기", Some(|| Box::new(Dismiss))));
         hints
@@ -1664,8 +1683,8 @@ impl Jihwi {
         if self.can_halt() {
             hints.push(hint("⌘.", "이 작업 멈추기", Some(|| Box::new(Interrupt))));
         }
-        if self.has_asks() {
-            hints.push(hint("⌘I", "승인 요청", Some(|| Box::new(Inbox))));
+        if !self.waits().is_empty() {
+            hints.push(hint("⌘I", "확인할 것", Some(|| Box::new(Inbox))));
         }
         hints.push(hint("⌘⌫", "작업 버리기", Some(|| Box::new(Delete))));
         hints.push(hint("esc", "닫기", Some(|| Box::new(Dismiss))));
@@ -1981,145 +2000,85 @@ impl Jihwi {
         )
     }
 
-    pub(crate) fn has_asks(&self) -> bool {
-        self.works.asking().next().is_some()
-    }
-
     pub(crate) fn can_open_inbox(&self) -> bool {
-        self.has_asks()
-            && matches!(self.works.mode, Mode::Browse | Mode::Run | Mode::Runs)
-            && !self.runs.editing_check()
+        !self.asking() && !self.runs.editing_check()
     }
 
-    pub(crate) fn open_inbox(&mut self, _: &Inbox, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_open_inbox() {
-            self.works.mode = Mode::Inbox;
-            self.clear_input(window, cx);
-            self.step_inbox(0);
-            cx.notify();
-        }
-    }
-
-    /// 요청이 있는 세션 사이를 옮겨 다닌다. 고른 세션의 요청이 끝났으면 다음 것을 고른다.
-    pub(crate) fn step_inbox(&mut self, by: isize) {
-        let waiting: Vec<String> = self.works.asking().map(|r| r.address.clone()).collect();
-        if waiting.is_empty() {
-            if matches!(self.works.mode, Mode::Inbox) {
-                self.works.mode = Mode::Browse;
+    /// 사람이 정하거나 볼 것을 급한 순서로
+    pub(crate) fn waits(&self) -> Vec<Wait> {
+        let nodes = self.layout.nodes.iter().map(|n| &n.node.address);
+        let asks = |a: &&String| self.record(a).is_some_and(|r| !r.asks.is_empty());
+        let mut waits: Vec<Wait> = nodes.filter(asks).cloned().map(Wait::Ask).collect();
+        for run in self.all_runs() {
+            let held = |p: &Phase| matches!(p, Phase::Doubtful(_) | Phase::Failed(_));
+            if let Some(part) = run.parts.iter().position(|p| held(&p.phase)) {
+                waits.push(Wait::Step(run.id.clone(), part));
+            } else if run.done() {
+                waits.push(Wait::Merge(run.id.clone()));
             }
+        }
+        let stuck = self.errands.list.iter();
+        let stuck = stuck.filter(|e| e.status == errand::Status::Person);
+        for wait in stuck.map(|e| Wait::Errand(e.bot.clone())) {
+            if !waits.contains(&wait) {
+                waits.push(wait);
+            }
+        }
+        let offers = self.flows.offers.iter();
+        waits.extend(offers.map(|(name, _)| Wait::Offer(name.clone())));
+        waits
+    }
+
+    /// 누를 때마다 다음 것을 연다. 답을 하는 화면은 저마다 하나뿐이다.
+    pub(crate) fn open_inbox(&mut self, _: &Inbox, window: &mut Window, cx: &mut Context<Self>) {
+        // 확인 창과 적던 완료 명령을 닫지 않는다.
+        if !self.can_open_inbox() {
             return;
         }
-        let at = waiting
-            .iter()
-            .position(|a| Some(a) == self.selected.as_ref());
-        let next = at.map_or(0, |at| at.saturating_add_signed(by).min(waiting.len() - 1));
-        self.selected = Some(waiting[next].clone());
+        let waits = self.waits();
+        let last = waits.iter().position(|w| Some(w) == self.waited.as_ref());
+        // 다른 곳에서 답해 없어졌으면 처음부터 본다.
+        let next = last.map_or(0, |at| (at + 1) % waits.len());
+        let Some(next) = waits.into_iter().nth(next) else {
+            self.works.warning = Some(Alert::info("확인할 것이 없음"));
+            cx.notify();
+            return;
+        };
+        // 열린 메뉴를 두면 고르던 것이 다른 세션에 적용된다.
+        self.menu = None;
+        if (!self.browsing() || self.palette.is_some()) && !self.go_home(window, cx) {
+            return;
+        }
+        self.waited = Some(next.clone());
+        match next {
+            Wait::Ask(address) => {
+                let mut nodes = self.layout.nodes.iter();
+                if let Some(at) = nodes.position(|n| n.node.address == address) {
+                    self.select(at, window, cx);
+                    if self.detail != Detail::Open {
+                        self.clear_input(window, cx);
+                        self.open(&Open, window, cx);
+                    }
+                }
+            }
+            Wait::Step(id, part) => self.open_run_at(&id, part + 1, window, cx),
+            Wait::Merge(id) => self.open_run_at(&id, 0, window, cx),
+            Wait::Errand(bot) => self.open_bot_page(&bot, Leaf::Errands, window, cx),
+            Wait::Offer(name) => {
+                self.open_flows(&OpenFlows, window, cx);
+                self.flows.select(
+                    |flows, item| matches!(item, Item::Offer(at) if flows.offers[at].0 == name),
+                );
+            }
+        }
+        cx.notify();
     }
 
-    pub(crate) fn render_inbox(
-        &self,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        if !matches!(self.works.mode, Mode::Inbox) {
-            return None;
-        }
-        let mut rows = Vec::new();
-        for (at, record) in self.works.asking().enumerate() {
-            let Some(ask) = record.asks.front() else {
-                continue;
-            };
-            let selected = self.selected.as_ref() == Some(&record.address);
-            let address = record.address.clone();
-            let more = record.asks.len() - 1;
-            rows.push(
-                div()
-                    .id(("ask-row", at))
-                    .role(Role::ListBoxOption)
-                    .flex_none()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(5.0))
-                    .when(selected, |el| el.bg(color(theme.selection)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.selected.as_ref() != Some(&address) {
-                            // 한 요청에 적은 확인어가 다른 요청에 쓰이지 않게 한다.
-                            this.clear_input(window, cx);
-                        }
-                        this.selected = Some(address.clone());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.0))
-                            .line_height(px(20.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(record.spec.label()),
-                            )
-                            .when(more > 0, |el| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(color(theme.muted))
-                                        .child(format!("뒤에 {more}개")),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(color(theme.attention))
-                                    .child(ask.title.clone()),
-                            ),
-                    )
-                    // 허용할 것은 고른 요청 하나이므로 그 내용은 줄이지 않는다.
-                    .child(
-                        div()
-                            .id(("ask-text", at))
-                            .font_family("Menlo")
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(color(theme.muted))
-                            .map(|el| {
-                                if selected {
-                                    el.max_h(px(240.0))
-                                        .overflow_y_scroll()
-                                        .text_color(color(theme.text))
-                                        .child(ask.detail.clone())
-                                } else {
-                                    el.truncate().child(ask.detail.replace('\n', " "))
-                                }
-                            }),
-                    )
-                    .when(selected && self.field_in_ask(), |el| {
-                        el.child(self.render_answer(theme).pb(px(6.0)))
-                    }),
-            );
-        }
-        Some(
-            side_panel("inbox", "승인 요청")
-                .role(Role::ListBox)
-                .child(
-                    row(theme, false)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(format!("승인을 기다리는 세션 {}개", rows.len())),
-                )
-                .child(
-                    div()
-                        .id("inbox-rows")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.side_scroll)
-                        .flex()
-                        .flex_col()
-                        .children(rows),
-                ),
-        )
+    fn open_run_at(&mut self, id: &str, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.detail = Detail::Closed;
+        self.runs.look_at(id, row);
+        self.works.mode = Mode::Run;
+        self.clear_input(window, cx);
     }
 }
 

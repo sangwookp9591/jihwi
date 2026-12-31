@@ -12,8 +12,8 @@ use std::{
 use gpui::{AppContext, HeadlessAppContext, WindowHandle, px, size};
 use jihwi_app::{
     command::{
-        self, CleanUp, Delete, Dismiss, Inbox, MoveDown, MoveRight, MoveUp, NewWork, Open,
-        OpenSettings, PlanWork, Proofs, ShowCommands, Verify,
+        self, CleanUp, Delete, Dismiss, MoveDown, MoveRight, MoveUp, NewWork, Open, OpenSettings,
+        PlanWork, Proofs, ShowCommands, Verify,
     },
     icons,
     theme::{DARK, LIGHT, Theme},
@@ -246,7 +246,11 @@ fn works(
     };
     press(cx, Box::new(OpenSettings))?;
     shot(cx, "settings")?;
-    for (down, file) in [(14, "settings-worktree"), (2, "settings-keep")] {
+    for (down, file) in [
+        (14, "settings-plans"),
+        (1, "settings-worktree"),
+        (2, "settings-keep"),
+    ] {
         for _ in 0..down {
             press(cx, Box::new(command::MoveDown))?;
         }
@@ -317,9 +321,6 @@ fn works(
         }));
     }
     cx.run_until_parked();
-    press(cx, Box::new(Inbox))?;
-    shot(cx, "inbox")?;
-    press(cx, Box::new(Dismiss))?;
     shot(cx, "run-graph")?;
     press(cx, Box::new(PlanWork))?;
     press(cx, Box::new(Delete))?;
@@ -668,6 +669,11 @@ fn flows(
     for bot in &made.bots {
         library.save_bot(bot)?;
     }
+    // 앞 버전이 하나 남게 한다.
+    let mut first = made.flow.clone();
+    first.steps[0].task += " 결과만 적어";
+    library.save(&first)?;
+    made.flow.version += 1;
     library.save(&made.flow)?;
     library.set_secret(&made.flow.id, "preview".into())?;
     let mut links = made.flow.clone();
@@ -755,8 +761,8 @@ fn flows(
         "bots-group",
     )?;
     crew(&[back], "bots")?;
-    crew(&[next; 9], "bots-last")?;
-    crew(&[up; 14], "bots-top")?;
+    crew(&[next; 10], "bots-last")?;
+    crew(&[up; 15], "bots-top")?;
     crew(&[go], "bots-errands")?;
     crew(&[back, next, go], "bots-memory")?;
     crew(&[back, next, next, go], "bots-edit")?;
@@ -826,10 +832,11 @@ fn flows(
     )?;
     shot(&[esc, esc], "flows")?;
     let up: fn() -> Box<dyn gpui::Action> = || Box::new(MoveUp);
-    shot(&[right, up], "flow-add")?;
+    shot(&[right, up], "flow-bots")?;
+    shot(&[up, up], "flow-auto")?;
+    shot(&[up], "flow-add")?;
     shot(&[up], "flow-when")?;
     shot(&[up], "flow-hook")?;
-    shot(&[up, up], "flow-auto")?;
     shot(&[up, || Box::new(Open)], "flow-name")?;
     shot(&[esc, esc], "flows")?;
     let tab: fn() -> Box<dyn gpui::Action> = || Box::new(command::NextAttention);

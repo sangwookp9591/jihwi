@@ -6,7 +6,8 @@ use std::{
 };
 
 use jihwi_core::worktree::{
-    Repo, Swept, changes, create_session_worktree, fetch, latest, list_branches, sweep,
+    Repo, Swept, changes, create_session_worktree, fetch, latest, list_branches, same_project,
+    sweep,
 };
 
 struct TempDir(PathBuf);
@@ -295,4 +296,18 @@ fn changes_cover_commits_edits_and_new_files_without_touching_the_index() {
     assert!(!changes(&a, None).unwrap().contains("b/committed"));
     assert_eq!(said(&a, &["status", "--porcelain"]), before);
     assert!(changes(&temp.0, None).is_err());
+}
+
+#[test]
+fn a_repository_inside_another_is_a_different_project() {
+    let outer = TempDir::new("same-outer");
+    init_repo(&outer.0);
+    let (sub, inner) = (outer.0.join("src"), outer.0.join("vendor"));
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&inner).unwrap();
+    init_repo(&inner);
+    assert!(same_project(&outer.0, &sub));
+    assert!(!same_project(&outer.0, &inner));
+    let plain = TempDir::new("same-plain");
+    assert!(!same_project(&outer.0, &plain.0));
 }

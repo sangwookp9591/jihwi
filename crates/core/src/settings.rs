@@ -60,6 +60,10 @@ pub struct Settings {
     pub awake: bool,
     /// 하던 중에 끊긴 세션을 다시 켤 때 저절로 이을지
     pub go_on: bool,
+    /// 환경 변수의 API 키로 부르는 것을 허락할지. 쓴 만큼 돈을 낸다.
+    pub paid: bool,
+    /// 일정, 웹훅, 봇이 저절로 시작하는 일을 모두 멈춰 둘지
+    pub hold: bool,
     /// 새 작업이 끝나면 할 리뷰
     pub review: Option<Reviewer>,
     /// 세션마다 정한 리뷰. 앱을 꺼도 남는다.
@@ -97,6 +101,8 @@ impl Default for Settings {
             fresh: false,
             awake: false,
             go_on: false,
+            paid: false,
+            hold: false,
             review: None,
             reviews: BTreeMap::new(),
             qas: BTreeMap::new(),

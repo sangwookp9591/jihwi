@@ -288,7 +288,8 @@ impl Rules {
         let active = |p: Provider| resources.active_by_provider.get(&p).copied().unwrap_or(0);
         let cost = |p: Provider| match state(p) {
             BudgetState::Low => 2,
-            BudgetState::Normal if place.light => 1,
+            // 읽지 못한 사용량을 넉넉하다고 치면 바닥난 구독에 일이 몰릴 수 있다.
+            BudgetState::Normal | BudgetState::Unknown if place.light => 1,
             _ => 0,
         };
         let load_penalty = |p: Provider| {

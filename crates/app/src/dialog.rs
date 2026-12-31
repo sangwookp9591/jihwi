@@ -126,7 +126,7 @@ impl Jihwi {
 
     /// 승인 카드 안에 입력칸이 있는지
     pub(crate) fn field_in_ask(&self) -> bool {
-        matches!(self.purpose(), Purpose::Answer | Purpose::Inbox) && self.selected_ask().is_some()
+        self.purpose() == Purpose::Answer && self.selected_ask().is_some()
     }
 
     /// 입력칸이 제자리가 아닌 창 안에 있는지. 한 화면에 한 번만 그려야 한다.

@@ -44,6 +44,8 @@ pub(crate) enum Page {
     Worker,
     /// 봇 화면에서 고르는 맡길 세션과 폴더
     Group,
+    /// 봇이 문제를 처리할 워크플로우
+    Handle,
     /// 봇이 정해 둔 일을 할 폴더
     Place,
     Give,
@@ -53,7 +55,7 @@ pub(crate) enum Page {
 
 impl Page {
     fn in_crew(self) -> bool {
-        matches!(self, Self::Group | Self::Place)
+        matches!(self, Self::Group | Self::Handle | Self::Place)
     }
 
     fn title(self) -> &'static str {
@@ -67,6 +69,7 @@ impl Page {
             Page::Keeper => "맡을 봇",
             Page::Worker => "일할 봇",
             Page::Group => "맡길 세션",
+            Page::Handle => "문제가 생기면 쓸 워크플로우",
             Page::Place => "일할 폴더",
             Page::Give => "끝나면 결과 넘기기",
             Page::Split => "여러 에이전트에 나누기",
@@ -101,6 +104,7 @@ enum Do {
     Keeper(Option<String>),
     KeepFolder(String, String),
     KeepSession(String, String),
+    Handle(String, String),
     Worker(Option<String>),
     Bots,
     Place(String),
@@ -132,6 +136,7 @@ impl Do {
                 | Do::QaGrant(_)
                 | Do::KeepFolder(..)
                 | Do::KeepSession(..)
+                | Do::Handle(..)
         )
     }
 }
@@ -290,6 +295,7 @@ impl Jihwi {
             Page::Keeper => self.keeper_items(),
             Page::Worker => self.worker_items(),
             Page::Group => self.group_items(),
+            Page::Handle => self.handle_items(),
             Page::Place => self.place_items(),
             Page::Give => {
                 let mine = work.map(|w| w.key);
@@ -653,6 +659,31 @@ impl Jihwi {
         folders.into_iter().map(item).chain([find]).collect()
     }
 
+    fn handle_items(&self) -> Vec<Item> {
+        let bot = self.crew_bot().and_then(|id| self.worker(&id));
+        let Some(bot) = bot else {
+            return Vec::new();
+        };
+        let flows = self.flows.list.iter().map(|flow| {
+            let folder = flow
+                .folder
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let value = match flow.enabled {
+                true => folder.into_owned(),
+                false => format!("{folder} · 꺼짐"),
+            };
+            Item::new(
+                flow.name.clone(),
+                Do::Handle(bot.id.clone(), flow.id.clone()),
+            )
+            .value(value)
+            .on(bot.workflows.contains(&flow.id))
+        });
+        flows.collect()
+    }
+
     fn group_items(&self) -> Vec<Item> {
         let Some(bot) = self.crew_bot() else {
             return Vec::new();
@@ -791,6 +822,7 @@ impl Jihwi {
                 let bot = (!has).then_some(bot);
                 self.set_keeper(&[address], bot.as_deref(), cx);
             }
+            Do::Handle(bot, flow) => self.turn_handler(&bot, &flow, cx),
             Do::Worker(bot) => self.hire(bot),
             Do::Place(folder) => self.set_place(folder.into(), cx),
             Do::FindPlace => self.find_place(cx),
@@ -964,6 +996,9 @@ impl Jihwi {
             ),
             Page::Keeper | Page::Group => Some(
                 "세션이 답을 마칠 때마다 봇이 읽고 다음 일을 정합니다. 승인 요청에는 봇이 답하지 않습니다.",
+            ),
+            Page::Handle => Some(
+                "맡은 세션에서 문제를 찾으면 봇이 알맞은 것을 골라 시작합니다. 끝나면 결과를 보고 다음 일을 정합니다.",
             ),
             Page::Split => Some("이 폴더에서 새 작업을 엽니다. 지금 세션은 그대로 둡니다."),
             Page::Grant => Some("일하는 중에도 바꿀 수 있습니다."),

@@ -155,16 +155,18 @@ fn part(name: &'static str, theme: Theme, body: impl IntoElement) -> AnyElement 
 
 /// 이름과 설명이 있는 고를 것. 고른 것은 테두리로 보인다.
 fn choice(
-    name: &'static str,
-    about: &'static str,
+    name: impl Into<SharedString>,
+    about: &str,
     on: bool,
     theme: Theme,
     cx: &Context<Jihwi>,
     act: impl Fn(&mut Jihwi, &mut Window, &mut Context<Jihwi>) + 'static,
 ) -> AnyElement {
+    let name = name.into();
+    let selector = format!("tune-{name}");
     div()
-        .id(name)
-        .debug_selector(move || format!("tune-{name}"))
+        .id(name.clone())
+        .debug_selector(move || selector)
         .role(Role::Button)
         .aria_label(SharedString::from(format!("{name}. {about}")))
         .aria_selected(on)
@@ -387,10 +389,12 @@ impl Jihwi {
             Start::Clock => Some(Trigger::Schedule {
                 cron: Often::default().cron(),
                 on: true,
+                late: true,
             }),
             Start::Gap => Some(Trigger::Schedule {
                 cron: Often::Every(30).cron(),
                 on: true,
+                late: true,
             }),
             Start::Hook => match flow.webhook() {
                 Some(_) => {
@@ -512,6 +516,23 @@ impl Jihwi {
                 })
             })
             .collect(),
+            Some(Spot::Bots) => {
+                let id = flow.id.clone();
+                let bots = self.flows.bots.iter();
+                bots.map(|bot| {
+                    let on = bot.workflows.contains(&id);
+                    let about = match self.works.settings.groups.get(&bot.id) {
+                        Some(group) if !group.is_empty() => self.group_text(group),
+                        _ => "아직 맡은 세션이 없음. 봇 화면에서 고르세요.".into(),
+                    };
+                    let (bot, id) = (bot.id.clone(), id.clone());
+                    let name = self.bot_name(&bot);
+                    choice(name, &about, on, theme, cx, move |t, _, cx| {
+                        t.turn_handler(&bot, &id, cx)
+                    })
+                })
+                .collect()
+            }
             Some(Spot::Add) => STARTS
                 .into_iter()
                 .map(|(start, name, about)| {
@@ -520,6 +541,7 @@ impl Jihwi {
                     })
                 })
                 .collect(),
+            None if !flow.steps.is_empty() => self.render_ahead(flow, theme, cx),
             Some(Spot::Trigger(at)) => self.render_trigger(&flow.triggers[at], theme, cx),
             Some(Spot::Node(_)) => vec![
                 row()
@@ -535,6 +557,78 @@ impl Jihwi {
         }
     }
 
+    /// 켜기 전에 볼 것. 어느 길로 가는지와 고칠 만한 곳, 앞 버전
+    fn render_ahead(&self, flow: &Workflow, theme: Theme, cx: &Context<Self>) -> Vec<AnyElement> {
+        const SHOWN: usize = 6;
+        let line = |text: String, ink: u32| {
+            div()
+                .pt(px(6.0))
+                .line_height(px(19.0))
+                .text_color(color(ink))
+                .child(rich(&text, theme))
+                .into_any_element()
+        };
+        let mut rows = Vec::new();
+        match self.rehearsed(flow) {
+            Err(e) => rows.push(line(e, theme.danger)),
+            Ok(made) => {
+                let title = |at: usize| flow.steps[at].title.clone();
+                for (at, note) in &made.notes {
+                    rows.push(line(format!("{}: {note}", title(*at)), theme.attention));
+                }
+                for path in made.paths.iter().take(SHOWN) {
+                    let picks = path.picks.iter();
+                    let picks: Vec<_> = picks
+                        .map(|(at, pick)| format!("{} → {pick}", title(*at)))
+                        .collect();
+                    let name = match picks.is_empty() {
+                        true => "처음부터 끝까지".to_owned(),
+                        false => picks.join(", "),
+                    };
+                    let waits = match path.waits {
+                        0 => String::new(),
+                        n => format!(", 사람 승인 {n}번"),
+                    };
+                    let (steps, calls) = (path.steps.len(), path.calls);
+                    let sum = format!("{steps}단계, 모델 {calls}번{waits}");
+                    let cell = div()
+                        .pt(px(8.0))
+                        .child(div().line_height(px(19.0)).child(name))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(color(theme.muted))
+                                .child(sum),
+                        );
+                    rows.push(cell.into_any_element());
+                }
+                if made.cut || made.paths.len() > SHOWN {
+                    let more = "갈림길이 많아 일부만 보입니다.".to_owned();
+                    rows.push(line(more, theme.muted));
+                }
+            }
+        }
+        let rows = div()
+            .id("flow-ahead")
+            .debug_selector(|| "flow-ahead".into())
+            .children(rows);
+        let mut all = vec![part("미리 돌려 보기", theme, rows.into_any_element())];
+        let old = self.flows.kept.iter().take(SHOWN).map(|old| {
+            let version = old.version;
+            let name = format!("v{version} · {}단계", old.steps.len());
+            chip(&name, false, theme, cx, move |t, window, cx| {
+                if t.keep_flow_field(window, cx) {
+                    t.restore_flow(version, cx);
+                }
+            })
+        });
+        let old: Vec<_> = old.collect();
+        if !old.is_empty() && self.flows.proposal.is_none() {
+            all.push(part("앞 버전으로 되돌리기", theme, chips("versions", old)));
+        }
+        all
+    }
+
     fn render_trigger(
         &self,
         trigger: &Trigger,
@@ -542,7 +636,22 @@ impl Jihwi {
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let mut rows = match trigger {
-            Trigger::Schedule { cron, .. } => self.render_often(cron, theme, cx),
+            Trigger::Schedule { cron, late, .. } => {
+                let mut rows = self.render_often(cron, theme, cx);
+                let kinds = [(true, "켜면 한 번 하기"), (false, "거르기")];
+                let kinds = kinds.into_iter().map(|(to, name)| {
+                    chip(name, *late == to, theme, cx, move |t, _, cx| {
+                        t.tune_trigger(cx, |now| {
+                            if let Trigger::Schedule { late, .. } = now {
+                                *late = to;
+                            }
+                        })
+                    })
+                });
+                let kinds = chips("late", kinds.collect());
+                rows.push(part("앱이 꺼져 있어 놓친 때", theme, kinds));
+                rows
+            }
             Trigger::After {
                 workflow, ending, ..
             } => {

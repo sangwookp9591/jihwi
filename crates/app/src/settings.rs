@@ -12,7 +12,7 @@ use jihwi_core::{
     model::Fact,
     review::Reviewer,
     routing::{Need, ResourceContext, Route, Rules},
-    session::{Choice, Grant, Provider},
+    session::{Choice, Grant, Provider, allow_paid},
     settings::{Settings, WhenFull},
     worktree,
 };
@@ -49,8 +49,10 @@ enum Item {
     Wide,
     Sessions,
     Provider(Provider),
+    Paid,
     Fresh,
     Sweep,
+    Hold,
     Awake,
     GoOn,
     Hidden,
@@ -72,7 +74,7 @@ impl Item {
     }
 }
 
-const ITEMS: [Item; 19] = [
+const ITEMS: [Item; 21] = [
     Item::Model,
     Item::Effort,
     Item::Spare,
@@ -87,8 +89,10 @@ const ITEMS: [Item; 19] = [
     Item::Provider(Provider::Claude),
     Item::Provider(Provider::Codex),
     Item::Provider(Provider::Agy),
+    Item::Paid,
     Item::Fresh,
     Item::Sweep,
+    Item::Hold,
     Item::Awake,
     Item::GoOn,
     Item::Hidden,
@@ -143,9 +147,9 @@ static PARTS: [Part; 7] = [
     Part {
         group: "앱",
         name: "계속 실행",
-        about: "자리를 비웠거나 앱을 다시 켤 때 일이 멈추지 않게 합니다.",
+        about: "자리를 비운 동안 저절로 하는 일과 앱을 다시 켤 때를 정합니다.",
         icon: Icon::Clock,
-        first: Item::Awake,
+        first: Item::Hold,
     },
     Part {
         group: "앱",
@@ -192,7 +196,10 @@ impl Jihwi {
     /// 저장된 설정을 읽고, 바꿀 때마다 같은 파일에 쓴다.
     pub fn load_settings(&mut self, path: PathBuf) {
         match Settings::load(&path) {
-            Ok(settings) => self.works.settings = settings,
+            Ok(settings) => {
+                allow_paid(settings.paid);
+                self.works.settings = settings;
+            }
             Err(e) => {
                 self.settings_unread = true;
                 self.works.warning = Some(Alert::failed(format!("{e:#}. 기본값을 씁니다")));
@@ -555,6 +562,8 @@ impl Jihwi {
             }
             Item::Fresh => settings.fresh = !settings.fresh,
             Item::Awake => settings.awake = !settings.awake,
+            Item::Hold => settings.hold = !settings.hold,
+            Item::Paid => settings.paid = !settings.paid,
             Item::GoOn => settings.go_on = !settings.go_on,
             Item::Sweep => return,
         }
@@ -574,6 +583,7 @@ impl Jihwi {
         if let Err(e) = self.save_settings(&settings) {
             self.works.warning = Some(Alert::failed(format!("{e:#}")));
         }
+        allow_paid(settings.paid);
         self.works.settings = settings;
     }
 
@@ -723,6 +733,22 @@ impl Jihwi {
                     .into(),
                 ),
                 Item::Sweep => ("다 쓴 워크트리 지우기".into(), "정리".into()),
+                Item::Paid => (
+                    "API 키로 과금하기".into(),
+                    match settings.paid {
+                        true => "환경 변수에 키가 있으면 쓴 만큼 돈을 냄",
+                        false => "환경 변수에 키가 있어도 구독으로만 부름",
+                    }
+                    .into(),
+                ),
+                Item::Hold => (
+                    "저절로 시작하는 일 멈춰 두기".into(),
+                    match settings.hold {
+                        true => "일정, 웹훅, 봇이 새로 시작하지 않음",
+                        false => "정한 대로 시작함",
+                    }
+                    .into(),
+                ),
                 Item::Awake => (
                     "일하는 동안 잠들지 않기".into(),
                     match settings.awake {
@@ -748,6 +774,8 @@ impl Jihwi {
                 Item::Review => Some(settings.review.is_some()),
                 Item::Fresh => Some(settings.fresh),
                 Item::Awake => Some(settings.awake),
+                Item::Hold => Some(settings.hold),
+                Item::Paid => Some(settings.paid),
                 Item::GoOn => Some(settings.go_on),
                 _ => None,
             };
@@ -1043,6 +1071,12 @@ fn note_of(item: Item) -> &'static str {
         }
         Item::Sweep => {
             "합쳤거나 올린 것만 지웁니다. 변경이나 합치지 않은 커밋이 있거나 세션이 쓰는 것은 남깁니다. git이 무시하는 파일은 함께 지워집니다."
+        }
+        Item::Paid => {
+            "켜면 ANTHROPIC_API_KEY, CODEX_API_KEY 같은 환경 변수를 CLI에 물려줍니다. 끄면 세션 안에서도 이 값을 쓸 수 없습니다. 새로 띄우는 세션부터 씁니다."
+        }
+        Item::Hold => {
+            "도는 세션과 실행은 그대로 끝까지 합니다. 직접 시작하는 것은 됩니다. 온 웹훅과 스킬 요청은 기다렸다가 풀면 시작하고, 지난 일정은 거릅니다."
         }
         Item::Awake => {
             "화면은 꺼질 수 있습니다. 답을 기다리는 세션은 세지 않으며, 앱을 끄거나 덮개를 닫으면 잠들 수 있습니다."

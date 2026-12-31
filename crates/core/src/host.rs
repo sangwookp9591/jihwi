@@ -143,6 +143,7 @@ impl Hosts {
         write(&self.folder.join(format!("{id}.json")), spec)?;
         let mut command = Command::new(self.copy()?);
         command.arg("host").arg(&self.folder).arg(&id);
+        crate::session::own_plan(&mut command);
         if let Some(path) = &self.path {
             command.env("PATH", path);
         }

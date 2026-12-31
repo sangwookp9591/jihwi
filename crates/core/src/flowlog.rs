@@ -53,6 +53,14 @@ pub struct Entry {
     pub attention: bool,
 }
 
+impl Entry {
+    pub fn failed(&self) -> bool {
+        self.state.ends_with(FAILED)
+    }
+}
+
+const FAILED: &str = " 실패";
+
 /// 기록에 남길 한 줄 상태와 사람이 볼 것이 있는지
 pub fn outcome(run: &Run) -> (String, bool) {
     let find = |fits: fn(&Phase) -> bool| {
@@ -60,7 +68,7 @@ pub fn outcome(run: &Run) -> (String, bool) {
         parts.find(|(p, _)| fits(&p.phase)).map(|(_, s)| &s.title)
     };
     if let Some(title) = find(|p| matches!(p, Phase::Failed(_))) {
-        (format!("{title} 실패"), true)
+        (format!("{title}{FAILED}"), true)
     } else if let Some(title) = find(|p| matches!(p, Phase::Doubtful(_))) {
         (format!("{title}: 사람을 기다림"), true)
     } else if run.done() {

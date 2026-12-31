@@ -3,11 +3,12 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, Context, FontWeight, Pixels, Role, SharedString, Window, canvas, div, point,
+    AnyElement, App, Context, FontWeight, Role, SharedString, Window, canvas, div, point,
     prelude::*, px,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use jihwi_core::{
+    edit::Field,
     metrics::format_duration,
     plan::Kind,
     run::{Auto, MAX_ATTEMPTS, Phase, Run},
@@ -22,20 +23,27 @@ use crate::{
     dialog::{Look, press, press_with},
     flow_tune::rich,
     flows::{Item, Spot, Want},
-    frame::SIDE,
+    frame::{Icon, SIDE, icon},
     progress::{Progress, short_model},
     theme::{Theme, color},
-    view::{ActionOf, Jihwi, MARGIN, Stroke, mark, row},
+    view::{ActionOf, Jihwi, MARGIN, Stroke, mark},
     work::shorten,
 };
 
 const DETAIL: f32 = 332.0;
-const NODE: f32 = 200.0;
+const NODE: f32 = 226.0;
 const NARROW: f32 = 112.0;
-const HEIGHT: f32 = 60.0;
+/// 이보다 좁으면 그림을 빼고 글에 자리를 준다.
+const ROOMY: f32 = 170.0;
+const HEIGHT: f32 = 76.0;
 const GAP: f32 = 14.0;
 /// 다음 줄까지의 거리. 사이에 조건을 적을 자리를 둔다.
-const DROP: f32 = 104.0;
+const DROP: f32 = 126.0;
+/// 시작과 끝을 적는 알약의 높이와 단계까지의 거리
+const PILL: f32 = 30.0;
+const LEAD: f32 = 38.0;
+/// 첫 줄의 단계가 놓이는 높이
+const FIRST: f32 = 12.0 + PILL + LEAD;
 
 /// 다른 단계에 놓아 이을 단계
 #[derive(Clone)]
@@ -62,8 +70,88 @@ impl Render for Dragged {
     }
 }
 
+/// 단계가 하는 일. 색, 그림, 낱말을 함께 바꿔 색을 못 봐도 구별된다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Find,
+    Work,
+    Choose,
+    Command,
+    Person,
+}
+
+impl Part {
+    fn of(kind: Kind, read_only: bool, chooses: bool) -> Self {
+        match kind {
+            Kind::Approval => Self::Person,
+            Kind::Command => Self::Command,
+            Kind::Agent if chooses => Self::Choose,
+            Kind::Agent if read_only => Self::Find,
+            Kind::Agent => Self::Work,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Find => "조사",
+            Self::Work => "작업",
+            Self::Choose => "판단",
+            Self::Command => "명령",
+            Self::Person => "사람 승인",
+        }
+    }
+
+    fn ink(self, theme: Theme) -> u32 {
+        match self {
+            Self::Find => theme.find,
+            Self::Work => theme.message,
+            Self::Choose => theme.choose,
+            Self::Command => theme.command,
+            Self::Person => theme.attention,
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::Find => Icon::Search,
+            Self::Work => Icon::Wrench,
+            Self::Choose => Icon::Split,
+            Self::Command => Icon::Terminal,
+            Self::Person => Icon::Person,
+        }
+    }
+}
+
+/// 옅은 바탕에 놓은 그림
+fn tile(shape: Icon, ink: u32, size: f32) -> gpui::Div {
+    div()
+        .flex_none()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(size * 0.27))
+        .bg(color(ink).opacity(0.16))
+        .child(icon(shape, size * 0.55, ink))
+}
+
+/// 상태나 갈림길을 적는 작은 알약
+fn badge(text: impl Into<SharedString>, ink: u32) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(8.0))
+        .rounded_full()
+        .bg(color(ink).opacity(0.14))
+        .text_size(px(12.0))
+        .line_height(px(20.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color(ink))
+        .child(text.into())
+}
+
 /// 그래프에 그릴 단계 하나
 struct Shape {
+    part: Part,
     title: String,
     /// 봇이나 단계의 종류
     who: String,
@@ -121,8 +209,69 @@ pub(crate) fn auto_help(auto: Auto) -> &'static str {
     }
 }
 
+/// 여러 줄을 건너는 선이 사이의 카드 뒤로 숨지 않게 지나갈 세로 길과 그 위아래 끝
+fn detour(
+    spots: &[(f32, f32)],
+    node: f32,
+    full: f32,
+    start: (f32, f32),
+    end: (f32, f32),
+) -> Option<(f32, f32, f32)> {
+    const AWAY: f32 = 12.0;
+    let between: Vec<_> = spots
+        .iter()
+        .filter(|(_, y)| *y > start.1 && y + HEIGHT < end.1)
+        .collect();
+    let above = between.iter().map(|(_, y)| *y).reduce(f32::min)?;
+    let below = between.iter().map(|(_, y)| *y).reduce(f32::max)? + HEIGHT;
+    let free = |lane: &f32| {
+        let hits = |(x, _): &&(f32, f32)| *lane > x - AWAY / 2.0 && *lane < x + node + AWAY / 2.0;
+        (2.0..=full - 2.0).contains(lane) && !between.iter().any(hits)
+    };
+    let far = |lane: &f32| (lane - start.0).abs() + (lane - end.0).abs();
+    let sides = between
+        .iter()
+        .flat_map(|(x, _)| [x - AWAY, x + node + AWAY]);
+    let lanes = [start.0, end.0].into_iter().chain(sides).filter(free);
+    let lane = lanes.min_by(|a, b| far(a).total_cmp(&far(b)))?;
+    Some((lane, above, below))
+}
+
+fn start_icon(trigger: &Trigger) -> Icon {
+    match trigger {
+        Trigger::Schedule { .. } => Icon::Clock,
+        Trigger::After { .. } => Icon::Flow,
+        Trigger::Webhook { .. } => Icon::Plug,
+    }
+}
+
+/// 이 칸에서 시작하는 묶음의 이름
+fn group_head(field: Field) -> Option<&'static str> {
+    Some(match field {
+        Field::Title => "이 단계",
+        Field::Task | Field::Command => "할 일",
+        Field::Done => "끝났다고 볼 기준",
+        Field::When => "언제, 어떻게",
+        _ => return None,
+    })
+}
+
+/// 묶음의 첫 칸이면 위에 이름과 선을 둔다.
+fn under(head: Option<&'static str>, theme: Theme) -> gpui::Div {
+    div().children(head.map(|head| {
+        div()
+            .mt(px(12.0))
+            .pt(px(12.0))
+            .pb(px(4.0))
+            .border_t_1()
+            .border_color(color(theme.border))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(head)
+    }))
+}
+
 impl Jihwi {
-    fn bot_name(&self, id: &str) -> String {
+    pub(crate) fn bot_name(&self, id: &str) -> String {
         let made = self.flows.proposal.iter().flat_map(|p| &p.bots);
         let mut bots = made.chain(&self.flows.bots);
         let found = bots.find(|b| b.id == id);
@@ -132,15 +281,23 @@ impl Jihwi {
     fn drawn(&self, flow: &Workflow, theme: Theme) -> Vec<Shape> {
         let steps = flow.steps.iter().zip(flow.after_places());
         let shapes = steps.map(|(node, after)| Shape {
+            part: Part::of(
+                node.kind,
+                node.read_only,
+                !node.choices.is_empty() || node.debate,
+            ),
             title: node.title.clone(),
             who: match &node.bot {
                 Some(bot) => self.bot_name(bot),
-                None => node.kind.label().into(),
+                None => String::new(),
             },
             note: match node.kind {
                 _ if node.debate => "셋이 토론".into(),
-                Kind::Agent if node.read_only => "읽기만".into(),
-                Kind::Agent if !node.check.is_empty() => "완료 명령 있음".into(),
+                Kind::Agent if !node.choices.is_empty() => node.choices.join(" / "),
+                Kind::Agent if !node.check.is_empty() => {
+                    format!("확인: {}", node.check.replace('\n', " "))
+                }
+                Kind::Agent if node.read_only => "파일을 고치지 않음".into(),
                 Kind::Command => node.command.replace('\n', " "),
                 _ => String::new(),
             },
@@ -177,11 +334,13 @@ impl Jihwi {
             if let Some(took) = part.seconds(now).filter(|_| part.phase != Phase::Skipped) {
                 note.push(format_duration(took.unsigned_abs()));
             }
+            let chooses = !step.flow.choices.is_empty();
             Shape {
+                part: Part::of(step.flow.kind, step.flow.read_only, chooses),
                 title: step.title.clone(),
                 who: match &step.flow.bot {
                     Some(bot) => self.bot_name(bot),
-                    None => step.flow.kind.label().into(),
+                    None => String::new(),
                 },
                 note: note.join(" · "),
                 ink,
@@ -214,10 +373,11 @@ impl Jihwi {
         };
         let spots = self.spots();
         let Some(Spot::Node(node)) = spots.get(at) else {
-            self.flows.scroll.scroll_to_item(at);
+            self.flows.scroll.set_offset(point(px(0.0), px(0.0)));
             return;
         };
-        let settings = spots.iter().filter(|s| !matches!(s, Spot::Node(_))).count();
+        // 머리, 시작, 규칙 다음에 그래프가 있다.
+        let settings = if self.flows.history { 1 } else { 3 };
         let (Some(graph), Some((line, _))) = (
             self.flows.scroll.bounds_for_item(settings),
             arrange(&after).get(*node).copied(),
@@ -225,7 +385,7 @@ impl Jihwi {
             return;
         };
         let view = self.flows.scroll.bounds();
-        let top = f32::from(graph.top() - view.top()) + 20.0 + line as f32 * DROP;
+        let top = f32::from(graph.top() - view.top()) + FIRST + line as f32 * DROP;
         let height = f32::from(view.size.height);
         let now = -f32::from(self.flows.scroll.offset().y);
         let next = now
@@ -369,13 +529,33 @@ impl Jihwi {
                 .cursor_pointer()
                 .when(on, |el| el.bg(color(theme.selection)))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_item(at, window, cx)))
-                .child(div().truncate().child(title))
+                .flex()
+                .gap(px(9.0))
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(color(ink))
-                        .child(note),
+                        .flex_none()
+                        .mt(px(7.0))
+                        .size(px(7.0))
+                        .rounded_full()
+                        .bg(color(ink)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .when(on, |el| el.font_weight(FontWeight::MEDIUM))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(color(ink))
+                                .child(note),
+                        ),
                 )
         };
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -392,7 +572,9 @@ impl Jihwi {
             );
             for (at, entry) in self.flows.entries.iter().enumerate() {
                 let title = format!("#{} {}", entry.number, clock(entry.at));
-                let ink = if entry.attention {
+                let ink = if entry.failed() {
+                    theme.danger
+                } else if entry.attention {
                     theme.attention
                 } else {
                     theme.muted
@@ -451,8 +633,13 @@ impl Jihwi {
                             (format!("실행 중: {step}"), theme.active)
                         } else if !flow.enabled {
                             ("꺼짐".into(), theme.muted)
+                        } else if self.works.settings.hold && !flow.triggers.is_empty() {
+                            ("설정에서 멈춰 둠".into(), theme.attention)
                         } else if let Some(next) = self.next_time(flow) {
-                            (clock(next.timestamp().as_second()), theme.muted)
+                            (
+                                format!("다음 {}", clock(next.timestamp().as_second())),
+                                theme.active,
+                            )
                         } else {
                             ("켜짐".into(), theme.active)
                         };
@@ -509,25 +696,72 @@ impl Jihwi {
         let muted = color(theme.muted);
         let spot = self.spot();
         let mut rows: Vec<AnyElement> = Vec::new();
-        let setting = |at: usize, spot_here: Spot, name: String, value: String, ink: u32| {
-            row(theme, spot == Some(spot_here))
-                .id(("flow-set", at))
+        let chip = |key: String,
+                    here: Spot,
+                    shape: Icon,
+                    hue: u32,
+                    name: &str,
+                    value: String,
+                    ink: u32| {
+            let on = spot == Some(here);
+            let label = format!("{name}: {value}");
+            div()
+                .id(SharedString::from(key.clone()))
+                .debug_selector(move || key)
                 .role(Role::ListBoxOption)
-                .flex_none()
-                .mx(px(MARGIN - 10.0))
+                .aria_label(SharedString::from(label))
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .max_w(px(440.0))
+                .min_w_0()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(color(if on { theme.text } else { theme.border }))
+                .bg(color(if on { theme.selection } else { theme.panel }))
                 .cursor_pointer()
-                .debug_selector(move || format!("flow-set-{at}"))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.pick_spot(spot_here, window, cx)),
-                )
-                .child(div().flex_none().w(px(120.0)).text_color(muted).child(name))
+                .hover(|el| el.bg(color(theme.selection)))
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_spot(here, window, cx)))
+                .child(icon(shape, 14.0, hue))
+                .when(!name.is_empty(), |el| {
+                    el.child(div().flex_none().text_color(muted).child(name.to_owned()))
+                })
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_color(color(ink))
                         .child(value),
+                )
+                .into_any_element()
+        };
+        let group = |name: &'static str, chips: Vec<AnyElement>| {
+            div()
+                .flex_none()
+                .px(px(MARGIN))
+                .pb(px(8.0))
+                .flex()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(36.0))
+                        .pt(px(5.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(chips),
                 )
                 .into_any_element()
         };
@@ -539,8 +773,8 @@ impl Jihwi {
                 .pb(px(8.0))
                 .child(
                     div()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(18.0))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .truncate()
                         .child(title),
                 )
@@ -548,6 +782,7 @@ impl Jihwi {
                 .into_any_element()
         };
         let mut shapes = Vec::new();
+        let mut ends = None;
         if self.flows.history {
             let run = self.shown_flow_run();
             if let Some((run, origin)) = run.and_then(|r| Some((r, r.origin.as_ref()?))) {
@@ -563,13 +798,19 @@ impl Jihwi {
                         origin.version,
                         run.parts.len(),
                     ),
-                    if attention {
+                    if entry.is_some_and(|e| e.failed()) {
+                        theme.danger
+                    } else if attention {
                         theme.attention
                     } else {
                         theme.muted
                     },
                 ));
                 shapes = self.replayed(run, theme);
+                ends = Some((
+                    format!("시작 · {}", origin.trigger),
+                    format!("끝 · {state}"),
+                ));
             } else {
                 rows.push(head(
                     "실행 기록이 없음".into(),
@@ -586,38 +827,16 @@ impl Jihwi {
             ));
         } else if let Some(flow) = self.flows.flow() {
             let proposal = self.flows.proposal.is_some();
-            let state = match (proposal, flow.enabled) {
-                _ if self.flows.bare() => "첫 단계를 더하면 저장됨",
-                (true, _) => "저장하지 않은 제안",
-                (_, true) => "켜짐",
-                _ => "꺼짐. ⌘T로 켜야 저절로 시작함",
+            let (state, ink) = match (proposal, flow.enabled) {
+                _ if self.flows.bare() => ("첫 단계를 더하면 저장됨", theme.attention),
+                (true, _) => ("저장하지 않은 제안", theme.attention),
+                (_, true) => ("켜짐", theme.active),
+                _ => ("꺼짐", theme.muted),
             };
-            let note = format!(
-                "{state} · v{} · {}",
-                flow.version,
-                shorten(&flow.folder.display().to_string())
-            );
-            let ink = if proposal {
-                theme.attention
-            } else {
-                theme.muted
-            };
-            let named = self.render_flow_head(flow, note, ink, theme, cx);
-            rows.push(named);
-            let auto = flow.auto.label().to_owned();
-            rows.push(setting(0, Spot::Auto, "자동 허용".into(), auto, theme.text));
-            let merge = if flow.merge {
-                "모두 확인되면 앱이 합침"
-            } else {
-                "사람이 합침"
-            };
-            rows.push(setting(
-                1,
-                Spot::Merge,
-                "합치기".into(),
-                merge.into(),
-                theme.text,
-            ));
+            let folder = shorten(&flow.folder.display().to_string());
+            let note = format!("v{} · {folder}", flow.version);
+            rows.push(self.render_flow_head(flow, state, ink, note, theme, cx));
+            let mut starts = Vec::new();
             for (i, trigger) in flow.triggers.iter().enumerate() {
                 let mut value = self.flows.when(trigger);
                 let waits = matches!(trigger, Trigger::Webhook { .. })
@@ -632,20 +851,106 @@ impl Jihwi {
                 } else {
                     theme.text
                 };
-                let name = trigger.name().to_owned();
-                rows.push(setting(i + 2, Spot::Trigger(i), name, value, ink));
+                let hue = if trigger.on() {
+                    theme.active
+                } else {
+                    theme.muted
+                };
+                let (key, here) = (format!("flow-start-{i}"), Spot::Trigger(i));
+                starts.push(chip(
+                    key,
+                    here,
+                    start_icon(trigger),
+                    hue,
+                    trigger.name(),
+                    value,
+                    ink,
+                ));
             }
-            let add = "+ 시작하는 때 더하기".to_owned();
-            let at = flow.triggers.len() + 2;
-            let label = match at {
-                2 => "시작하는 때".to_owned(),
-                _ => String::new(),
+            let add = match flow.triggers.is_empty() {
+                true => "직접 시작할 때만. 때 더하기",
+                false => "시작하는 때 더하기",
             };
-            rows.push(setting(at, Spot::Add, label, add, theme.muted));
+            let key = "flow-start-add".to_owned();
+            starts.push(chip(
+                key,
+                Spot::Add,
+                Icon::Plus,
+                theme.muted,
+                "",
+                add.into(),
+                theme.muted,
+            ));
+            rows.push(group("시작", starts));
+            let merge = if flow.merge {
+                "모두 확인되면 앱이"
+            } else {
+                "사람이"
+            };
+            let bots = self
+                .flows
+                .bots
+                .iter()
+                .filter(|b| b.workflows.contains(&flow.id));
+            let bots: Vec<_> = bots.map(|b| b.name.clone()).collect();
+            let (bots, linked) = match bots.is_empty() {
+                true => ("연결하지 않음".to_owned(), theme.muted),
+                false => (bots.join(", "), theme.text),
+            };
+            let auto = flow.auto.label().to_owned();
+            let hue = theme.message;
+            let mut rules = vec![
+                chip(
+                    "flow-auto".into(),
+                    Spot::Auto,
+                    Icon::Shield,
+                    hue,
+                    "자동 허용",
+                    auto,
+                    theme.text,
+                ),
+                chip(
+                    "flow-merge".into(),
+                    Spot::Merge,
+                    Icon::Merge,
+                    hue,
+                    "합치기",
+                    merge.into(),
+                    theme.text,
+                ),
+            ];
+            if !proposal {
+                rules.push(chip(
+                    "flow-bots".into(),
+                    Spot::Bots,
+                    Icon::Bot,
+                    hue,
+                    "문제를 찾으면 시작할 봇",
+                    bots,
+                    linked,
+                ));
+            }
+            rows.push(group("규칙", rules));
+            ends = Some((
+                match flow.triggers.iter().filter(|t| t.on()).count() {
+                    0 => "시작 · 직접".to_owned(),
+                    _ => {
+                        let on = flow.triggers.iter().filter(|t| t.on());
+                        format!(
+                            "시작 · {}",
+                            on.map(Trigger::name).collect::<Vec<_>>().join(", ")
+                        )
+                    }
+                },
+                match flow.merge {
+                    true => "끝 · 확인되면 앱이 합침".to_owned(),
+                    false => "끝 · 사람이 합침".to_owned(),
+                },
+            ));
             shapes = self.drawn(flow, theme);
         }
         if !shapes.is_empty() {
-            rows.push(self.render_shapes(&shapes, theme, width, cx));
+            rows.push(self.render_shapes(&shapes, ends.unwrap_or_default(), theme, width, cx));
         }
         div()
             .id("flow-middle")
@@ -663,6 +968,7 @@ impl Jihwi {
     fn render_shapes(
         &self,
         shapes: &[Shape],
+        (begin, end): (String, String),
         theme: Theme,
         width: f32,
         cx: &mut Context<Self>,
@@ -683,63 +989,90 @@ impl Jihwi {
                 let count = counts[line] as f32;
                 let row = count * node + (count - 1.0) * GAP;
                 let x = (full - row) / 2.0 + at as f32 * (node + GAP);
-                (x, 20.0 + line as f32 * DROP)
+                (x, FIRST + line as f32 * DROP)
             })
             .collect();
         let p = |x: f32, y: f32| point(px(x), px(y));
         let mut strokes = Vec::new();
         let mut words: Vec<AnyElement> = Vec::new();
+        let bottom = FIRST + (lines as f32 - 1.0) * DROP + HEIGHT + LEAD;
+        let mut join = |start: (f32, f32), end: (f32, f32), ink: u32, faded: bool, dashed: bool| {
+            let opacity = if faded { 0.4 } else { 0.9 };
+            let mut stroke = Stroke::new(ink, opacity, 1.5, dashed || faded);
+            let mut bend = |a: (f32, f32), b: (f32, f32)| {
+                let half = (b.1 - a.1) / 2.0;
+                stroke.curves.push([
+                    p(a.0, a.1),
+                    p(a.0, a.1 + half),
+                    p(b.0, b.1 - half),
+                    p(b.0, b.1),
+                ]);
+            };
+            let tip = (end.0, end.1 - 2.0);
+            match detour(&spots, node, full, start, end) {
+                Some((lane, above, below)) => {
+                    bend(start, (lane, above));
+                    bend((lane, above), (lane, below));
+                    bend((lane, below), tip);
+                }
+                None => bend(start, tip),
+            }
+            strokes.push(stroke);
+            // 어느 쪽으로 가는지 보이는 화살촉
+            let mut head = Stroke::new(ink, opacity, 1.5, false);
+            for side in [-4.5, 4.5] {
+                let (from, to) = (p(end.0 + side, end.1 - 7.0), p(end.0, end.1 - 2.0));
+                head.curves.push([from, from, to, to]);
+            }
+            strokes.push(head);
+        };
+        let middle = full / 2.0;
         for (at, shape) in shapes.iter().enumerate() {
             let (x, y) = spots[at];
-            let end = (x + node / 2.0, y);
+            let top = (x + node / 2.0, y);
+            if shape.after.is_empty() {
+                join((middle, 12.0 + PILL), top, theme.muted, shape.faded, false);
+            }
+            if !shapes.iter().any(|s| s.after.contains(&at)) {
+                join(
+                    (top.0, y + HEIGHT),
+                    (middle, bottom),
+                    theme.muted,
+                    shape.faded,
+                    false,
+                );
+            }
             for &from in &shape.after {
                 let (a, b) = spots[from];
-                let start = (a + node / 2.0, b + HEIGHT);
-                let bend = (end.1 - start.1) / 2.0;
                 let conditional = shape.when.as_ref().is_some_and(|(w, _)| *w == from);
+                let ink = match (conditional, shape.keep) {
+                    (true, _) => theme.choose,
+                    (_, true) => theme.message,
+                    _ => theme.muted,
+                };
                 let faded = shape.faded || shapes[from].faded;
-                let mut stroke = Stroke::new(
-                    if shape.keep {
-                        theme.message
-                    } else {
-                        theme.muted
-                    },
-                    if faded { 0.35 } else { 0.8 },
-                    1.5,
-                    conditional || faded,
-                );
-                let curve: [gpui::Point<Pixels>; 4] = [
-                    p(start.0, start.1),
-                    p(start.0, start.1 + bend),
-                    p(end.0, end.1 - bend),
-                    p(end.0, end.1),
-                ];
-                stroke.curves.push(curve);
-                strokes.push(stroke);
+                join((a + node / 2.0, b + HEIGHT), top, ink, faded, conditional);
             }
             let word = match (&shape.when, shape.keep) {
-                (Some((_, is)), _) => Some(is.clone()),
-                (None, true) => Some("같은 대화로 이어서".into()),
+                (Some((_, is)), _) => Some((format!("{is}이면"), theme.choose)),
+                (None, true) => Some(("같은 대화로 이어서".into(), theme.message)),
                 _ => None,
             };
-            if let Some(word) = word {
+            if let Some((word, ink)) = word {
                 words.push(
                     div()
                         .absolute()
                         .left(px(x))
-                        .top(px(y - 22.0))
+                        .top(px(y - 32.0))
                         .w(px(node))
                         .flex()
                         .justify_center()
                         .child(
+                            // 선이 글 뒤로 비치지 않게 바탕을 한 겹 깐다.
                             div()
-                                .px(px(6.0))
-                                .rounded(px(4.0))
+                                .rounded_full()
                                 .bg(color(theme.background))
-                                .text_size(px(12.0))
-                                .text_color(color(theme.muted))
-                                .truncate()
-                                .child(word),
+                                .child(badge(word, ink)),
                         )
                         .into_any_element(),
                 );
@@ -760,14 +1093,16 @@ impl Jihwi {
                 } else if on {
                     theme.text
                 } else if shape.ink == theme.muted {
-                    theme.line
+                    theme.border
                 } else {
                     shape.ink
                 };
-                let mut under = shape.who.clone();
-                if !shape.note.is_empty() {
-                    under = format!("{under} · {}", shape.note);
-                }
+                let hue = shape.part.ink(theme);
+                let what = match shape.who.is_empty() {
+                    true => String::new(),
+                    false => format!("· {}", shape.who),
+                };
+                let roomy = node >= ROOMY;
                 div()
                     .id(("flow-node", at))
                     .role(Role::ListItem)
@@ -777,11 +1112,12 @@ impl Jihwi {
                     .top(px(y))
                     .w(px(node))
                     .h(px(HEIGHT))
-                    .px(px(10.0))
+                    .px(px(11.0))
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .rounded(px(7.0))
+                    .items_center()
+                    .gap(px(11.0))
+                    .rounded(px(11.0))
+                    .shadow_sm()
                     .border_1()
                     .when(shape.faded, |el| el.border_dashed())
                     .border_color(color(edge))
@@ -815,22 +1151,103 @@ impl Jihwi {
                             },
                         ))
                     })
+                    .when(roomy, |el| {
+                        let tile = tile(shape.part.icon(), hue, 34.0);
+                        el.child(tile.when(shape.faded, |el| el.opacity(0.5)))
+                    })
                     .child(
                         div()
-                            .truncate()
-                            .text_color(color(if shape.faded { theme.muted } else { theme.text }))
-                            .child(shape.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(color(shape.ink))
-                            .child(under),
+                            .flex_1()
+                            .min_w_0()
+                            .line_height(px(18.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(if shape.faded {
+                                        theme.muted
+                                    } else {
+                                        theme.text
+                                    }))
+                                    .child(shape.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .text_size(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(color(hue))
+                                            .child(shape.part.name()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(color(theme.muted))
+                                            .child(what),
+                                    ),
+                            )
+                            .when(!shape.note.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(color(shape.ink))
+                                        .child(shape.note.clone()),
+                                )
+                            }),
                     )
                     .into_any_element()
             })
             .collect();
+        let history = self.flows.history;
+        let pill = |id: &'static str, top: f32, shape: Icon, text: String, spot: Spot| {
+            div()
+                .absolute()
+                .left_0()
+                .w_full()
+                .top(px(top))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id(id)
+                        .debug_selector(move || id.into())
+                        .h(px(PILL))
+                        .px(px(13.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .rounded_full()
+                        .bg(color(theme.selection))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(!history, |el| {
+                            el.role(Role::Button)
+                                .aria_label(SharedString::from(text.clone()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.pick_spot(spot, window, cx);
+                                }))
+                        })
+                        .child(icon(shape, 13.0, theme.text))
+                        .child(text),
+                )
+                .into_any_element()
+        };
+        let first = match self.flows.flow().is_some_and(|f| !f.triggers.is_empty()) {
+            true => Spot::Trigger(0),
+            false => Spot::Add,
+        };
+        let pills = [
+            pill("flow-begin", 12.0, Icon::Play, begin, first),
+            pill("flow-end", bottom, Icon::Flag, end, Spot::Merge),
+        ];
         div()
             .id("flow-graph")
             .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
@@ -841,7 +1258,7 @@ impl Jihwi {
             .relative()
             .flex_none()
             .w(px(full))
-            .h(px(40.0 + (lines as f32 - 1.0) * DROP + HEIGHT))
+            .h(px(bottom + PILL + 24.0))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -854,6 +1271,7 @@ impl Jihwi {
                 .absolute()
                 .size_full(),
             )
+            .children(pills)
             .children(words)
             .children(nodes)
             .into_any_element()
@@ -881,6 +1299,13 @@ impl Jihwi {
             at.map_or_else(|| key.clone(), |i| flow.steps[i].title.clone())
         };
         match self.spot() {
+            Some(Spot::Bots) => {
+                more.push((
+                    "하는 일",
+                    "고른 봇이 맡은 세션에서 이 워크플로우의 쓰임에 맞는 문제를 찾으면 시작합니다. 끝나면 봇이 결과를 보고 다음 일을 정합니다. 같은 저장소의 세션에만 씁니다.".into(),
+                ));
+                return ("문제를 찾으면 시작할 봇".into(), more);
+            }
             Some(Spot::Auto) => return ("자동 허용".into(), more),
             Some(Spot::Merge) => return ("합치기".into(), more),
             Some(Spot::Add) => return ("시작하는 때 더하기".into(), more),
@@ -931,7 +1356,10 @@ impl Jihwi {
             more.push(("넘길 글", flow.input.clone()));
         }
         if let Some(next) = self.next_time(flow) {
-            more.push(("다음 예정", clock(next.timestamp().as_second())));
+            more.push(match self.works.settings.hold {
+                true => ("다음 예정", "설정에서 멈춰 두어 시작하지 않음".into()),
+                false => ("다음 예정", clock(next.timestamp().as_second())),
+            });
         }
         more.push((
             "상한",
@@ -966,8 +1394,9 @@ impl Jihwi {
     fn render_flow_head(
         &self,
         flow: &Workflow,
-        note: String,
+        state: &'static str,
         ink: u32,
+        note: String,
         theme: Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -996,8 +1425,9 @@ impl Jihwi {
                         this.fill_field(window, cx);
                     }
                 }))
-                .text_size(px(16.0))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(18.0))
+                .line_height(px(26.0))
+                .font_weight(FontWeight::SEMIBOLD)
                 .truncate()
                 .child(flow.name.clone())
                 .into_any_element(),
@@ -1012,11 +1442,22 @@ impl Jihwi {
             .flex()
             .gap(px(12.0))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(name)
-                    .child(div().text_size(px(12.0)).text_color(color(ink)).child(note)),
+                div().flex_1().min_w_0().child(name).child(
+                    div()
+                        .pt(px(5.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge(state, ink))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(color(theme.muted))
+                                .child(note),
+                        ),
+                ),
             )
             .when(saved && !naming, |el| {
                 el.child(
@@ -1119,6 +1560,7 @@ impl Jihwi {
         let kind = flow.steps[at].kind;
         let fields = flow.fields(at).into_iter().enumerate();
         let rows = fields.map(|(i, field)| {
+            let head = group_head(field);
             let on = self.flows.field == Some(i);
             let (name, value) = (field.name(kind), flow.shown(at, field, &bots));
             let empty = matches!(value.as_str(), "없음" | "꺼짐" | "자동" | "항상");
@@ -1137,35 +1579,64 @@ impl Jihwi {
                 .py(px(5.0))
                 .rounded(px(5.0));
             if writes {
-                return cell
-                    .bg(color(theme.selection))
-                    .child(small)
-                    .child(self.flow_field("저장", true, theme))
+                return under(head, theme)
+                    .child(
+                        cell.bg(color(theme.selection))
+                            .child(small)
+                            .child(self.flow_field("저장", true, theme)),
+                    )
                     .into_any_element();
             }
             let options = (on && !field.typed()).then(|| self.render_options(at, field, theme, cx));
             let options = options.flatten();
-            cell.cursor_pointer()
+            let short = !field.typed() || field == Field::Title;
+            let beside = short && options.is_none();
+            let cell = cell
+                .cursor_pointer()
+                .when(beside, |el| el.flex().gap(px(10.0)))
                 .when(on, |el| el.bg(color(theme.selection)))
                 .hover(|el| el.bg(color(theme.selection).opacity(0.6)))
                 .on_click(cx.listener(move |this, _, window, cx| this.press_field(i, window, cx)))
-                .child(small)
+                .child(small.when(beside, |el| {
+                    el.flex_none().w(px(92.0)).line_height(px(20.0))
+                }))
                 .map(|el| match options {
                     Some(options) => el.child(options),
                     None => el.child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .line_height(px(20.0))
                             .when(empty, |el| el.text_color(color(theme.muted)))
                             .child(rich(&value, theme)),
                     ),
-                })
-                .into_any_element()
+                });
+            under(head, theme).child(cell).into_any_element()
         });
         rows.collect()
     }
 
+    /// 고른 단계가 하는 일
+    fn picked_part(&self) -> Option<Part> {
+        let Some(Spot::Node(at)) = self.spot() else {
+            return None;
+        };
+        if self.flows.history {
+            let flow = &self.shown_flow_run()?.plan.steps.get(at)?.flow;
+            return Some(Part::of(
+                flow.kind,
+                flow.read_only,
+                !flow.choices.is_empty(),
+            ));
+        }
+        let node = self.flows.flow()?.steps.get(at)?;
+        let chooses = !node.choices.is_empty() || node.debate;
+        Some(Part::of(node.kind, node.read_only, chooses))
+    }
+
     fn render_spot(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (title, more) = self.spot_text();
+        let part = self.picked_part();
         let fields = self.render_fields(theme, cx);
         let tune = self.render_setting(theme, cx);
         let parts = more.into_iter().map(|(name, text)| {
@@ -1191,7 +1662,32 @@ impl Jihwi {
             .overflow_y_scroll()
             .border_l_1()
             .border_color(color(theme.line).opacity(0.5))
-            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .children(part.map(|part| tile(part.icon(), part.ink(theme), 30.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .line_height(px(22.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .children(part.map(|part| {
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(part.ink(theme)))
+                                    .child(part.name())
+                            })),
+                    ),
+            )
             .children(parts)
             .child(div().h(px(8.0)))
             .children(fields)
@@ -1319,6 +1815,7 @@ impl Jihwi {
                 Some(Spot::Name) => "이름 고치기",
                 Some(Spot::Add) => "시각 더하기",
                 Some(Spot::Auto | Spot::Merge) => "바꾸기",
+                Some(Spot::Bots) => "봇 잇기/끊기",
                 Some(Spot::Trigger(i)) => match flow.triggers[i] {
                     Trigger::Webhook { .. } => "주소 복사",
                     _ => "켜기/끄기",
@@ -1344,7 +1841,17 @@ impl Jihwi {
 
 #[cfg(test)]
 mod tests {
-    use super::arrange;
+    use super::{HEIGHT, arrange, detour};
+
+    #[test]
+    fn a_long_line_goes_around_the_step_between() {
+        let spots = [(0.0, 0.0), (240.0, 0.0), (120.0, 126.0)];
+        let (start, end) = ((113.0, HEIGHT), (233.0, 240.0));
+        let (lane, above, below) = detour(&spots, 226.0, 466.0, start, end).unwrap();
+        assert!(!(120.0..346.0).contains(&lane), "{lane}");
+        assert_eq!((above, below), (126.0, 126.0 + HEIGHT));
+        assert!(detour(&spots, 226.0, 466.0, start, (233.0, 126.0)).is_none());
+    }
 
     #[test]
     fn steps_sit_below_everything_they_wait_for() {
