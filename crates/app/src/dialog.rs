@@ -1,0 +1,329 @@
+//! 가운데에 뜨는 확인창과 그 안의 단추, 입력칸.
+
+use gpui::{
+    Animation, AnimationExt, FontWeight, MouseButton, Role, SharedString, div, ease_out_quint,
+    prelude::*, px,
+};
+
+use jihwi_core::control::Job;
+
+use crate::{
+    command::{Approve, Deny, Dismiss, NextAttention, Open},
+    flow_edit::Act,
+    run::End,
+    theme::{Theme, color},
+    view::{ActionOf, Jihwi, LEAVE, popup},
+    work::{Confirm, Mode, Purpose, shorten},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Plain,
+    Main,
+    /// 되돌릴 수 없는 일
+    Danger,
+}
+
+/// 글자가 있는 단추. 준비가 안 됐으면 흐리지만 눌러서 이유를 볼 수 있다.
+pub(crate) fn press(
+    label: &'static str,
+    look: Look,
+    ready: bool,
+    theme: Theme,
+    act: ActionOf,
+) -> impl IntoElement {
+    let (back, ink) = match look {
+        Look::Plain => (theme.panel, theme.text),
+        Look::Main => (theme.text, theme.panel),
+        Look::Danger => (theme.danger, theme.panel),
+    };
+    div()
+        .id(label)
+        .debug_selector(move || format!("press-{label}"))
+        .role(Role::Button)
+        .aria_label(SharedString::from(label))
+        .flex_none()
+        .h(px(30.0))
+        .px(px(14.0))
+        .flex()
+        .items_center()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(color(match look {
+            Look::Plain => theme.line,
+            _ => back,
+        }))
+        .bg(color(back))
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color(ink))
+        .cursor_pointer()
+        .opacity(if ready { 1.0 } else { 0.45 })
+        .when(ready, |el| {
+            el.hover(|el| match look {
+                Look::Plain => el.bg(color(theme.selection)),
+                _ => el.opacity(0.88),
+            })
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            window.dispatch_action(act(), cx);
+        })
+        .child(label)
+}
+
+/// 확인창에서 진행하는 단추의 말
+fn go(confirm: &Confirm) -> &'static str {
+    if let Some((_, end)) = &confirm.end {
+        return match end {
+            End::Merge => "합치기",
+            End::Discard => "버리기",
+            End::Resolve => "충돌 풀기",
+        };
+    }
+    match &confirm.act {
+        Some(Act::Remove(_)) => return "지우기",
+        Some(Act::Wire(wire)) => return if wire.on { "연결" } else { "연결 해제" },
+        None => {}
+    }
+    let deletes = confirm
+        .jobs
+        .iter()
+        .any(|job| matches!(job, Job::Delete { .. }));
+    if confirm.forget || deletes {
+        "지우기"
+    } else if confirm.resume.is_some() {
+        "이어받기"
+    } else if confirm.scope.is_some() {
+        "정리하기"
+    } else {
+        "끝내기"
+    }
+}
+
+impl Jihwi {
+    pub(crate) fn in_dialog(&self) -> bool {
+        matches!(
+            self.works.mode,
+            Mode::Confirm(_) | Mode::Check { .. } | Mode::Guide(_)
+        )
+    }
+
+    /// 승인 카드 안에 입력칸이 있는지
+    pub(crate) fn field_in_ask(&self) -> bool {
+        matches!(self.purpose(), Purpose::Answer | Purpose::Inbox) && self.selected_ask().is_some()
+    }
+
+    /// 입력칸이 제자리가 아닌 창 안에 있는지. 한 화면에 한 번만 그려야 한다.
+    pub(crate) fn field_lifted(&self) -> bool {
+        self.palette.is_some() || self.in_dialog() || self.field_in_ask()
+    }
+
+    /// 창 안의 입력칸
+    pub(crate) fn lifted_field(&self, theme: Theme) -> gpui::Div {
+        div()
+            .w_full()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(color(theme.accent))
+            .bg(color(theme.background))
+            .text_size(px(13.0))
+            .line_height(px(20.0))
+            .child(self.input.clone())
+    }
+
+    /// 허용과 거부. 되돌리기 어려운 명령이면 낱말을 적는 칸이 함께 나온다.
+    pub(crate) fn render_answer(&self, theme: Theme) -> gpui::Div {
+        let risk = self.selected_ask().and_then(|ask| ask.risk.clone());
+        let ready = risk
+            .as_ref()
+            .is_none_or(|word| self.query.trim().eq_ignore_ascii_case(word));
+        div()
+            .pt(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .map(|el| match &risk {
+                Some(word) => el
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(color(theme.muted))
+                            .child(format!(
+                                "되돌리기 어려운 명령입니다. 허용하려면 아래에 ‘{word}’ 입력"
+                            )),
+                    )
+                    .child(self.lifted_field(theme)),
+                // 키를 받는 곳이라 보이지 않아도 그린다.
+                None => el.child(div().h(px(0.0)).overflow_hidden().child(self.input.clone())),
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(press("거부", Look::Plain, true, theme, || Box::new(Deny)))
+                    .child(press("허용", Look::Main, ready, theme, || {
+                        Box::new(Approve)
+                    })),
+            )
+    }
+
+    pub(crate) fn render_dialog(
+        &self,
+        theme: Theme,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if self.palette.is_some() {
+            return None;
+        }
+        let open: ActionOf = || Box::new(Open);
+        let mut note = None;
+        let (role, title, lines, field, buttons) = match &self.works.mode {
+            Mode::Confirm(confirm) => {
+                note.clone_from(&confirm.note);
+                let ready = confirm.word.is_none_or(|word| self.query.trim() == word);
+                let look = match confirm.word {
+                    Some(_) => Look::Danger,
+                    None => Look::Main,
+                };
+                let mut buttons = Vec::new();
+                if let Some(label) = self.other_scope() {
+                    let switch: ActionOf = || Box::new(NextAttention);
+                    buttons.push(press(label, Look::Plain, true, theme, switch));
+                }
+                if !self.empty_clean() {
+                    buttons.push(press(go(confirm), look, ready, theme, open));
+                }
+                let field = confirm
+                    .word
+                    .map(|word| format!("진행하려면 ‘{word}’라고 적으세요."));
+                let lines = confirm.detail.clone();
+                (Role::AlertDialog, confirm.title.clone(), lines, field, buttons)
+            }
+            Mode::Check { cwd, .. } => (
+                Role::Dialog,
+                "이 명령이 성공하면 완료로 봅니다".to_owned(),
+                vec![
+                    "앱이 직접 실행합니다. 응답이 끝날 때마다 다시 확인하고, 비우면 확인을 없앱니다."
+                        .into(),
+                    shorten(&cwd.display().to_string()),
+                ],
+                Some("완료를 확인할 명령".to_owned()),
+                vec![press("확인하기", Look::Main, true, theme, open)],
+            ),
+            Mode::Guide(folder) => (
+                Role::Dialog,
+                "QA하는 쪽에 알려 줄 것".to_owned(),
+                vec![
+                    "이 폴더의 QA마다 함께 보냅니다. 비밀번호는 적지 마세요.".into(),
+                    folder.clone(),
+                ],
+                Some("실행 방법, 열 주소, 꼭 볼 화면".to_owned()),
+                vec![press("저장", Look::Main, true, theme, open)],
+            ),
+            _ => return None,
+        };
+        let muted = color(theme.muted);
+        let panel = popup("dialog", "확인", 520.0, theme)
+            .debug_selector(|| "dialog".into())
+            .role(role)
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .line_height(px(24.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .line_clamp(2)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id("dialog-lines")
+                    .max_h(px(280.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .line_height(px(20.0))
+                    .text_color(muted)
+                    .children(lines),
+            )
+            .children(note.map(|text| {
+                div()
+                    .id("dialog-note")
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(color(theme.background))
+                    .max_h(px(180.0))
+                    .overflow_y_scroll()
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .child(text)
+            }))
+            .map(|el| match field {
+                Some(name) => el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(div().text_size(px(12.0)).child(name))
+                        .child(self.lifted_field(theme)),
+                ),
+                // 키를 받는 곳이라 보이지 않아도 그린다.
+                None => el.child(
+                    div()
+                        .absolute()
+                        .h(px(0.0))
+                        .overflow_hidden()
+                        .child(self.input.clone()),
+                ),
+            })
+            .children(self.works.warning.clone().map(|text| {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(color(theme.attention))
+                    .child(text)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(press("취소", Look::Plain, true, theme, || {
+                        Box::new(Dismiss)
+                    }))
+                    .children(buttons),
+            );
+        Some(
+            div()
+                .id("dialog-behind")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui::black().opacity(0.4))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.dismiss(&Dismiss, window, cx)),
+                )
+                .px(px(24.0))
+                .pb(px(60.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(panel)
+                .with_animation(
+                    "dialog-enter",
+                    Animation::new(LEAVE).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t),
+                ),
+        )
+    }
+}

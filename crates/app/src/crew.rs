@@ -39,7 +39,7 @@ use crate::{
     plan::{turn_effort, turn_model},
     settings::switch,
     theme::{Theme, color},
-    view::{Detail, Jihwi, one_line, popup, row},
+    view::{Detail, Jihwi, one_line},
     work::{Confirm, Mode},
 };
 
@@ -1254,10 +1254,12 @@ impl Jihwi {
     }
 
     fn render_templates(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let templates = keeper::templates().into_iter().enumerate();
+        let templates = keeper::templates();
+        let end = templates.len();
+        let templates = templates.into_iter().enumerate();
         templates
             .map(|(i, (bot, about))| {
-                line(i, self.crew.row == i, bot.name.clone(), theme)
+                line(i, end, self.crew.row == i, bot.name.clone(), theme)
                     .debug_selector(move || format!("template-{i}"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.make_bot(i, window, cx);
@@ -1282,6 +1284,7 @@ impl Jihwi {
         let doing = doing.count();
         let stuck = mine().filter(|e| e.status == Status::Person).count();
         let when = bot.cron.as_deref().map(Cron::describe);
+        let end = ROWS.len();
         let rows = ROWS.iter().enumerate().map(|(i, row)| {
             let row = *row;
             let (name, about, value) = match row {
@@ -1449,7 +1452,7 @@ impl Jihwi {
                 Row::Memory => waiting > 0,
                 _ => false,
             };
-            let body = line(i, self.crew.row == i, format!("{name} {value}"), theme)
+            let body = line(i, end, self.crew.row == i, format!("{name} {value}"), theme)
                 .debug_selector(move || format!("bot-{name}"))
                 .map(|el| match editing {
                     true => el.child(self.render_edit(name, theme)),
@@ -1539,7 +1542,7 @@ impl Jihwi {
             .border_color(color(if on { theme.accent } else { theme.border }))
             .bg(color(theme.background))
             .line_height(px(20.0))
-            .when(on && self.palette.is_none(), |el| {
+            .when(on && !self.field_lifted(), |el| {
                 el.child(self.input.clone())
             })
     }
@@ -1551,7 +1554,7 @@ impl Jihwi {
             return div()
                 .h(px(0.0))
                 .overflow_hidden()
-                .when(self.palette.is_none(), |el| el.child(self.input.clone()))
+                .when(!self.field_lifted(), |el| el.child(self.input.clone()))
                 .into_any_element();
         }
         let editing = self.crew_editing();
@@ -1631,33 +1634,6 @@ impl Jihwi {
         self.keep(settings, cx);
         self.clear_input(window, cx);
     }
-
-    pub(crate) fn render_guide(&self, theme: Theme) -> Option<impl IntoElement + use<>> {
-        let Mode::Guide(folder) = &self.works.mode else {
-            return None;
-        };
-        let line = |text: String| {
-            div()
-                .px(px(10.0))
-                .py(px(3.0))
-                .line_height(px(20.0))
-                .text_color(color(theme.muted))
-                .child(text)
-        };
-        Some(
-            popup("guide", "QA 안내", 520.0, theme)
-                .role(Role::Dialog)
-                .child(
-                    row(theme, false)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("QA하는 쪽에 알려 줄 것"),
-                )
-                .child(line(
-                    "실행 방법, 열 주소, 꼭 볼 화면을 적으세요. 이 폴더의 QA마다 함께 보냅니다. 비밀번호는 적지 마세요.".into(),
-                ))
-                .child(line(folder.clone())),
-        )
-    }
 }
 
 pub(crate) fn last_said(lines: &[Line]) -> Option<String> {
@@ -1676,7 +1652,13 @@ fn act_name(act: Act) -> &'static str {
     }
 }
 
-pub(crate) fn line(at: usize, on: bool, label: String, theme: Theme) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn line(
+    at: usize,
+    end: usize,
+    on: bool,
+    label: String,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(("crew-row", at))
         .role(Role::Button)
@@ -1690,6 +1672,9 @@ pub(crate) fn line(at: usize, on: bool, label: String, theme: Theme) -> gpui::St
         .when(at > 0, |el| {
             el.border_t_1().border_color(color(theme.border))
         })
+        // 카드의 둥근 모서리 밖으로 바탕이 나가지 않게 한다.
+        .when(at == 0, |el| el.rounded_t(px(11.0)))
+        .when(at + 1 == end, |el| el.rounded_b(px(11.0)))
         .when(on, |el| el.bg(color(theme.selection).opacity(0.55)))
         .hover(|el| el.bg(color(theme.selection)))
 }

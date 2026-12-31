@@ -1356,6 +1356,7 @@ impl Jihwi {
             return shell
                 .child(hero)
                 .children(self.over(px(24.0), theme, cx))
+                .children(self.render_dialog(theme, cx))
                 .children(self.render_palette(theme, cx));
         }
         let covered = self.detail != Detail::Closed && self.chats() && self.chat_wide;
@@ -1392,6 +1393,7 @@ impl Jihwi {
                     })),
             )
             .children(self.over(px(bottom + 4.0), theme, cx))
+            .children(self.render_dialog(theme, cx))
             .children(self.render_palette(theme, cx))
     }
 
@@ -1414,10 +1416,6 @@ impl Jihwi {
                 .map(IntoElement::into_any_element),
             self.render_processes(theme, cx)
                 .map(IntoElement::into_any_element),
-            self.render_confirm(theme)
-                .map(IntoElement::into_any_element),
-            self.render_check(theme).map(IntoElement::into_any_element),
-            self.render_guide(theme).map(IntoElement::into_any_element),
             self.render_tune(theme, cx)
                 .map(IntoElement::into_any_element),
             self.render_snooze(theme, cx)

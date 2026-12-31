@@ -4,6 +4,7 @@ pub mod command;
 mod crew;
 mod crew_map;
 mod desk;
+mod dialog;
 mod errand;
 mod flow_edit;
 mod flow_make;

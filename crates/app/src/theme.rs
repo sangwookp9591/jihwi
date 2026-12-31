@@ -19,6 +19,8 @@ pub struct Theme {
     pub muted: u32,
     pub message: u32,
     pub attention: u32,
+    /// 실패와 되돌릴 수 없는 일
+    pub danger: u32,
     pub active: u32,
 }
 
@@ -35,6 +37,7 @@ pub const DARK: Theme = Theme {
     muted: 0x9a9da5,
     message: 0x7aa2f7,
     attention: 0xf5b342,
+    danger: 0xf87171,
     active: 0x4ade80,
 };
 
@@ -51,6 +54,7 @@ pub const LIGHT: Theme = Theme {
     muted: 0x5a5e66,
     message: 0x2f5fd0,
     attention: 0x925400,
+    danger: 0xb42318,
     active: 0x116b32,
 };
 
@@ -135,6 +139,7 @@ mod tests {
                     theme.muted,
                     theme.message,
                     theme.attention,
+                    theme.danger,
                     theme.active,
                 ] {
                     let ratio = contrast(ink, surface);

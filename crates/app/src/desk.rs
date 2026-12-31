@@ -246,6 +246,7 @@ impl Jihwi {
                     .into_any_element(),
             ];
         }
+        let end = entries.len();
         let entries = entries.into_iter().enumerate();
         entries
             .map(|(i, entry)| {
@@ -275,7 +276,7 @@ impl Jihwi {
                         }))
                         .child(name)
                 });
-                line(i, on, label, theme)
+                line(i, end, on, label, theme)
                     .items_start()
                     .debug_selector(move || format!("desk-{i}"))
                     .on_click(cx.listener(move |this, _, _, cx| {

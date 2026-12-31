@@ -2071,7 +2071,10 @@ impl Jihwi {
                                     el.truncate().child(ask.detail.replace('\n', " "))
                                 }
                             }),
-                    ),
+                    )
+                    .when(selected && self.field_in_ask(), |el| {
+                        el.child(self.render_answer(theme).pb(px(6.0)))
+                    }),
             );
         }
         Some(

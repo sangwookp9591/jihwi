@@ -656,11 +656,9 @@ impl Jihwi {
         // 찾거나 고르는 화면에서는 적은 글이 있을 때만 보낼 것이 있다.
         let sends = match self.purpose() {
             Purpose::Compose | Purpose::Instruct | Purpose::Bot => true,
-            Purpose::Find
-            | Purpose::Check
-            | Purpose::EditStep
-            | Purpose::EditCheck
-            | Purpose::Flows => !self.query.is_empty(),
+            Purpose::Find | Purpose::EditStep | Purpose::EditCheck | Purpose::Flows => {
+                !self.query.is_empty()
+            }
             _ => false,
         };
         card(theme)
@@ -675,9 +673,14 @@ impl Jihwi {
                 div()
                     .text_size(px(15.0))
                     .line_height(px(24.0))
-                    // 명령 창이 떠 있으면 입력줄은 그 안에 있다.
-                    .map(|el| match self.palette.is_some() {
-                        true => el.h(px(24.0)),
+                    // 명령 창이나 확인창이 떠 있으면 입력줄은 그 안에 있다.
+                    .map(|el| match self.field_lifted() {
+                        true => el
+                            .h(px(24.0))
+                            .text_color(color(theme.muted))
+                            .when(self.field_in_ask(), |el| {
+                                el.child("위에서 허용하거나 거부하세요")
+                            }),
                         false => el.child(self.input.clone()),
                     }),
             )
@@ -687,7 +690,7 @@ impl Jihwi {
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    .when(self.palette.is_none(), |el| {
+                    .when(self.palette.is_none() && !self.in_dialog(), |el| {
                         el.child(self.render_hints(theme, cx))
                     })
                     .when(sends, |el| el.child(self.render_send("보내기", theme))),

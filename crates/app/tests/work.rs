@@ -4791,3 +4791,68 @@ async fn a_bot_shows_its_own_work_on_the_map(cx: &mut TestAppContext) {
     assert_eq!(app.label(BOT), "사람이 정할 일 1개");
     assert_eq!(app.progress(BOT), Progress::Waiting);
 }
+
+#[gpui::test]
+async fn an_approval_is_answered_on_its_card(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.ask(0, "r1", None);
+    app.wait(500);
+    app.click("press-허용");
+    app.ask(0, "r2", None);
+    // 막 바뀐 요청은 읽을 틈이 지나야 답할 수 있다.
+    app.click("press-거부");
+    assert_eq!(app.calls(), ["0 answer r1 true"]);
+    app.wait(500);
+    app.click("press-거부");
+    app.ask(0, "r3", Some("rm"));
+    app.wait(500);
+    app.click("press-허용");
+    assert_eq!(app.calls(), ["0 answer r2 false"], "낱말을 적어야 허용한다");
+    app.text("rm");
+    app.click("press-허용");
+    assert_eq!(app.calls().last().unwrap(), "0 answer r3 true");
+    app.text("이어서");
+    app.keys("enter");
+    assert!(app.calls().last().unwrap().contains("이어서"));
+}
+
+#[gpui::test]
+async fn the_inbox_is_answered_with_the_mouse(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.ask(0, "r", None);
+    app.keys("escape cmd-i");
+    app.wait(500);
+    assert_eq!(app.purpose(), Purpose::Inbox);
+    app.click("press-허용");
+    assert_eq!(app.calls(), ["0 answer r true"]);
+    app.keys("cmd-n");
+    assert_eq!(
+        app.purpose(),
+        Purpose::Compose,
+        "입력칸이 돌아와 키가 듣는다"
+    );
+}
+
+#[gpui::test]
+async fn a_dialog_is_answered_with_the_mouse(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.keys("cmd-backspace");
+    app.wait(200);
+    app.click("press-취소");
+    assert_ne!(app.purpose(), Purpose::Confirm);
+    app.keys("cmd-backspace");
+    app.wait(200);
+    app.click("press-지우기");
+    assert!(app.jobs().is_empty(), "낱말을 적어야 지운다");
+    app.text("삭제");
+    app.click("press-지우기");
+    assert_eq!(
+        app.jobs(),
+        [Job::Delete {
+            address: "claude:a".into()
+        }]
+    );
+}

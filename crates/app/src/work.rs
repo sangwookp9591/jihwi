@@ -52,7 +52,7 @@ use crate::{
     progress::{CheckState, Progress, RunCheck, usage_text},
     run::{End, Place, last_answer},
     theme::{Theme, Tone, color, tone},
-    view::{ActionOf, Detail, Jihwi, LEAVE, gauge, mark, one_line, popup, row, service},
+    view::{ActionOf, Detail, Jihwi, LEAVE, gauge, mark, one_line, row, service},
 };
 
 /// 요청이 뜨자마자 눌린 키는 앞의 요청에 답하려던 것일 수 있다.
@@ -835,39 +835,6 @@ impl Jihwi {
         self.clear_input(window, cx);
     }
 
-    pub(crate) fn render_check(&self, theme: Theme) -> Option<impl IntoElement + use<>> {
-        let Mode::Check { cwd, .. } = &self.works.mode else {
-            return None;
-        };
-        let line = |text: String| {
-            div()
-                .px(px(10.0))
-                .py(px(3.0))
-                .line_height(px(20.0))
-                .text_color(color(theme.muted))
-                .child(text)
-        };
-        Some(
-            popup("check", "완료 확인", 520.0, theme)
-                .role(Role::Dialog)
-                .child(
-                    row(theme, false)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("이 명령이 성공하면 완료로 봅니다"),
-                )
-                .child(line(
-                    "앱이 직접 실행합니다. 응답이 끝날 때마다 다시 확인하고, 비우면 확인을 없앱니다."
-                        .into(),
-                ))
-                .child(line(shorten(&cwd.display().to_string())))
-                .with_animation(
-                    "check-enter",
-                    Animation::new(LEAVE).with_easing(ease_out_quint()),
-                    |el, t| el.opacity(t),
-                ),
-        )
-    }
-
     pub fn type_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_text(text, window, cx));
@@ -1035,7 +1002,7 @@ impl Jihwi {
             .then_some((node, provider, id))
     }
 
-    fn selected_ask(&self) -> Option<&Ask> {
+    pub(crate) fn selected_ask(&self) -> Option<&Ask> {
         self.selected_work()?.record.asks.front()
     }
 
@@ -1226,7 +1193,7 @@ impl Jihwi {
             },
             Purpose::Answer | Purpose::Inbox => {
                 match self.selected_ask().and_then(|a| a.risk.as_deref()) {
-                    Some(risk) => format!("허용하려면 {risk} 입력 후 ⌘Y"),
+                    Some(risk) => risk.into(),
                     None => "⌘Y 허용, ⌘⇧Y 거부".into(),
                 }
             }
@@ -1263,7 +1230,7 @@ impl Jihwi {
             Purpose::Confirm => match &self.works.mode {
                 Mode::Confirm(Confirm {
                     word: Some(word), ..
-                }) => format!("진행하려면 {word} 입력"),
+                }) => (*word).into(),
                 _ if self.empty_clean() => "tab 쉬는 세션도 포함, esc 취소".into(),
                 _ => "↩ 진행, esc 취소".into(),
             },
@@ -2788,7 +2755,7 @@ impl Jihwi {
             let mut detail = vec!["명령으로 완료를 확인한 세션이 없습니다.".into()];
             if resting > 0 {
                 detail.push(format!(
-                    "완료를 확인하지 않은 쉬는 세션 {resting}개가 있습니다. 쉬는 세션까지 정리하려면 tab을 누르세요."
+                    "완료를 확인하지 않은 쉬는 세션 {resting}개가 있습니다."
                 ));
             }
             detail.push("일하는 중인 세션과 그 세션을 지휘하는 세션은 뺐습니다.".into());
@@ -3351,53 +3318,6 @@ impl Jihwi {
         for work in self.works.list.drain(..) {
             work.agent.close();
         }
-    }
-
-    pub(crate) fn render_confirm(&self, theme: Theme) -> Option<impl IntoElement + use<>> {
-        let Mode::Confirm(confirm) = &self.works.mode else {
-            return None;
-        };
-        let lines = confirm.detail.iter().map(|line| {
-            div()
-                .px(px(10.0))
-                .py(px(3.0))
-                .line_height(px(20.0))
-                .text_color(color(theme.muted))
-                .truncate()
-                .child(line.clone())
-        });
-        let note = confirm.note.as_ref().map(|text| {
-            div()
-                .id("confirm-note")
-                .mx(px(10.0))
-                .my(px(4.0))
-                .p(px(8.0))
-                .rounded(px(5.0))
-                .bg(color(theme.background))
-                .max_h(px(180.0))
-                .overflow_y_scroll()
-                .text_size(px(12.0))
-                .line_height(px(18.0))
-                .text_color(color(theme.text))
-                .child(text.clone())
-        });
-        Some(
-            popup("confirm", "확인", 520.0, theme)
-                .role(Role::AlertDialog)
-                .border_color(color(theme.attention))
-                .child(
-                    row(theme, false)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(div().truncate().child(confirm.title.clone())),
-                )
-                .children(lines)
-                .children(note)
-                .with_animation(
-                    "confirm-enter",
-                    Animation::new(LEAVE).with_easing(ease_out_quint()),
-                    |el, t| el.opacity(t),
-                ),
-        )
     }
 
     pub(crate) fn render_draft(
@@ -4363,7 +4283,10 @@ impl Jihwi {
                                 .text_size(px(12.0))
                                 .line_height(px(18.0))
                                 .child(ask.detail.clone()),
-                        ),
+                        )
+                        .when(self.purpose() == Purpose::Answer, |el| {
+                            el.child(self.render_answer(theme))
+                        }),
                 )
             }))
             .into_any_element()
