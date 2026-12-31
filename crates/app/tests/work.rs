@@ -15,15 +15,17 @@ use jihwi_app::{
 };
 use jihwi_core::{
     control::Job,
+    errand::{self, Errand, Item, Mark, Status, Task},
     hook::Delivery,
     host::{Found, Kept},
     keeper::{self, Order},
+    memory,
     model::{Certainty, Fact, LinkKind},
     plan::{Kind, Pattern, Piece, Plan},
     qa::Tool,
     review::Verdict,
     routing::Duty,
-    run::{Phase, Run},
+    run::{Journal, Phase, Run},
     session::{Agent, Ask, Choice, Grant, Line, Provider, Record, Spec, State, Update, Wants},
     transcript::{Usage, Vital},
     verify::Outcome,
@@ -2911,9 +2913,13 @@ async fn a_schedule_runs_once_and_the_next_flow_follows(cx: &mut TestAppContext)
         "확인한 결과는 앱이 합친다"
     );
     assert_eq!(
-        app.library(&repo).memory("tidy").trim(),
-        "- 문서는 docs에 있다"
+        app.library(&repo).memory("tidy"),
+        "",
+        "승인 전에는 쓰지 않는다"
     );
+    let found = app.library(&repo).memories("tidy").unwrap().remove(0);
+    assert_eq!(found.text, "문서는 docs에 있다");
+    assert!(found.source.contains('#'), "{}", found.source);
     assert_eq!(app.started(), 2, "끝나면 뒤 워크플로우가 시작한다");
     let next = app.log.lock().unwrap().specs[1].prompt.clone();
     assert!(next.contains("정리함"), "앞의 결과를 받는다: {next}");
@@ -4258,6 +4264,7 @@ async fn bot_opens_a_session_within_the_grant(cx: &mut TestAppContext) {
     app.library(&repo).save_bot(&bot).unwrap();
     app.keys("escape escape cmd-shift-b escape");
     let log = app.deciders(vec![order(keeper::Act::Job, "문서 고치기")]);
+    let asked = app.inspectors(vec![verdict(Mark::Pass)]);
     app.event(key, Update::Text("끝".into()));
     app.event(key, Update::Idle);
     app.wait(100);
@@ -4281,11 +4288,18 @@ async fn bot_opens_a_session_within_the_grant(cx: &mut TestAppContext) {
         1,
         "봇이 띄운 세션은 봇이 돌보지 않는다"
     );
-    assert!(
-        app.calls().iter().any(|c| c.starts_with("0 send")),
-        "결과를 돌려준다"
-    );
-    assert!(app.library(&repo).memory("manager").contains("docs에 있음"));
+    assert_eq!(asked.lock().unwrap().0.len(), 1, "다른 모델이 확인한다");
+    assert_eq!(app.label("claude:hand"), "완료 기준 확인됨");
+    assert!(app.calls().is_empty(), "다음 순번에 전한다");
+    app.now();
+    let calls = app.calls();
+    let told = calls.iter().filter(|c| c.starts_with("0 send"));
+    assert_eq!(told.count(), 1, "결과를 돌려준다: {calls:?}");
+    app.event(key, Update::Idle);
+    app.now();
+    assert!(app.calls().is_empty(), "두 번 보내지 않는다");
+    let found = app.library(&repo).memories("manager").unwrap().remove(0);
+    assert_eq!(found.status, memory::Status::Candidate);
 }
 
 #[gpui::test]
@@ -4300,12 +4314,15 @@ async fn bots_are_made_changed_and_removed_in_the_app(cx: &mut TestAppContext) {
     app.keys("cmd-a");
     app.text("화면 봇");
     app.keys("enter");
+    app.row(13);
     app.click("bot-직접 일할 때의 권한");
+    app.row(11);
     app.click("bot-모델");
     let bot = app.library(&repo).bots().0.remove(0);
     assert_eq!((bot.name.as_str(), bot.grant), ("화면 봇", Grant::Edits));
     assert_eq!(bot.model.as_deref(), Some("opus"));
 
+    app.row(5);
     app.click("bot-맡은 세션");
     app.keys("enter");
     app.keys("escape");
@@ -4361,4 +4378,332 @@ async fn bot_only_suggests_to_a_session_outside(cx: &mut TestAppContext) {
     app.click("session-claude:out");
     app.click("care-do");
     assert_eq!(app.typed(), "테스트도 추가하세요", "사람이 보고 보낸다");
+}
+
+type Asked = Arc<Mutex<(Vec<String>, Vec<errand::Verdict>)>>;
+
+fn verdict(mark: Mark) -> errand::Verdict {
+    errand::Verdict {
+        items: vec![Item {
+            what: "문서가 있음".into(),
+            mark,
+            proof: "docs/a.md를 봄".into(),
+        }],
+    }
+}
+
+/// 봇에게 맡길 일 하나
+fn chore(repo: &Repo, key: &str) -> Task {
+    Task {
+        key: key.into(),
+        bot: "manager".into(),
+        goal: "문서 고치기".into(),
+        done_when: "docs/a.md가 있음".into(),
+        folder: repo.top().to_owned(),
+        grant: Grant::Edits,
+        back: None,
+    }
+}
+
+impl App {
+    /// 완료 기준을 차례로 판정한다. 다 쓰면 통과다.
+    fn inspectors(&mut self, verdicts: Vec<errand::Verdict>) -> Asked {
+        let kept: Asked = Arc::new(Mutex::new((Vec::new(), verdicts)));
+        let log = kept.clone();
+        self.view.update(&mut self.cx, |view, _| {
+            view.replace_inspect(Arc::new(move |_, _, prompt, _| {
+                let mut log = log.lock().unwrap();
+                log.0.push(prompt.into());
+                Ok(match log.1.is_empty() {
+                    true => verdict(Mark::Pass),
+                    false => log.1.remove(0),
+                })
+            }));
+        });
+        kept
+    }
+
+    /// 지금 시각으로 한 번 돈다.
+    fn now(&mut self) {
+        self.view.update(&mut self.cx, |view, cx| {
+            view.flow_tick(&jiff::Zoned::now(), cx)
+        });
+        self.cx.run_until_parked();
+        self.wait(50);
+    }
+
+    fn errands(&self) -> Vec<Errand> {
+        self.view.read_with(&self.cx, |v, _| v.errands().to_vec())
+    }
+
+    fn journal(&self, repo: &Repo) -> Journal {
+        Journal::open(&repo.0.join("runs.sqlite")).unwrap()
+    }
+
+    /// 봇 화면의 그 줄까지 내려간다.
+    fn row(&mut self, at: usize) {
+        for _ in 0..20 {
+            self.keys("up");
+        }
+        for _ in 0..at {
+            self.keys("down");
+        }
+    }
+
+    /// 봇에게 일을 하나 맡기고 세션을 띄운다.
+    fn give(&mut self, repo: &Repo, verdicts: Vec<errand::Verdict>) -> Asked {
+        self.load_flows(repo, &[]);
+        self.reviewers(Vec::new());
+        let asked = self.inspectors(verdicts);
+        let [(bot, _), ..] = keeper::templates();
+        self.library(repo).save_bot(&bot).unwrap();
+        let now = jiff::Timestamp::now().as_second();
+        self.journal(repo)
+            .add_errand(&chore(repo, "a"), now)
+            .unwrap();
+        self.keys("cmd-shift-b escape");
+        self.now();
+        // 장부를 다시 읽은 다음 순번에 시작한다.
+        self.now();
+        assert_eq!(self.sessions(), 1);
+        self.event(
+            0,
+            Update::Started {
+                address: "claude:hand".into(),
+                model: None,
+            },
+        );
+        self.calls();
+        asked
+    }
+
+    fn reply(&mut self, text: &str) {
+        self.event(0, Update::Working);
+        self.event(0, Update::Text(text.into()));
+        self.event(0, Update::Idle);
+        self.wait(100);
+    }
+}
+
+#[gpui::test]
+async fn a_failed_errand_goes_back_until_a_person_is_needed(cx: &mut TestAppContext) {
+    let repo = Repo::new("errand-fail");
+    let mut app = App::open(cx).await;
+    let asked = app.give(&repo, vec![verdict(Mark::Fail); 3]);
+    app.reply("다 했습니다");
+    assert!(asked.lock().unwrap().0[0].contains("docs/a.md가 있음"));
+    let calls = app.calls();
+    assert!(calls[0].contains("아직 끝나지 않았습니다"), "{calls:?}");
+    assert_eq!(app.errands()[0].attempts, 2);
+    app.reply("고쳤습니다");
+    assert_eq!(app.calls().len(), 1);
+    app.reply("또 고쳤습니다");
+    assert!(app.calls().is_empty(), "세 번 뒤에는 사람에게 넘긴다");
+    assert_eq!(app.errands()[0].status, Status::Person);
+    assert_eq!(app.label("claude:hand"), "사람이 정해야 함");
+    app.now();
+    assert_eq!(app.sessions(), 1, "사람이 정하기 전에는 다시 하지 않는다");
+
+    // 사람이 이어서 시킨 것도 같은 기준으로 확인한다.
+    app.reply("사람이 알려 준 대로 고쳤습니다");
+    assert_eq!(app.errands()[0].status, Status::Done);
+    assert_eq!(app.label("claude:hand"), "완료 기준 확인됨");
+    app.event(0, Update::Working);
+    app.event(0, Update::Idle);
+    assert_eq!(app.errands()[0].status, Status::Done);
+}
+
+#[gpui::test]
+async fn what_nobody_could_check_waits_for_a_person(cx: &mut TestAppContext) {
+    let repo = Repo::new("errand-unknown");
+    let mut app = App::open(cx).await;
+    app.give(&repo, vec![verdict(Mark::Unknown)]);
+    app.reply("다 했습니다");
+    assert!(app.calls().is_empty(), "추측으로 돌려보내지 않는다");
+    assert_eq!(app.errands()[0].status, Status::Person);
+
+    app.click("봇");
+    app.click("bot-맡은 일");
+    app.click("desk-0-끝난 것으로 하기");
+    let done = app.errands().remove(0);
+    assert_eq!(
+        (done.status, done.note.as_str()),
+        (Status::Done, "사람이 받아들임")
+    );
+    app.click("desk-0-기록 지우기");
+    assert!(app.errands().is_empty());
+}
+
+#[gpui::test]
+async fn an_errand_can_be_dropped_and_given_again(cx: &mut TestAppContext) {
+    let repo = Repo::new("errand-drop");
+    let mut app = App::open(cx).await;
+    let asked = app.give(&repo, Vec::new());
+    app.event(0, Update::Working);
+    app.click("봇");
+    app.keys("enter right enter");
+    assert_eq!(app.errands()[0].status, Status::Dropped);
+    let calls = app.calls();
+    assert_eq!(calls.len(), 1, "도는 세션을 멈춘다: {calls:?}");
+    app.event(0, Update::Idle);
+    app.wait(100);
+    assert!(
+        asked.lock().unwrap().0.is_empty(),
+        "그만둔 일은 확인하지 않는다"
+    );
+
+    app.click("desk-0-다시 맡기기");
+    assert_eq!(app.sessions(), 2);
+    let spec = app.log.lock().unwrap().specs[1].clone();
+    assert_eq!(spec.grant, Grant::Edits);
+    assert_eq!(app.errands()[0].attempts, 1);
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Crew, "봇 설정으로 돌아간다");
+}
+
+#[gpui::test]
+async fn a_lost_errand_moves_to_a_new_session(cx: &mut TestAppContext) {
+    let repo = Repo::new("errand-lost");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    let [(bot, _), ..] = keeper::templates();
+    app.library(&repo).save_bot(&bot).unwrap();
+    let journal = app.journal(&repo);
+    let id = journal.add_errand(&chore(&repo, "a"), 0).unwrap().unwrap();
+    assert!(journal.add_errand(&chore(&repo, "a"), 0).unwrap().is_none());
+    journal.claim_errand(id, "claude:gone", 0).unwrap();
+    app.keys("cmd-shift-b escape");
+    app.now();
+    app.now();
+    assert_eq!(app.sessions(), 1);
+    let spec = app.log.lock().unwrap().specs[0].clone();
+    assert!(
+        spec.prompt.contains("맡은 세션이 사라짐"),
+        "{}",
+        spec.prompt
+    );
+    assert_eq!(app.errands()[0].attempts, 2);
+    app.now();
+    assert_eq!(app.sessions(), 1, "맡은 세션이 있으면 또 띄우지 않는다");
+
+    app.event(0, Update::Broken("로그인이 풀림".into()));
+    app.now();
+    assert_eq!(app.sessions(), 2);
+    let spec = app.log.lock().unwrap().specs[1].clone();
+    assert!(spec.prompt.contains("로그인이 풀림"), "{}", spec.prompt);
+}
+
+#[gpui::test]
+async fn a_check_lost_by_a_restart_runs_again(cx: &mut TestAppContext) {
+    let repo = Repo::new("errand-restart");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    let asked = app.inspectors(Vec::new());
+    let journal = app.journal(&repo);
+    let now = jiff::Timestamp::now().as_second();
+    let id = journal
+        .add_errand(&chore(&repo, "a"), now)
+        .unwrap()
+        .unwrap();
+    journal.claim_errand(id, "claude:a", now).unwrap();
+    app.edit_settings(|s| {
+        s.hands.insert("claude:a".into(), "manager".into());
+    });
+    let old = kept("claude:a", Some("h"), true);
+    let (spec, log) = (old.spec.clone(), app.log.clone());
+    app.restart_with(vec![old], move |_| {
+        let mut base = Record::new(spec.clone(), "claude:a".into());
+        base.state = State::Idle;
+        base.lines.push(Line::Agent("앞서 끝냄".into()));
+        let back = serde_json::json!({"base": base, "missed": Vec::<Update>::new()});
+        Found::Live(
+            Box::new(Mock(0, log.clone())),
+            serde_json::from_value(back).unwrap(),
+        )
+    });
+    app.now();
+    app.now();
+    assert_eq!(asked.lock().unwrap().0.len(), 1);
+    assert_eq!(app.errands()[0].status, Status::Done);
+}
+
+#[gpui::test]
+async fn a_scheduled_errand_runs_once_and_never_piles_up(cx: &mut TestAppContext) {
+    let repo = Repo::new("errand-cron");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    app.reviewers(Vec::new());
+    app.inspectors(Vec::new());
+    app.edit_settings(|s| s.recent_folders = vec![repo.top().display().to_string()]);
+    app.click("봇");
+    app.click("template-3");
+    app.row(10);
+    app.click("bot-저절로 시작");
+    assert!(app.warning().contains("먼저 정하세요"), "{}", app.warning());
+    app.row(7);
+    app.click("bot-매번 할 일");
+    app.keys("cmd-a");
+    app.text("어제 바뀐 것 정리");
+    app.keys("enter");
+    app.row(8);
+    app.click("bot-일할 폴더");
+    app.keys("enter");
+    app.row(9);
+    app.click("bot-시작할 때");
+    app.keys("cmd-a");
+    app.text("아무 때나");
+    app.keys("enter");
+    assert!(app.warning().contains("매일 9:00"), "{}", app.warning());
+    app.keys("cmd-a");
+    app.text("매일 9:00");
+    app.keys("enter");
+    app.row(10);
+    app.click("bot-저절로 시작");
+    let bot = app.library(&repo).bots().0.remove(0);
+    assert!(bot.on, "{}", app.warning());
+    assert_eq!(bot.folder, Some(repo.top()));
+
+    app.tick("2027-01-05T08:59:00");
+    let before = app.sessions();
+    app.tick("2027-01-06T08:59:00");
+    app.tick("2027-01-06T09:00:00");
+    app.tick("2027-01-06T09:00:01");
+    assert_eq!(app.sessions(), before.max(1), "앞의 일이 남아 거른다");
+    let spec = app.log.lock().unwrap().specs[0].clone();
+    assert!(spec.prompt.starts_with("어제 바뀐 것 정리"));
+    assert_eq!(spec.grant, bot.grant);
+    assert_eq!(app.errands().len(), 1);
+
+    app.click("bot-저절로 시작");
+    app.say(0, "정리함");
+    app.wait(100);
+    assert_eq!(app.errands()[0].status, Status::Done);
+    app.tick("2027-01-07T09:00:00");
+    assert_eq!(app.errands().len(), 1, "끄면 시작하지 않는다");
+}
+
+#[gpui::test]
+async fn a_person_decides_what_a_bot_remembers(cx: &mut TestAppContext) {
+    let repo = Repo::new("errand-memory");
+    let mut app = App::open(cx).await;
+    app.give(&repo, Vec::new());
+    app.reply("끝\n기억: 문서는 docs에 있음\n기억: 배포는 make ship");
+    assert_eq!(app.library(&repo).memory("manager"), "");
+    app.click("봇");
+    app.click("bot-기억");
+    app.click("desk-0-쓰기");
+    app.click("desk-0-버리기");
+    let memory = app.library(&repo).memory("manager");
+    assert_eq!(memory.lines().count(), 1, "{memory}");
+    app.text("테스트는 make test로 돌림");
+    app.keys("enter");
+    let memory = app.library(&repo).memory("manager");
+    assert!(
+        memory.contains("make test"),
+        "사람이 적은 것은 바로 쓴다: {memory}"
+    );
+    app.text("password=hunter2hunter2");
+    app.keys("enter");
+    assert!(!app.library(&repo).memory("manager").contains("hunter2"));
+    assert!(!app.warning().is_empty());
 }

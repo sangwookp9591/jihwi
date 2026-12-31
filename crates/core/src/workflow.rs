@@ -27,11 +27,10 @@ use crate::{
 };
 
 /// 사람이 직접 시작하지 않은 실행의 하루 상한. 잘못 만든 발동이 구독을 다 쓰지 않게 한다.
-pub(crate) const PER_DAY: u32 = 20;
+pub const PER_DAY: u32 = 20;
 /// 워크플로우가 워크플로우를 부르는 깊이
 pub const MAX_DEPTH: u32 = 8;
 const INPUT_LIMIT: usize = 8000;
-const MEMORIES: usize = 40;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -283,6 +282,19 @@ pub struct Bot {
     /// 봇이 직접 일하는 세션에 줄 권한. 워크플로우의 단계는 워크플로우에서 정한 범위를 따른다.
     #[serde(default, skip_serializing_if = "is_ask")]
     pub grant: Grant,
+    /// 맡은 일이 끝났다고 볼 기준. 비어 있으면 맡긴 일에서 요구한 것이 기준이다.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub done_when: String,
+    /// 정해 둔 때마다 할 일
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub duty: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    /// 일정대로 저절로 시작할지
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on: bool,
 }
 
 fn is_ask(grant: &Grant) -> bool {
@@ -472,7 +484,7 @@ impl Workflow {
                 }
                 // 밖에서 온 글이 기억에 남으면 다음 실행까지 속일 수 있다.
                 if !fire.external {
-                    role += "\n\n다음 실행에도 쓸 사실을 새로 알았으면 답에 `기억: ` 으로 시작하는 한 줄로 적으세요.";
+                    role += "\n\n다음 실행에도 쓸 사실을 새로 알았으면 답에 `기억: ` 으로 시작하는 한 줄로 적으세요. 사람이 승인한 뒤에 쓰입니다.";
                 }
             }
             let mut after = all(&node.after);
@@ -716,8 +728,8 @@ impl Library {
         self.root.join("bots").join(format!("{id}.toml"))
     }
 
-    fn memory_file(&self, id: &str) -> PathBuf {
-        self.root.join("bots").join(format!("{id}.md"))
+    pub(crate) fn bots_folder(&self) -> PathBuf {
+        self.root.join("bots")
     }
 
     /// 읽은 것과 읽지 못한 이유. 하나가 틀려도 나머지는 쓴다.
@@ -736,10 +748,6 @@ impl Library {
             bot.id = id.to_owned();
             Ok(bot)
         })
-    }
-
-    pub fn memory(&self, bot: &str) -> String {
-        std::fs::read_to_string(self.memory_file(bot)).unwrap_or_default()
     }
 
     pub fn save(&self, flow: &Workflow) -> Result<()> {
@@ -769,40 +777,7 @@ impl Library {
 
     pub fn remove_bot(&self, id: &str) -> Result<()> {
         std::fs::remove_file(self.bot_file(id))?;
-        std::fs::remove_file(self.memory_file(id)).ok();
-        Ok(())
-    }
-
-    /// 답에 적은 `기억:` 줄을 봇의 기억에 더한다. 많아지면 오래된 것부터 버린다.
-    pub fn remember(&self, bot: &str, answer: &str) -> Result<()> {
-        let new = answer.lines().filter_map(|l| {
-            let fact = l.trim().trim_start_matches("- ").strip_prefix("기억:")?;
-            Some(fact.trim().chars().take(300).collect::<String>())
-        });
-        let new: Vec<String> = new.filter(|f| !f.is_empty()).collect();
-        if new.is_empty() {
-            return Ok(());
-        }
-        let old = self.memory(bot);
-        let mut facts: Vec<String> = old
-            .lines()
-            .filter_map(|l| Some(l.strip_prefix("- ")?.to_owned()))
-            .collect();
-        for fact in new {
-            facts.retain(|f| *f != fact);
-            facts.push(fact);
-        }
-        let from = facts.len().saturating_sub(MEMORIES);
-        let lines: Vec<String> = facts[from..].iter().map(|f| format!("- {f}\n")).collect();
-        write(&self.memory_file(bot), &lines.concat())
-    }
-
-    pub fn forget_memory(&self, bot: &str) -> Result<()> {
-        let file = self.memory_file(bot);
-        if file.exists() {
-            std::fs::remove_file(file)?;
-        }
-        Ok(())
+        self.forget_memory(id)
     }
 
     /// 웹훅의 비밀값. 정의 파일과 따로 두어 정의를 남에게 보여줘도 새지 않는다.
@@ -1023,7 +998,7 @@ fn read_all<T>(folder: &Path, parse: impl Fn(&str, &str) -> Result<T>) -> (Vec<T
 }
 
 /// 읽는 쪽이 반만 쓴 파일을 보지 않게 바꿔치기한다. 이 컴퓨터의 다른 사용자는 읽지 못한다.
-fn write(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write(path: &Path, text: &str) -> Result<()> {
     let folder = path.parent().context("폴더 없음")?;
     std::fs::create_dir_all(folder)?;
     let temporary = path.with_extension("tmp");

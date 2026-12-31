@@ -68,8 +68,11 @@ impl Jihwi {
             Some(Phase::Accepted) => return Progress::Answered,
             _ => {}
         }
-        if self.reviewing(&node.address) {
+        if self.reviewing(&node.address) || self.errand_judging(&node.address) {
             return Progress::Checking;
+        }
+        if self.errand_passed(&node.address) {
+            return Progress::Passed;
         }
         // 봇이 뒤에 본 것은 실패가 아니라 제안이다.
         if self.care_label(&node.address).is_none()
@@ -223,6 +226,11 @@ impl Jihwi {
             }
         }
         self.ask_sessions(cx);
+    }
+
+    pub(crate) fn checking(&self, address: &str) -> bool {
+        let check = self.checks.get(address).map(|c| &c.state);
+        matches!(check, Some(CheckState::Running(_)))
     }
 
     /// 완료 명령을 앱이 돌려 본 결과

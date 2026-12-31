@@ -131,6 +131,7 @@ pub struct Jihwi {
     /// 다음 새 작업을 할 봇
     pub(crate) bot_next: Option<String>,
     pub(crate) crew: crate::crew::Crew,
+    pub(crate) errands: crate::errand::Errands,
     /// 앱을 켠 뒤로 응답이 끝난 세션
     pub(crate) answered: HashSet<String>,
     /// 밖에서 시작한 세션마다 마지막으로 본 답
@@ -261,6 +262,7 @@ impl Jihwi {
             method_next: None,
             bot_next: None,
             crew: Default::default(),
+            errands: Default::default(),
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
             notice: Some("세션을 찾는 중".into()),
@@ -2211,7 +2213,14 @@ impl Jihwi {
             Purpose::Crew => {
                 return vec![
                     arrows("↑↓", "항목"),
-                    arrows("←→", "바꾸기"),
+                    arrows(
+                        "←→",
+                        if self.crew.leaf == crate::desk::Leaf::Setup {
+                            "바꾸기"
+                        } else {
+                            "단추"
+                        },
+                    ),
                     ("tab".into(), "다음 봇", Some(|| Box::new(NextAttention))),
                     enter("누르기"),
                     close,

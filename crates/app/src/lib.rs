@@ -2,6 +2,8 @@ mod after;
 mod bot;
 pub mod command;
 mod crew;
+mod desk;
+mod errand;
 mod flow_edit;
 mod flow_make;
 mod flow_view;

@@ -1726,6 +1726,7 @@ impl Journal {
              );",
         )?;
         db.execute_batch(crate::flowlog::TABLES)?;
+        db.execute_batch(crate::errand::TABLES)?;
         Ok(Self { db })
     }
 

@@ -176,24 +176,6 @@ fn workflows_cannot_wait_for_each_other_forever() {
 }
 
 #[test]
-fn a_bot_keeps_only_recent_memories() {
-    let folder = Folder::new("memory");
-    let library = Library::new(folder.0.clone());
-    for i in 0..45 {
-        library
-            .remember("fixer", &format!("고침\n기억: 사실 {i}\n끝"))
-            .unwrap();
-    }
-    library
-        .remember("fixer", "기억: 사실 44\n- 기억: 사실 10")
-        .unwrap();
-    let memory = library.memory("fixer");
-    assert_eq!(memory.lines().count(), 40);
-    assert!(memory.ends_with("- 사실 44\n- 사실 10\n"), "{memory}");
-    assert!(!memory.contains("사실 4\n"), "오래된 것부터 버린다");
-}
-
-#[test]
 fn calls_from_a_skill_are_taken_once() {
     let folder = Folder::new("inbox");
     let library = Library::new(folder.0.clone());

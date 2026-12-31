@@ -114,7 +114,7 @@ impl Review {
 }
 
 /// 어디에 맡길지
-enum Judge {
+pub(crate) enum Judge {
     Model { by: Assigned, role: String },
     Session(usize),
 }
@@ -161,6 +161,7 @@ impl Jihwi {
 
     /// 세션의 주소가 바뀌거나 새 세션이 일을 이어받으면 정한 것도 따라간다.
     pub(crate) fn move_review(&mut self, old: &str, new: &str) {
+        self.move_errands(old, new);
         if let Some(review) = self.reviews.remove(old) {
             self.reviews.insert(new.to_owned(), review);
         }
@@ -173,6 +174,8 @@ impl Jihwi {
     /// 끝낸 세션에 정한 것을 치운다.
     pub(crate) fn end_reviews(&mut self, ended: &[String]) {
         for address in ended {
+            self.stir_errand(address);
+            self.stick_errand(address, "맡은 세션을 끝냄");
             if let Some(mut review) = self.reviews.remove(address) {
                 review.stop();
             }
@@ -218,6 +221,7 @@ impl Jihwi {
 
     /// 세션이 다시 일을 시작했으면 앞의 리뷰는 옛 변경을 본 것이다.
     pub(crate) fn drop_review(&mut self, address: &str) {
+        self.stir_errand(address);
         let Some(review) = self.reviews.get_mut(address) else {
             return;
         };
@@ -256,7 +260,9 @@ impl Jihwi {
         let Ok(outcome) = outcome else {
             return;
         };
-        if self.rule_of(address).is_none() && self.qa_of(address).is_none() {
+        // 봇이 맡은 일은 리뷰를 정하지 않았어도 명령이 실패한 채로 끝내지 않는다.
+        let hand = self.works.settings.hands.contains_key(address);
+        if self.rule_of(address).is_none() && self.qa_of(address).is_none() && !hand {
             self.look_after(address, cx);
             return;
         }
@@ -562,7 +568,7 @@ impl Jihwi {
     }
 
     /// `qa`면 서버와 브라우저를 띄울 수 있는 쪽을, 아니면 만든 쪽과 다른 구독을 먼저 본다.
-    fn judge_of(&self, address: &str, by: &Reviewer, qa: bool) -> Result<Judge> {
+    pub(crate) fn judge_of(&self, address: &str, by: &Reviewer, qa: bool) -> Result<Judge> {
         let maker = Provider::of(address);
         let auto = |role: String| -> Result<Judge> {
             let need = Need::from(Duty::T2Judge);
@@ -812,6 +818,7 @@ impl Jihwi {
     }
 
     pub(crate) fn call_person(&mut self, address: &str, why: String, cx: &mut Context<Self>) {
+        self.stick_errand(address, &why);
         let label = self.node(address).map(|n| crate::view::one_line(&n.label));
         let label = label.unwrap_or_else(|| address.to_owned());
         self.works.warning = Some(format!("{label}: {why}"));

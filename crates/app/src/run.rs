@@ -404,6 +404,7 @@ impl Jihwi {
             self.runs.journal = Some(journal);
             runs
         });
+        self.load_errands();
         let (runs, broken) = match loaded {
             Ok(loaded) => loaded,
             Err(e) => {

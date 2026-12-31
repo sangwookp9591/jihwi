@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -22,6 +22,7 @@ use jihwi_app::{
 };
 use jihwi_core::{
     budget::BudgetState,
+    errand::Task,
     model::{Certainty, Fact, LinkKind},
     planner,
     routing::Rules,
@@ -592,6 +593,49 @@ fn trust(
     Ok(())
 }
 
+/// 관리 봇의 장부와 기억을 지어낸다.
+fn errands(file: &Path, home: &Path, shop: &Path) -> anyhow::Result<()> {
+    let journal = Journal::open(file)?;
+    let now = jiff::Timestamp::now().as_second();
+    let goals = [
+        ("done", "환불 화면의 문구를 새 용어집에 맞추기"),
+        ("work", "주문 API 문서에 새 오류 코드 더하기"),
+        ("person", "결제 실패 알림을 메일로도 보내기"),
+    ];
+    for (key, goal) in goals {
+        let task = Task {
+            key: key.into(),
+            bot: "manager".into(),
+            goal: goal.into(),
+            done_when: String::new(),
+            folder: shop.to_owned(),
+            grant: Default::default(),
+            back: None,
+        };
+        let id = journal.add_errand(&task, now)?.unwrap_or_default();
+        journal.claim_errand(id, key, now)?;
+        match key {
+            "done" => {
+                let proof = "- 통과: 문구 12개를 바꿈 (refund.ko.json에서 새 용어를 봄)\n- 통과: 테스트 (make test가 코드 0으로 끝남)";
+                journal.finish_errand(id, key, proof, "", now)?;
+            }
+            "person" => {
+                let why = "- 확인 못 함: 메일이 실제로 도착함 (보내는 서버에 접근할 수 없음)";
+                journal.stop_errand(id, key, why)?;
+            }
+            _ => {}
+        }
+    }
+    let library = Library::new(home.to_owned());
+    library.remember(
+        "manager",
+        "끝\n기억: 테스트는 make test로 돌린다",
+        "환불 문구 바꾸기",
+    )?;
+    library.teach("manager", "용어집은 docs/terms.md에 있다")?;
+    Ok(())
+}
+
 /// 에러 대응 예시로 흐름, 단계 설정, 지난 실행을 찍는다.
 fn flows(
     cx: &mut HeadlessAppContext,
@@ -673,7 +717,10 @@ fn flows(
     // 아무것도 없는 화면에서 이름을 적고 단계를 더한다.
     let window = show(cx, &sample(), theme)?;
     let any = window.into();
+    let desk = root.join("desk.sqlite");
+    errands(&desk, &root.join("empty"), &shop)?;
     window.update(cx, |view, _, cx| {
+        view.load_runs(&desk, root.join("grounds"));
         view.load_flows(root.join("empty"), None, cx)
     })?;
     // 봇을 만들고 맡길 세션을 고른다.
@@ -689,9 +736,18 @@ fn flows(
     let go: fn() -> Box<dyn gpui::Action> = || Box::new(Open);
     let next: fn() -> Box<dyn gpui::Action> = || Box::new(MoveDown);
     crew(&[|| Box::new(command::Crew)], "bots-new")?;
-    crew(&[go, next, next, go, go, next, go], "bots-group")?;
-    crew(&[|| Box::new(command::Dismiss)], "bots")?;
-    crew(&[next; 6], "bots-last")?;
+    let up: fn() -> Box<dyn gpui::Action> = || Box::new(MoveUp);
+    let back: fn() -> Box<dyn gpui::Action> = || Box::new(command::Dismiss);
+    crew(
+        &[go, next, next, next, next, next, go, go, next, go],
+        "bots-group",
+    )?;
+    crew(&[back], "bots")?;
+    crew(&[next; 9], "bots-last")?;
+    crew(&[up; 14], "bots-top")?;
+    crew(&[go], "bots-errands")?;
+    crew(&[back, next, go], "bots-memory")?;
+    crew(&[back], "bots-back")?;
     crew(&[|| Box::new(command::Dismiss)], "bots-left")?;
     let steps: [(&str, &str); 4] = [
         ("", "flow-new"),

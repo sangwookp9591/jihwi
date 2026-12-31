@@ -41,12 +41,18 @@ pub(crate) enum Page {
     Worker,
     /// 봇 화면에서 고르는 맡길 세션과 폴더
     Group,
+    /// 봇이 정해 둔 일을 할 폴더
+    Place,
     Give,
     Split,
     Snooze,
 }
 
 impl Page {
+    fn in_crew(self) -> bool {
+        matches!(self, Self::Group | Self::Place)
+    }
+
     fn title(self) -> &'static str {
         match self {
             Page::Root => "",
@@ -58,6 +64,7 @@ impl Page {
             Page::Keeper => "맡을 봇",
             Page::Worker => "일할 봇",
             Page::Group => "맡길 세션",
+            Page::Place => "일할 폴더",
             Page::Give => "끝나면 결과 넘기기",
             Page::Split => "여러 에이전트에 나누기",
             Page::Snooze => "나중에 보기",
@@ -91,6 +98,8 @@ enum Do {
     KeepSession(String, String),
     Worker(Option<String>),
     Bots,
+    Place(String),
+    FindPlace,
     Give(usize),
     Split(Option<Pattern>),
     Snooze(usize),
@@ -175,7 +184,7 @@ impl Jihwi {
     pub(crate) fn settle_menu(&mut self) {
         let fits = match &self.menu {
             Some(menu) if menu.draft => self.in_draft(),
-            Some(menu) if menu.page == Page::Group => self.in_crew(),
+            Some(menu) if menu.page.in_crew() => self.in_crew(),
             _ => self.browsing(),
         };
         if !fits || self.palette.is_some() {
@@ -188,7 +197,7 @@ impl Jihwi {
         let Some(menu) = &mut self.menu else {
             return false;
         };
-        if matches!(menu.page, Page::Root | Page::Group) || menu.draft {
+        if menu.page == Page::Root || menu.page.in_crew() || menu.draft {
             self.menu = None;
         } else {
             menu.page = Page::Root;
@@ -276,6 +285,7 @@ impl Jihwi {
             Page::Keeper => self.keeper_items(),
             Page::Worker => self.worker_items(),
             Page::Group => self.group_items(),
+            Page::Place => self.place_items(),
             Page::Give => {
                 let mine = work.map(|w| w.key);
                 let others = self.works.list.iter().filter(|w| Some(w.key) != mine);
@@ -613,6 +623,24 @@ impl Jihwi {
         list
     }
 
+    fn place_items(&self) -> Vec<Item> {
+        let now = self.crew_folder();
+        let mut folders = self.works.settings.recent_folders.clone();
+        folders.extend(self.layout.nodes.iter().filter_map(|n| n.node.cwd.clone()));
+        folders.extend(now.clone());
+        let mut seen = BTreeSet::new();
+        folders.retain(|f| seen.insert(f.clone()));
+        let item = |folder: String| {
+            let name = folder.rsplit('/').next().unwrap_or(&folder).to_owned();
+            let on = now.as_ref() == Some(&folder);
+            Item::new(name, Do::Place(folder.clone()))
+                .value(folder)
+                .on(on)
+        };
+        let find = Item::new("Finder에서 고르기", Do::FindPlace);
+        folders.into_iter().map(item).chain([find]).collect()
+    }
+
     fn group_items(&self) -> Vec<Item> {
         let Some(bot) = self.crew_bot() else {
             return Vec::new();
@@ -748,6 +776,8 @@ impl Jihwi {
                 self.set_keeper(&[address], bot.as_deref(), cx);
             }
             Do::Worker(bot) => self.hire(bot),
+            Do::Place(folder) => self.set_place(folder.into(), cx),
+            Do::FindPlace => self.find_place(cx),
             Do::Bots => window.dispatch_action(Box::new(Crew), cx),
             Do::Give(to) => {
                 if let Some(from) = self.selected_work().map(|w| w.key) {
@@ -820,9 +850,7 @@ impl Jihwi {
                     .child(div().truncate().child(label.unwrap_or_default()))
                     .into_any_element()
             }
-            page if menu.draft || page == Page::Group => {
-                small().child(page.title()).into_any_element()
-            }
+            page if menu.draft || page.in_crew() => small().child(page.title()).into_any_element(),
             page => small()
                 .id("menu-back")
                 .role(Role::Button)

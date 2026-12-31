@@ -548,6 +548,7 @@ impl Jihwi {
             self.listen();
         }
         self.fire_schedules(now);
+        self.errand_tick(now, cx);
         if let Ok(library) = self.flows.library() {
             let (fires, broken) = library.take_inbox();
             for reason in broken {
@@ -566,11 +567,25 @@ impl Jihwi {
         }
     }
 
-    fn fire_schedules(&mut self, now: &Zoned) {
-        let Some(journal) = &self.runs.journal else {
-            return;
-        };
+    /// 때가 됐으면 시작했어야 할 시각(초)과 늦었는지. 한 번 알린 때는 다시 알리지 않는다.
+    pub(crate) fn due(&self, mark: &str, cron: &str, now: &Zoned) -> Option<(i64, bool)> {
+        let journal = self.runs.journal.as_ref()?;
         let second = now.timestamp().as_second();
+        // 처음 본 일정은 지금부터 센다. 켜자마자 지난 것을 돌리지 않는다.
+        let Ok(Some(last)) = journal.mark(mark) else {
+            journal.set_mark(mark, second).ok();
+            return None;
+        };
+        let last = jiff::Timestamp::from_second(last).ok()?;
+        let last = last.to_zoned(now.time_zone().clone());
+        let next = Cron::parse(cron).ok()?.next(&last).filter(|n| n <= now)?;
+        // 적지 못하면 1초마다 되풀이하게 되므로 시작하지 않는다.
+        journal.set_mark(mark, second).ok()?;
+        let next = next.timestamp().as_second();
+        Some((next, second - next > 60))
+    }
+
+    fn fire_schedules(&mut self, now: &Zoned) {
         let mut due = Vec::new();
         for flow in self.flows.list.iter().filter(|f| f.enabled) {
             for trigger in &flow.triggers {
@@ -578,23 +593,9 @@ impl Jihwi {
                     continue;
                 };
                 let mark = format!("cron:{}:{cron}", flow.id);
-                // 처음 본 일정은 지금부터 센다. 켜자마자 지난 것을 돌리지 않는다.
-                let Ok(Some(last)) = journal.mark(&mark) else {
-                    journal.set_mark(&mark, second).ok();
-                    continue;
-                };
-                let last =
-                    jiff::Timestamp::from_second(last).map(|t| t.to_zoned(now.time_zone().clone()));
-                let next = last.ok().and_then(|l| Cron::parse(cron).ok()?.next(&l));
-                let Some(next) = next.filter(|n| n <= now) else {
-                    continue;
-                };
-                // 적지 못하면 1초마다 되풀이하게 되므로 시작하지 않는다.
-                if journal.set_mark(&mark, second).is_err() {
-                    continue;
+                if let Some((_, late)) = self.due(&mark, cron, now) {
+                    due.push((flow.id.clone(), late));
                 }
-                let late = second - next.timestamp().as_second() > 60;
-                due.push((flow.id.clone(), late));
             }
         }
         for (id, late) in due {
@@ -755,7 +756,11 @@ impl Jihwi {
         if let (false, Some(library)) = (origin.external, &self.flows.library) {
             for (step, part) in run.plan.steps.iter().zip(&run.parts) {
                 if let Some(bot) = step.flow.bot.as_ref().filter(|_| part.phase.done())
-                    && let Err(e) = library.remember(bot, &part.result)
+                    && let Err(e) = library.remember(
+                        bot,
+                        &part.result,
+                        &format!("{} #{}", origin.name, origin.number),
+                    )
                 {
                     self.works.warning = Some(format!("봇의 기억을 남기지 못함. {e:#}"));
                 }

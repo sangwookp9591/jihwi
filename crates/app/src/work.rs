@@ -16,6 +16,7 @@ use gpui::{
 use jihwi_core::{
     budget::BudgetState,
     control::{self, Job},
+    errand::Task,
     graph::Node,
     keeper,
     ledger::{self, HandoffSpec, Packet},
@@ -240,6 +241,7 @@ struct After {
     review: Option<Reviewer>,
     qa: Option<qa::Plan>,
     bot: Option<String>,
+    goal: String,
 }
 
 impl Draft {
@@ -1982,13 +1984,14 @@ impl Jihwi {
                 review: draft.review.clone(),
                 qa: draft.qa.clone(),
                 bot: draft.bot.clone(),
+                goal: draft.prompt.clone(),
             };
             (spec, auto, apart, base_ref, after)
         };
         let hint = spec.prompt.clone();
         if let Some(bot) = after.bot.as_ref().and_then(|id| self.worker(id)) {
             let memory = self.flows.memory(&bot.id);
-            spec.prompt = keeper::job(&bot, &memory, &hint);
+            spec.prompt = keeper::job(&bot, &memory, &hint, "");
         }
         let mut settings = self.works.settings.clone();
         settings.remember_folder(&spec.cwd);
@@ -2051,8 +2054,22 @@ impl Jihwi {
         if after.qa.is_some() {
             self.set_qa(&address, after.qa, cx);
         }
-        if let Some(bot) = after.bot {
-            self.set_hand(&address, &bot);
+        if let Some(bot) = after.bot.and_then(|id| self.worker(&id)) {
+            self.set_hand(&address, &bot.id);
+            let spec = self.record(&address).map(|r| r.spec.clone());
+            let Some(spec) = spec else {
+                return;
+            };
+            let task = Task {
+                key: format!("hand:{}", jiff::Timestamp::now().as_nanosecond()),
+                bot: bot.id,
+                goal: after.goal,
+                done_when: bot.done_when,
+                folder: spec.cwd,
+                grant: spec.grant,
+                back: None,
+            };
+            self.note_errand(&task, &address);
         }
     }
 
@@ -2643,7 +2660,7 @@ impl Jihwi {
             return;
         }
         if self.in_crew() {
-            self.ask_remove_bot(window, cx);
+            self.delete_in_crew(window, cx);
             return;
         }
         if self.is_flow_purpose() {

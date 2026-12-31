@@ -183,6 +183,7 @@ impl Jihwi {
                 .into_any_element();
         }
         let asks: usize = self.works.list.iter().map(|w| w.record.asks.len()).sum();
+        let stuck = self.stuck_errands();
         let home = self.browsing() && self.detail != Detail::Open && self.palette.is_none();
         let menu: [(Icon, &'static str, &'static str, bool, Option<ActionOf>); 7] = [
             (
@@ -218,7 +219,12 @@ impl Jihwi {
             }),
         ];
         let menu = menu.map(|(shape, label, key, current, action)| {
-            let count = (shape == Icon::Inbox && asks > 0).then_some(asks);
+            let count = match shape {
+                Icon::Inbox => asks,
+                Icon::Bot => stuck,
+                _ => 0,
+            };
+            let count = (count > 0).then_some(count);
             entry(label, shape, label, current, theme)
                 .on_click(cx.listener(move |this, _, window, cx| match action {
                     Some(action) => this.go(action, window, cx),
