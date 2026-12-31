@@ -262,7 +262,7 @@ impl Jihwi {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (title, note, band, rows) = if self.flows.making() {
+        let (title, note, save, stop, rows) = if self.flows.making() {
             let ways = WAYS.iter().map(|w| (*w, w.name(), w.about()));
             let pick = |this: &mut Self, way: Way, window: &Window, cx: &mut Context<Self>| {
                 // 예시는 적을 것이 없으므로 고른 것을 다시 누르면 연다.
@@ -272,9 +272,11 @@ impl Jihwi {
                     this.flows.way = way;
                 }
             };
-            let note = "어떻게 만들지 고르고 아래 입력줄에 적으세요.".to_owned();
+            let note = "어떻게 만들지 고르고 적으세요.".to_owned();
             let rows = self.choice_rows(theme, ways, self.flows.way, pick, cx);
-            ("새 워크플로우".to_owned(), note, false, rows)
+            let stop = self.flows.want == Want::New;
+            let save = self.flows.way.enter();
+            ("새 워크플로우".to_owned(), note, save, stop, rows)
         } else if let Want::Step { root, kind } = self.flows.want {
             let flow = self.flows.flow()?;
             let before = self.picked_step().filter(|_| !root);
@@ -289,9 +291,9 @@ impl Jihwi {
                     *kind = picked;
                 }
             };
-            let note = "누가 할지 고르고 아래 입력줄에 할 일을 적으세요.".to_owned();
+            let note = "누가 할지 고르고 할 일을 적으세요.".to_owned();
             let rows = self.choice_rows(theme, kinds, kind, pick, cx);
-            (title, note, true, rows)
+            (title, note, "단계 더하기", true, rows)
         } else {
             return None;
         };
@@ -306,7 +308,9 @@ impl Jihwi {
                 .pb(px(10.0))
                 .flex()
                 .flex_col()
-                .when(band, |el| el.border_b_1().border_color(color(theme.line)))
+                .when(!self.flows.making(), |el| {
+                    el.border_b_1().border_color(color(theme.line))
+                })
                 .child(
                     div()
                         .text_size(px(16.0))
@@ -322,6 +326,12 @@ impl Jihwi {
                         .child(note),
                 )
                 .children(rows)
+                .child(
+                    div()
+                        .max_w(px(560.0))
+                        .pt(px(6.0))
+                        .child(self.flow_field(save, stop, theme)),
+                )
                 .into_any_element(),
         )
     }

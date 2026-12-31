@@ -228,3 +228,30 @@ fn an_agent_can_start_only_what_a_person_turned_on() {
     let (ok, _) = ask(&library, "run_status", json!({"call": "../../x"}));
     assert!(!ok, "폴더 밖은 읽지 않는다");
 }
+
+#[test]
+fn a_value_is_picked_from_what_is_shown() {
+    let mut flow = flow();
+    let bots = [Bot {
+        id: "judge".into(),
+        name: "판정".into(),
+        role: "판단".into(),
+        ..Bot::default()
+    }];
+    assert_eq!(
+        flow.options(0, Field::Bot, &bots),
+        (vec!["없음".to_owned(), "판정".to_owned()], Some(0))
+    );
+    flow.choose(0, Field::Bot, 1, &bots).unwrap();
+    assert_eq!(flow.steps[0].bot.as_deref(), Some("judge"));
+    assert_eq!(flow.options(0, Field::Bot, &bots).1, Some(1));
+    // 없어진 봇을 가리키면 고른 것이 없다.
+    assert_eq!(flow.options(0, Field::Bot, &[]).1, None);
+    assert!(flow.choose(0, Field::Bot, 2, &bots).is_err());
+    assert!(flow.choose(0, Field::Title, 0, &bots).is_err());
+    assert!(
+        flow.choose(0, Field::Keep, 1, &bots).is_err(),
+        "앞 단계가 없으면 이어 쓸 대화가 없다"
+    );
+    assert_eq!(flow.options(1, Field::When, &[]).0, ["항상"]);
+}

@@ -609,3 +609,29 @@ fn history_numbers_marks_and_waiting_requests_survive() {
     assert_eq!(journal.mark("cron:error-response:0 9 * * *").unwrap(), None);
     assert_eq!(journal.next_number(&flow.id).unwrap(), 1);
 }
+
+#[test]
+fn a_picked_time_becomes_the_same_cron() {
+    use jihwi_core::cron::Often;
+    let same = [
+        "0 9 * * *",
+        "30 18 * * 1-5",
+        "0 9 * * 1,3",
+        "*/15 * * * *",
+        "0 * * * *",
+    ];
+    for cron in same {
+        assert_eq!(Often::read(cron).unwrap().cron(), cron);
+    }
+    for cron in [
+        "0 9 1 * *",
+        "0 9-17 * * *",
+        "0,30 9 * * *",
+        "7 * * * *",
+        "틀림",
+    ] {
+        assert_eq!(Often::read(cron), None, "{cron}");
+    }
+    assert_eq!(Often::read("0 9 * * 7"), Often::read("0 9 * * 0"));
+    assert_eq!(Often::default().cron(), "0 9 * * *");
+}

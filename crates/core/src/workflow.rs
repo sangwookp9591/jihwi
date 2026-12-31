@@ -768,11 +768,7 @@ impl Library {
 
     pub fn remove(&self, id: &str) -> Result<()> {
         std::fs::remove_file(self.file(id))?;
-        let mut secrets = self.secrets();
-        if secrets.remove(id).is_some() {
-            self.save_secrets(&secrets)?;
-        }
-        Ok(())
+        self.drop_secret(id)
     }
 
     pub fn remove_bot(&self, id: &str) -> Result<()> {
@@ -790,6 +786,14 @@ impl Library {
         let mut secrets = self.secrets();
         secrets.insert(id.to_owned(), secret);
         self.save_secrets(&secrets)
+    }
+
+    pub fn drop_secret(&self, id: &str) -> Result<()> {
+        let mut secrets = self.secrets();
+        match secrets.remove(id) {
+            Some(_) => self.save_secrets(&secrets),
+            None => Ok(()),
+        }
     }
 
     fn save_secrets(&self, secrets: &BTreeMap<String, String>) -> Result<()> {

@@ -8,6 +8,7 @@ mod dialog;
 mod errand;
 mod flow_edit;
 mod flow_make;
+mod flow_tune;
 mod flow_view;
 pub mod flows;
 mod frame;

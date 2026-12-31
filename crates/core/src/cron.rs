@@ -128,6 +128,70 @@ impl Cron {
     }
 }
 
+/// 화면에서 눌러 고칠 수 있는 일정. 더 복잡한 cron은 여기로 읽지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Often {
+    /// 몇 분마다
+    Every(u8),
+    /// 고른 요일의 정한 시각. 일요일이 0이다.
+    Days {
+        days: [bool; 7],
+        hour: u8,
+        minute: u8,
+    },
+}
+
+impl Default for Often {
+    fn default() -> Self {
+        Self::Days {
+            days: [true; 7],
+            hour: 9,
+            minute: 0,
+        }
+    }
+}
+
+impl Often {
+    /// 60을 나누어 정각에서 끊기지 않는 간격
+    pub const GAPS: [u8; 6] = [5, 10, 15, 20, 30, 60];
+
+    pub fn read(text: &str) -> Option<Self> {
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        let [minute, hour, "*", "*", weekday] = fields[..] else {
+            return None;
+        };
+        if (hour, weekday) == ("*", "*") {
+            let gap = match minute {
+                "0" => 60,
+                _ => minute.strip_prefix("*/")?.parse().ok()?,
+            };
+            return Self::GAPS.contains(&gap).then_some(Self::Every(gap));
+        }
+        let week = Cron::parse(text).ok()?.weekday;
+        Some(Self::Days {
+            days: std::array::from_fn(|day| week & (1 << day) != 0),
+            hour: hour.parse().ok()?,
+            minute: minute.parse().ok()?,
+        })
+    }
+
+    pub fn cron(&self) -> String {
+        match self {
+            Self::Every(60) => "0 * * * *".into(),
+            Self::Every(gap) => format!("*/{gap} * * * *"),
+            Self::Days { days, hour, minute } => {
+                let on: Vec<String> = (0..7).filter(|d| days[*d]).map(|d| d.to_string()).collect();
+                let days = match on.join(",").as_str() {
+                    "0,1,2,3,4,5,6" | "" => "*".to_owned(),
+                    "1,2,3,4,5" => "1-5".to_owned(),
+                    some => some.to_owned(),
+                };
+                format!("{minute} {hour} * * {days}")
+            }
+        }
+    }
+}
+
 fn field(text: &str, low: u32, high: u32) -> Result<u64> {
     let mut bits = 0;
     for part in text.split(',') {

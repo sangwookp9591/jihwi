@@ -120,17 +120,19 @@ impl Jihwi {
         self.flows.detail.scroll_to_item(before + field);
     }
 
-    /// 오른쪽 칸을 누름. 고른 칸을 다시 누르면 고친다.
+    /// 오른쪽 칸을 누름. 글은 그 자리에서 바로 적고, 나머지는 고를 값을 편다.
     pub(crate) fn press_field(&mut self, at: usize, window: &Window, cx: &mut Context<Self>) {
-        if self.flows.thinking.is_some() || self.picked_step().is_none() {
+        if self.flows.thinking.is_some()
+            || self.picked_step().is_none()
+            || !self.keep_flow_field(window, cx)
+        {
             return;
         }
         self.flows.want = Want::Edit;
-        if self.flows.field == Some(at) {
+        self.flows.field = Some(at);
+        self.clear_input(window, cx);
+        if self.picked_field().is_some_and(Field::typed) {
             self.submit_flows("", window, cx);
-        } else {
-            self.flows.field = Some(at);
-            self.clear_input(window, cx);
         }
         cx.notify();
     }
@@ -159,10 +161,12 @@ impl Jihwi {
 
     /// 입력줄에 고칠 글을 채운다.
     pub(crate) fn fill_field(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let (Want::Field(field), Some(at)) = (self.flows.want, self.picked_step()) else {
-            return;
+        let flow = self.flows.flow();
+        let text = match (self.flows.want, self.picked_step()) {
+            (Want::Field(field), Some(at)) => flow.map(|f| f.text(at, field)),
+            (Want::Name, _) => flow.map(|f| f.name.clone()),
+            _ => return,
         };
-        let text = self.flows.flow().map(|f| f.text(at, field));
         let text = text.unwrap_or_default();
         self.input
             .update(cx, |input, cx| input.set_text(&text, window, cx));

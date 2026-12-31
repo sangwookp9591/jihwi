@@ -805,11 +805,20 @@ fn flows(
     let right: fn() -> Box<dyn gpui::Action> = || Box::new(MoveRight);
     let esc: fn() -> Box<dyn gpui::Action> = || Box::new(command::Dismiss);
     shot(&[right, down, down], "flow-field")?;
-    shot(&[down; 7], "flow-field-last")?;
+    shot(&[down, || Box::new(Open)], "flow-write")?;
+    shot(&[esc], "flow-write-back")?;
+    shot(&[down; 6], "flow-field-last")?;
     shot(
         &[esc, || Box::new(command::Connect), down, down],
         "flow-link",
     )?;
+    shot(&[esc, esc], "flows")?;
+    let up: fn() -> Box<dyn gpui::Action> = || Box::new(MoveUp);
+    shot(&[right, up], "flow-add")?;
+    shot(&[up], "flow-when")?;
+    shot(&[up], "flow-hook")?;
+    shot(&[up, up], "flow-auto")?;
+    shot(&[up, || Box::new(Open)], "flow-name")?;
     shot(&[esc, esc], "flows")?;
     let tab: fn() -> Box<dyn gpui::Action> = || Box::new(command::NextAttention);
     shot(

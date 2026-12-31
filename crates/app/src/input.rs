@@ -6,11 +6,12 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
-    point, prelude::*, px, relative, size,
+    App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    IndentAdjustment, KeyBinding, LayoutId, LineFragment, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
+    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px,
+    relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -72,8 +73,42 @@ fn line_ranges(text: &str) -> Vec<Range<usize>> {
 fn line_for_offset(ranges: &[Range<usize>], offset: usize) -> usize {
     ranges
         .iter()
-        .position(|r| offset >= r.start && offset <= r.end)
-        .unwrap_or_else(|| ranges.len().saturating_sub(1))
+        // 폭이 모자라 나눈 자리는 두 줄에 걸치므로 뒷줄로 본다.
+        .rposition(|r| offset >= r.start)
+        .unwrap_or(0)
+}
+
+/// 폭에 맞춰 나눈 줄. 여러 줄을 받지 않는 칸이면 줄바꿈 글자를 따로 보지 않는다.
+fn wrapped(
+    text: &str,
+    multiline: bool,
+    font: gpui::Font,
+    size: Pixels,
+    width: Pixels,
+    window: &Window,
+) -> Vec<Range<usize>> {
+    let hard = match multiline {
+        true => line_ranges(text),
+        false => std::iter::once(0..text.len()).collect(),
+    };
+    if width <= size {
+        return hard;
+    }
+    let mut wrapper = window.text_system().line_wrapper(font, size);
+    let mut lines = Vec::with_capacity(hard.len());
+    for line in hard {
+        let mut from = line.start;
+        let part = [LineFragment::text(&text[line.clone()])];
+        for stop in wrapper.wrap_line(&part, width, IndentAdjustment::NoIndent) {
+            let to = line.start + stop.ix;
+            if to > from {
+                lines.push(from..to);
+                from = to;
+            }
+        }
+        lines.push(from..line.end);
+    }
+    lines
 }
 
 pub struct TextInput {
@@ -88,6 +123,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_lines: Vec<(Range<usize>, ShapedLine)>,
     last_line_height: Pixels,
+    /// 폭에 맞춰 나눈 줄의 수
+    rows: usize,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
 }
@@ -357,6 +394,7 @@ impl TextInput {
             marked_range: None,
             last_lines: Vec::new(),
             last_line_height: px(24.0),
+            rows: 1,
             last_bounds: None,
             is_selecting: false,
         }
@@ -367,10 +405,15 @@ impl TextInput {
     }
 
     pub fn line_count(&self) -> usize {
-        if !self.multiline {
-            return 1;
+        let hard = match self.multiline {
+            true => self.content.split('\n').count(),
+            false => 1,
+        };
+        // 비운 뒤 다시 그리기 전에는 예전 줄 수가 남아 있다.
+        match self.content.is_empty() {
+            true => 1,
+            false => hard.max(self.rows),
         }
-        self.content.split('\n').count().max(1)
     }
 
     /// 그리기 직전에 부모가 부르므로 다시 그리기를 요청하지 않는다.
@@ -543,7 +586,7 @@ impl EntityInputHandler for TextInput {
             .last_lines
             .iter()
             .enumerate()
-            .find(|(_, (r, _))| range.start >= r.start && range.start <= r.end)?;
+            .rfind(|(_, (r, _))| range.start >= r.start && range.start <= r.end)?;
         let top = bounds.top() + self.last_line_height * row as f32;
         let bottom = top + self.last_line_height;
         let start = range.start.saturating_sub(line_range.start);
@@ -597,6 +640,7 @@ struct PrepaintState {
     line_height: Pixels,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
+    rows: usize,
 }
 
 impl Element for TextElement {
@@ -618,11 +662,27 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let count = self.input.read(cx).line_count().clamp(1, MAX_VISIBLE_LINES);
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = (window.line_height() * count as f32).into();
-        (window.request_layout(style, [], cx), ())
+        let input = self.input.read(cx);
+        let (content, multiline) = (input.content.clone(), input.multiline);
+        let text = window.text_style();
+        let size = text.font_size.to_pixels(window.rem_size());
+        let line = window.line_height();
+        let layout = window.request_measured_layout(style, move |known, space, window, _| {
+            let width = known.width.or(match space.width {
+                AvailableSpace::Definite(width) => Some(width),
+                _ => None,
+            });
+            let count = width.map_or(1, |width| {
+                wrapped(&content, multiline, text.font(), size, width, window).len()
+            });
+            gpui::size(
+                width.unwrap_or_default(),
+                line * count.clamp(1, MAX_VISIBLE_LINES) as f32,
+            )
+        });
+        (layout, ())
     }
 
     fn prepaint(
@@ -657,8 +717,15 @@ impl Element for TextElement {
         let theme_message = input.theme.message;
         let theme_text = input.theme.text;
 
-        let all_ranges = if multiline && !content.is_empty() {
-            line_ranges(&display_text)
+        let all_ranges = if !content.is_empty() {
+            wrapped(
+                &display_text,
+                multiline,
+                style.font(),
+                font_size,
+                bounds.size.width,
+                window,
+            )
         } else {
             std::iter::once(0..display_text.len()).collect()
         };
@@ -768,6 +835,7 @@ impl Element for TextElement {
             line_height,
             cursor,
             selections,
+            rows: all_ranges.len(),
         }
     }
 
@@ -804,7 +872,12 @@ impl Element for TextElement {
             window.paint_quad(cursor);
         }
 
-        self.input.update(cx, |input, _cx| {
+        let rows = prepaint.rows;
+        self.input.update(cx, |input, cx| {
+            // 입력줄만큼 자리를 비우는 바깥이 새 높이로 다시 그리게 한다.
+            if std::mem::replace(&mut input.rows, rows) != rows {
+                cx.notify();
+            }
             input.last_lines = lines;
             input.last_line_height = line_height;
             input.last_bounds = Some(bounds);
@@ -916,6 +989,43 @@ mod tests {
             assert_eq!(input.cursor_offset(), "한글\n".len());
             input.end(&End, window, cx);
             assert_eq!(input.cursor_offset(), "한글\n테스트".len());
+        });
+    }
+
+    #[gpui::test]
+    async fn a_long_line_folds_to_the_width(cx: &mut TestAppContext) {
+        cx.update(bind);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    gpui::AppContext::new(cx, TextInput::new)
+                })
+            })
+            .await
+            .unwrap();
+        let entity = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let long = "긴 지침을 적는다 ".repeat(60);
+        entity.update_in(&mut cx, |input, window, cx| {
+            input.set_text(&long, window, cx)
+        });
+        cx.run_until_parked();
+        entity.update_in(&mut cx, |input, window, cx| {
+            let bounds = input.last_bounds.unwrap();
+            assert!(input.line_count() > 1);
+            assert_eq!(
+                input.last_lines.last().unwrap().0.end,
+                long.len(),
+                "커서가 있는 끝이 보인다"
+            );
+            for (range, line) in &input.last_lines {
+                assert!(line.width() <= bounds.size.width + px(8.0), "{range:?}");
+            }
+            // 나눈 자리는 다음 줄의 처음이다.
+            let next = input.last_lines[1].0.start;
+            let at = input.offset_to_utf16(next);
+            let spot = input.bounds_for_range(at..at, bounds, window, cx).unwrap();
+            assert_eq!(spot.left(), bounds.left());
         });
     }
 }

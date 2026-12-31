@@ -32,6 +32,18 @@ pub(crate) fn press(
     theme: Theme,
     act: ActionOf,
 ) -> impl IntoElement {
+    press_with(label, look, ready, theme, move |_, window, cx| {
+        window.dispatch_action(act(), cx);
+    })
+}
+
+pub(crate) fn press_with(
+    label: &'static str,
+    look: Look,
+    ready: bool,
+    theme: Theme,
+    act: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
     let (back, ink) = match look {
         Look::Plain => (theme.panel, theme.text),
         Look::Main => (theme.text, theme.panel),
@@ -65,9 +77,9 @@ pub(crate) fn press(
                 _ => el.opacity(0.88),
             })
         })
-        .on_click(move |_, window, cx| {
+        .on_click(move |event, window, cx| {
             cx.stop_propagation();
-            window.dispatch_action(act(), cx);
+            act(event, window, cx);
         })
         .child(label)
 }
@@ -119,7 +131,7 @@ impl Jihwi {
 
     /// 입력칸이 제자리가 아닌 창 안에 있는지. 한 화면에 한 번만 그려야 한다.
     pub(crate) fn field_lifted(&self) -> bool {
-        self.palette.is_some() || self.in_dialog() || self.field_in_ask()
+        self.palette.is_some() || self.in_dialog() || self.field_in_ask() || self.field_in_flow()
     }
 
     /// 창 안의 입력칸
@@ -134,7 +146,9 @@ impl Jihwi {
             .bg(color(theme.background))
             .text_size(px(13.0))
             .line_height(px(20.0))
-            .child(self.input.clone())
+            .min_h(px(34.0))
+            // 명령 창이 떠 있으면 입력칸은 그 안에 있다.
+            .when(self.palette.is_none(), |el| el.child(self.input.clone()))
     }
 
     /// 허용과 거부. 되돌리기 어려운 명령이면 낱말을 적는 칸이 함께 나온다.

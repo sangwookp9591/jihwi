@@ -1,7 +1,7 @@
 //! 워크플로우를 발동하고, 끝맺고, 화면에서 고치는 일. 단계의 실행은 `core::run`이 한다.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, PoisonError,
@@ -31,8 +31,8 @@ use crate::{
     command::{Flows as OpenFlows, Skill},
     flow_edit::Act,
     flow_make::{Way, kind_placeholder},
+    flow_tune::Start,
     notify::Told,
-    plan::{turn_effort, turn_model},
     progress::short_model,
     run::{End, Place},
     view::{Detail, Jihwi},
@@ -86,8 +86,8 @@ pub(crate) enum Want {
     Input,
     /// 서명을 확인할 비밀값
     Secret,
-    /// 새 봇
-    Bot,
+    /// 워크플로우의 이름
+    Name,
     /// 지난 실행을 이 단계부터 다시
     Again(usize),
     /// 더할 단계. `root`면 앞 단계 없이 둔다.
@@ -110,19 +110,18 @@ pub(crate) enum Item {
     /// 다른 에이전트가 보낸 제안
     Offer(usize),
     Flow(usize),
-    Bot(usize),
 }
 
 /// 가운데에서 고를 수 있는 것
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Spot {
+    Name,
     Auto,
     Merge,
     Trigger(usize),
+    /// 시작하는 때를 더할 자리
+    Add,
     Node(usize),
-    Model,
-    Effort,
-    Memory,
 }
 
 /// 지우기 전에 확인받을 것
@@ -139,6 +138,8 @@ pub(crate) struct Flows {
     pub bots: Vec<Bot>,
     pub broken: Vec<String>,
     hooks: Hooks,
+    /// 비밀값을 정한 워크플로우. 꺼진 것도 든다.
+    secrets: BTreeSet<String>,
     server: Option<Server>,
     port: Option<u16>,
     pub hook_error: Option<String>,
@@ -181,6 +182,7 @@ impl Default for Flows {
             bots: Vec::new(),
             broken: Vec::new(),
             hooks: Hooks::default(),
+            secrets: BTreeSet::new(),
             server: None,
             port: None,
             hook_error: None,
@@ -213,8 +215,7 @@ impl Default for Flows {
 impl Flows {
     pub fn items(&self) -> Vec<Item> {
         let offers = (0..self.offers.len()).map(Item::Offer);
-        let flows = offers.chain((0..self.list.len()).map(Item::Flow));
-        flows.chain((0..self.bots.len()).map(Item::Bot)).collect()
+        offers.chain((0..self.list.len()).map(Item::Flow)).collect()
     }
 
     pub fn item(&self) -> Option<Item> {
@@ -228,7 +229,7 @@ impl Flows {
         }
         match self.item()? {
             Item::Flow(i) => self.list.get(i),
-            Item::Bot(_) | Item::Offer(_) => None,
+            Item::Offer(_) => None,
         }
     }
 
@@ -237,11 +238,16 @@ impl Flows {
         Ok(flow.id.clone())
     }
 
-    pub fn bot(&self) -> Option<&Bot> {
-        match self.item()? {
-            Item::Bot(i) if self.proposal.is_none() => self.bots.get(i),
-            _ => None,
-        }
+    /// 시작하는 때를 사람이 읽을 말로. 앞의 워크플로우는 ID 대신 이름을 쓴다.
+    pub fn when(&self, trigger: &Trigger) -> String {
+        let text = trigger.describe();
+        let Trigger::After { workflow, .. } = trigger else {
+            return text;
+        };
+        let found = self.list.iter().find(|f| f.id == *workflow);
+        found.map_or(text.clone(), |f| {
+            text.replacen(workflow.as_str(), &f.name, 1)
+        })
     }
 
     pub fn memory(&self, bot: &str) -> String {
@@ -254,13 +260,11 @@ impl Flows {
         match item {
             Item::Offer(i) => (0, self.offers[i].0.clone()),
             Item::Flow(i) => (1, self.list[i].id.clone()),
-            Item::Bot(i) => (2, self.bots[i].id.clone()),
         }
     }
 
     pub fn has_secret(&self, id: &str) -> bool {
-        let hooks = self.hooks.read().unwrap_or_else(PoisonError::into_inner);
-        hooks.contains_key(id)
+        self.secrets.contains(id)
     }
 
     pub fn url(&self, id: &str) -> String {
@@ -383,7 +387,7 @@ impl Jihwi {
     }
 
     /// 켜진 웹훅이 있을 때만 포트를 연다.
-    fn listen(&mut self) {
+    pub(crate) fn listen(&mut self) {
         let Some(library) = &self.flows.library else {
             return;
         };
@@ -403,6 +407,7 @@ impl Jihwi {
             _ => None,
         });
         let hooks: std::collections::HashMap<_, _> = hooks.collect();
+        self.flows.secrets = secrets.keys().cloned().collect();
         let any = !hooks.is_empty();
         *self
             .flows
@@ -929,14 +934,12 @@ impl Jihwi {
             let steps = self.shown_flow_run().map_or(0, |r| r.parts.len());
             return (0..steps).map(Spot::Node).collect();
         }
-        if self.flows.bot().is_some() {
-            return vec![Spot::Model, Spot::Effort, Spot::Memory];
-        }
         let Some(flow) = self.flows.flow() else {
             return Vec::new();
         };
-        let mut spots = vec![Spot::Auto, Spot::Merge];
+        let mut spots = vec![Spot::Name, Spot::Auto, Spot::Merge];
         spots.extend((0..flow.triggers.len()).map(Spot::Trigger));
+        spots.push(Spot::Add);
         spots.extend((0..flow.steps.len()).map(Spot::Node));
         spots
     }
@@ -950,7 +953,7 @@ impl Jihwi {
             cx.notify();
             return;
         }
-        if matches!(self.flows.want, Want::Field(_)) {
+        if self.field_in_flow() {
             return;
         }
         if self.flows.field.is_some() {
@@ -987,8 +990,11 @@ impl Jihwi {
     }
 
     /// 목록이나 그래프에서 누른 것을 고른다.
-    pub(crate) fn pick_item(&mut self, at: usize, cx: &mut Context<Self>) {
-        if self.flows.proposal.is_some() || self.flows.thinking.is_some() {
+    pub(crate) fn pick_item(&mut self, at: usize, window: &Window, cx: &mut Context<Self>) {
+        if self.flows.proposal.is_some()
+            || self.flows.thinking.is_some()
+            || !self.keep_flow_field(window, cx)
+        {
             return;
         }
         self.stop_editing();
@@ -1002,19 +1008,19 @@ impl Jihwi {
         cx.notify();
     }
 
-    fn stop_editing(&mut self) {
+    pub(crate) fn stop_editing(&mut self) {
         self.flows.field = None;
         self.flows.linking = None;
         if matches!(
             self.flows.want,
-            Want::Field(_) | Want::Step { .. } | Want::New
+            Want::Field(_) | Want::Name | Want::Secret | Want::Step { .. } | Want::New
         ) {
             self.flows.want = Want::Edit;
         }
     }
 
-    pub(crate) fn pick_spot(&mut self, spot: Spot, cx: &mut Context<Self>) {
-        if self.flows.bare() {
+    pub(crate) fn pick_spot(&mut self, spot: Spot, window: &Window, cx: &mut Context<Self>) {
+        if self.flows.bare() || !self.keep_flow_field(window, cx) {
             return;
         }
         // 이을 곳을 고르는 중이면 누른 단계에 잇는다.
@@ -1034,10 +1040,8 @@ impl Jihwi {
             cx.notify();
             return;
         }
-        // 봇만 남았을 때도 워크플로우를 만들 수 있게 한다.
-        if self.flows.want == Want::Bot {
-            self.flows.want = Want::New;
-            cx.notify();
+        let writes = matches!(self.flows.want, Want::Field(_) | Want::Name);
+        if writes && !self.keep_flow_field(window, cx) {
             return;
         }
         if self.flows.want != Want::Edit || self.flows.flow().is_none() {
@@ -1063,7 +1067,7 @@ impl Jihwi {
         self.clear_input(window, cx);
         cx.notify();
         // 고치던 칸에는 원래 글이 들어 있으므로 한 번에 그만둔다.
-        if typed && !matches!(self.flows.want, Want::Field(_)) {
+        if typed && !matches!(self.flows.want, Want::Field(_) | Want::Name) {
             return true;
         }
         if self.flows.thinking.is_some() {
@@ -1139,8 +1143,7 @@ impl Jihwi {
                 self.listen();
                 self.works.warning = Some("비밀값을 저장함".into());
             }
-            Want::Bot if text.is_empty() => {}
-            Want::Bot => self.add_bot(text)?,
+            Want::Name => self.write_flow_name(text)?,
             Want::Again(part) => {
                 self.flows.want = Want::Edit;
                 self.run_again(part, cx)?;
@@ -1173,14 +1176,7 @@ impl Jihwi {
             }
             Want::Edit if text.is_empty() => self.enter_spot(cx)?,
             Want::Edit => {
-                if let Some(bot) = self.flows.bot() {
-                    let bot = Bot {
-                        role: text.into(),
-                        ..bot.clone()
-                    };
-                    self.flows.library()?.save_bot(&bot)?;
-                    self.reload_flows();
-                } else if let Some(words) = text.strip_prefix('+') {
+                if let Some(words) = text.strip_prefix('+') {
                     self.add_trigger(words)?;
                 } else {
                     let new = self.flows.flow().is_none();
@@ -1232,8 +1228,14 @@ impl Jihwi {
                     _ => self.change_flow(|f| f.triggers[i].flip()),
                 }
             }
-            Some(spot @ (Spot::Model | Spot::Effort)) => self.turn_bot(spot == Spot::Effort),
-            Some(Spot::Memory) => Ok(()),
+            Some(Spot::Name) => {
+                self.flows.want = Want::Name;
+                Ok(())
+            }
+            Some(Spot::Add) => {
+                self.add_start(Start::Clock, cx);
+                Ok(())
+            }
             Some(Spot::Node(_)) | None => {
                 if self.flows.flow().is_some() {
                     self.flows.want = Want::Input;
@@ -1310,71 +1312,6 @@ impl Jihwi {
             Auth::Token => "토큰이 든 호출 예시를 복사함".into(),
             _ => "주소를 복사함. 밖에서 받으려면 이 주소로 터널을 여세요".to_owned(),
         });
-        Ok(())
-    }
-
-    fn turn_bot(&mut self, effort: bool) -> Result<()> {
-        let mut bot = self.flows.bot().context("고른 봇이 없음")?.clone();
-        let models = self.usable_models();
-        let mut now = bot
-            .provider
-            .zip(bot.model.clone())
-            .map(|(provider, model)| jihwi_core::plan::Assigned {
-                provider,
-                model,
-                effort: bot.effort.clone(),
-                reason: String::new(),
-            });
-        if effort {
-            let now = now
-                .as_mut()
-                .context("모델을 정해야 effort를 바꿀 수 있음")?;
-            turn_effort(now, &models);
-        } else {
-            let last = models.last();
-            let at_end = now
-                .as_ref()
-                .zip(last)
-                .is_some_and(|(n, l)| n.model == l.model);
-            // 끝까지 돌면 다시 자동으로 돌아간다.
-            now = if at_end {
-                None
-            } else {
-                turn_model(now.as_ref(), &models, 1)
-            };
-        }
-        bot.provider = now.as_ref().map(|n| n.provider);
-        bot.effort = now.as_ref().and_then(|n| n.effort.clone());
-        bot.model = now.map(|n| n.model);
-        self.flows.library()?.save_bot(&bot)?;
-        self.reload_flows();
-        Ok(())
-    }
-
-    /// `reviewer 보안 봇: 보안 문제만 찾습니다`
-    fn add_bot(&mut self, text: &str) -> Result<()> {
-        let (head, role) = text.split_once(':').context(
-            "`<영어 ID> <이름>: <역할>`로 적으세요. 예: `reviewer 보안 봇: 보안 문제만 찾습니다`",
-        )?;
-        let (id, name) = head.trim().split_once(' ').unwrap_or((head.trim(), ""));
-        let taken = self.flows.bots.iter().any(|b| b.id == id);
-        anyhow::ensure!(!taken, "이미 있는 봇: {id}");
-        let name = if name.trim().is_empty() {
-            id
-        } else {
-            name.trim()
-        };
-        let bot = Bot {
-            id: id.into(),
-            name: name.into(),
-            role: role.trim().into(),
-            ..Bot::default()
-        };
-        self.flows.library()?.save_bot(&bot)?;
-        self.flows.want = Want::Edit;
-        self.reload_flows();
-        self.flows
-            .select(|f, item| matches!(item, Item::Bot(i) if f.bots[i].id == bot.id));
         Ok(())
     }
 
@@ -1566,10 +1503,7 @@ impl Jihwi {
             return;
         }
         self.stop_editing();
-        self.flows.want = match self.flows.item() {
-            Some(Item::Bot(_)) => Want::Bot,
-            _ => Want::New,
-        };
+        self.flows.want = Want::New;
         self.flows.way = Way::default();
         self.flows.history = false;
         self.clear_input(window, cx);
@@ -1653,45 +1587,22 @@ impl Jihwi {
             Some(Spot::Node(i)) => {
                 return self.edit_steps(|f| f.remove(i));
             }
-            Some(Spot::Memory) => {
-                let bot = self.flows.bot().context("고른 봇이 없음")?;
-                self.flows.library()?.forget_memory(&bot.id)?;
-                return Ok(());
-            }
             _ => {}
         }
         if self.flows.proposal.is_some() {
             return Ok(());
         }
-        let (title, mut detail, gone) = if let Some(flow) = self.flows.flow() {
-            anyhow::ensure!(
-                self.runs_of(&flow.id).next().is_none(),
-                "끝맺지 않은 실행이 있음. 먼저 합치거나 버리세요"
-            );
-            (
-                format!("워크플로우 지우기: {}", flow.name),
-                vec!["정의 파일, 실행 기록, 웹훅 비밀값을 지웁니다.".to_owned()],
-                Gone::Flow(flow.id.clone()),
-            )
-        } else {
-            let bot = self.flows.bot().context("고른 것이 없음")?;
-            let used = self.flows.list.iter();
-            let used: Vec<&str> = used
-                .filter(|f| f.steps.iter().any(|n| n.bot.as_ref() == Some(&bot.id)))
-                .map(|f| f.name.as_str())
-                .collect();
-            anyhow::ensure!(
-                used.is_empty(),
-                "이 봇을 쓰는 워크플로우: {}",
-                used.join(", ")
-            );
-            (
-                format!("봇 지우기: {}", bot.name),
-                vec!["역할과 기억을 지웁니다.".to_owned()],
-                Gone::Bot(bot.id.clone()),
-            )
-        };
-        detail.push("되돌릴 수 없습니다.".into());
+        let flow = self.flows.flow().context("고른 것이 없음")?;
+        anyhow::ensure!(
+            self.runs_of(&flow.id).next().is_none(),
+            "끝맺지 않은 실행이 있음. 먼저 합치거나 버리세요"
+        );
+        let title = format!("워크플로우 지우기: {}", flow.name);
+        let detail = vec![
+            "정의 파일, 실행 기록, 웹훅 비밀값을 지웁니다.".to_owned(),
+            "되돌릴 수 없습니다.".to_owned(),
+        ];
+        let gone = Gone::Flow(flow.id.clone());
         self.works.mode = Mode::Confirm(Confirm {
             title,
             detail,
@@ -1773,9 +1684,7 @@ impl Jihwi {
                 _ => "시작할 때 넘길 글. 비워도 ↩로 시작".into(),
             },
             Want::Step { kind, .. } => kind_placeholder(kind).into(),
-            Want::Field(field) => {
-                format!("{}. 비우고 ↩를 누르면 지움", field.name(self.picked_kind()))
-            }
+            Want::Field(field) => field.name(self.picked_kind()).into(),
             Want::Edit if self.flows.linking.is_some() => {
                 "다음에 할 단계를 고르고 ↩. 이미 이었으면 끊습니다".into()
             }
@@ -1793,7 +1702,7 @@ impl Jihwi {
                 "↩ 직접 고치기. 말로 적으면 모델이 이 단계를 고칩니다".into()
             }
             Want::Secret => "보내는 서비스의 비밀값. Sentry는 Client Secret".into(),
-            Want::Bot => "<영어 ID> <이름>: <역할>".into(),
+            Want::Name => "워크플로우의 이름".into(),
             Want::Again(part) => {
                 let run = self.shown_flow_run();
                 let title = run.and_then(|r| Some(r.plan.steps.get(part)?.title.clone()));
@@ -1806,8 +1715,7 @@ impl Jihwi {
                 "↩ 저장, esc 버리기. 더 고칠 것을 적어도 됩니다".into()
             }
             Want::Edit if self.flows.history => "실행 기록. tab으로 흐름 보기".into(),
-            Want::Edit if self.flows.bot().is_some() => "새 역할을 적고 ↩".into(),
-            Want::Edit => "고칠 것을 적으세요. 발동은 `+매주 월 9:00`, `+웹훅 sentry`처럼".into(),
+            Want::Edit => "고칠 것을 말로 적으면 모델이 고칩니다".into(),
         }
     }
 

@@ -4999,3 +4999,83 @@ async fn leaving_the_bots_screen_keeps_what_was_typed(cx: &mut TestAppContext) {
     assert_ne!(app.purpose(), Purpose::Crew);
     assert_eq!(app.library(&repo).bots().0[0].name, "새 이름");
 }
+
+#[gpui::test]
+async fn a_flow_is_changed_with_the_mouse_alone(cx: &mut TestAppContext) {
+    let repo = Repo::new("flow-mouse");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("tidy", SOLO)]);
+    let flow = |app: &App| app.view.read_with(&app.cx, |v, _| v.workflows()[0].clone());
+    let last = |app: &App| flow(app).triggers.last().unwrap().clone();
+    app.keys("cmd-r");
+    // 이름
+    app.click("flow-name");
+    app.keys("cmd-a");
+    app.text("새 이름");
+    app.click("press-저장");
+    assert_eq!(flow(&app).name, "새 이름", "{}", app.warning());
+    // 자동 허용
+    app.click("flow-set-0");
+    app.click("tune-모두 물어보기");
+    assert_eq!(flow(&app).auto.label(), "모두 물어보기");
+    // 시작하는 때
+    let before = flow(&app).triggers.len();
+    let add = ["flow-set-2", "flow-set-3", "flow-set-4"][before];
+    app.click(add);
+    app.click("tune-정한 시각");
+    assert_eq!(flow(&app).triggers.len(), before + 1);
+    assert!(!last(&app).on(), "켜진 워크플로우에는 꺼 둔 채로 더한다");
+    app.click("tune-평일");
+    app.click("tune-금");
+    app.click("tune-18시");
+    app.click("tune-30분");
+    assert_eq!(last(&app).describe(), "매주 월·화·수·목요일 오후 6:30");
+    app.click("press-켜기");
+    assert!(last(&app).on());
+    app.click("tune-일정한 간격");
+    app.click("tune-15분");
+    assert_eq!(last(&app).describe(), "15분마다");
+    app.click("press-지우기");
+    assert_eq!(flow(&app).triggers.len(), before);
+    // 단계의 글은 한 번 눌러 바로 적고, 다른 칸을 누르면 저장된다.
+    app.click("flow-node-0");
+    app.click("flow-field-제목");
+    app.keys("cmd-a");
+    app.text("고친 제목");
+    app.click("flow-field-읽기만");
+    assert_eq!(flow(&app).steps[0].title, "고친 제목", "{}", app.warning());
+    let was = flow(&app).steps[0].read_only;
+    app.click(if was { "tune-꺼짐" } else { "tune-켜짐" });
+    assert_eq!(flow(&app).steps[0].read_only, !was);
+    assert_eq!(app.typed(), "", "고치던 글이 아래 입력줄에 남지 않는다");
+}
+
+#[gpui::test]
+async fn a_hook_drops_the_old_secret_when_the_sender_changes(cx: &mut TestAppContext) {
+    let repo = Repo::new("flow-hook-mouse");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("tidy", SOLO)]);
+    app.keys("cmd-r");
+    let count = app
+        .view
+        .read_with(&app.cx, |v, _| v.workflows()[0].triggers.len());
+    app.click(["flow-set-2", "flow-set-3", "flow-set-4"][count]);
+    app.click("tune-웹훅");
+    app.click("tune-GitHub");
+    app.click("press-비밀값 정하기");
+    app.text("비밀");
+    app.click("press-저장");
+    let library = app.library(&repo);
+    assert_eq!(library.secrets()["tidy"], "비밀");
+    app.click("press-비밀값 바꾸기");
+    app.text("적다 만 것");
+    app.click("tune-Sentry");
+    assert!(library.secrets().is_empty(), "{}", app.warning());
+    assert_eq!(app.typed(), "");
+    app.click("flow-add");
+    app.text("새 일");
+    app.click("press-조립 시작");
+    app.click("press-취소");
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Flows);
+}

@@ -136,7 +136,11 @@ impl Jihwi {
 
     /// 하던 화면을 닫고 세션 지도로 돌아간다. 적던 것을 저장하지 못하면 그대로 두고 false를 돌린다.
     fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.in_crew() && !self.keep_field(window, cx) {
+        let kept = match self.in_flows() {
+            true => self.keep_flow_field(window, cx),
+            false => !self.in_crew() || self.keep_field(window, cx),
+        };
+        if !kept {
             return false;
         }
         let typed = match &self.works.mode {
@@ -663,6 +667,7 @@ impl Jihwi {
     pub(crate) fn render_card(&self, theme: Theme, cx: &Context<Self>) -> impl IntoElement + use<> {
         // 찾거나 고르는 화면에서는 적은 글이 있을 때만 보낼 것이 있다.
         let sends = match self.purpose() {
+            _ if self.field_lifted() => false,
             Purpose::Compose | Purpose::Instruct | Purpose::Bot => true,
             Purpose::Find | Purpose::EditStep | Purpose::EditCheck | Purpose::Flows => {
                 !self.query.is_empty()
@@ -688,7 +693,8 @@ impl Jihwi {
                             .text_color(color(theme.muted))
                             .when(self.field_in_ask(), |el| {
                                 el.child("위에서 허용하거나 거부하세요")
-                            }),
+                            })
+                            .when(self.field_in_flow(), |el| el.child(self.flow_field_note())),
                         false => el.child(self.input.clone()),
                     }),
             )

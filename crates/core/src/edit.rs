@@ -60,9 +60,11 @@ impl Field {
     }
 }
 
-fn next<T: PartialEq + Clone>(all: &[T], now: &T) -> Option<T> {
-    let at = all.iter().position(|v| v == now).map_or(0, |i| i + 1);
-    all.get(at % all.len().max(1)).cloned()
+const KINDS: [Kind; 3] = [Kind::Agent, Kind::Command, Kind::Approval];
+
+fn duties() -> Vec<Option<Duty>> {
+    let duties = Duty::ALL.into_iter().filter(|d| *d != Duty::T0Machine);
+    std::iter::once(None).chain(duties.map(Some)).collect()
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -250,75 +252,121 @@ impl Workflow {
         found
     }
 
-    /// 글로 적지 않는 칸을 다음 값으로 바꾼다.
-    pub fn turn(&mut self, at: usize, field: Field, bots: &[Bot]) -> Result<()> {
+    fn conditions(&self, at: usize) -> Vec<Option<Condition>> {
+        let mut found = vec![None];
+        for step in self.before(at) {
+            let step = &self.steps[step];
+            found.extend(step.choices.iter().map(|is| {
+                Some(Condition {
+                    step: step.key.clone(),
+                    is: is.clone(),
+                })
+            }));
+        }
+        found
+    }
+
+    /// 글로 적지 않는 칸에서 고를 수 있는 값과 지금 값의 자리
+    pub fn options(&self, at: usize, field: Field, bots: &[Bot]) -> (Vec<String>, Option<usize>) {
+        // 값을 하나씩 넣어 본 모습에서 이름을 읽어 화면의 값과 늘 같게 한다.
+        let mut trial = self.clone();
+        let count = self.count(at, field, bots);
+        let names = (0..count).map(|to| {
+            trial.put(at, field, to, bots);
+            trial.shown(at, field, bots)
+        });
+        let names: Vec<String> = names.collect();
+        let node = &self.steps[at];
+        let now = match field {
+            Field::Kind => KINDS.iter().position(|k| *k == node.kind),
+            Field::Bot => match &node.bot {
+                None => Some(0),
+                Some(id) => bots.iter().position(|b| b.id == *id).map(|i| i + 1),
+            },
+            Field::When => self.conditions(at).iter().position(|c| *c == node.when),
+            Field::ReadOnly => Some(usize::from(node.read_only)),
+            Field::Debate => Some(usize::from(node.debate)),
+            Field::Keep => Some(usize::from(node.keep)),
+            Field::Duty => duties().iter().position(|d| *d == node.duty),
+            _ => None,
+        };
+        (names, now)
+    }
+
+    fn count(&self, at: usize, field: Field, bots: &[Bot]) -> usize {
+        match field {
+            Field::Kind => KINDS.len(),
+            Field::Bot => bots.len() + 1,
+            Field::When => self.conditions(at).len(),
+            Field::ReadOnly | Field::Debate | Field::Keep => 2,
+            Field::Duty => duties().len(),
+            _ => 0,
+        }
+    }
+
+    fn put(&mut self, at: usize, field: Field, to: usize, bots: &[Bot]) {
+        let when = match field {
+            Field::When => self.conditions(at).into_iter().nth(to).flatten(),
+            _ => None,
+        };
+        let node = &mut self.steps[at];
+        match field {
+            Field::Kind => {
+                node.kind = KINDS[to];
+                match node.kind {
+                    // 지침을 명령으로 옮기면 글이 셸에서 실행된다. 아무 일도 하지 않는 명령을 둔다.
+                    Kind::Command if node.command.is_empty() => node.command = "true".into(),
+                    Kind::Agent | Kind::Approval if node.task.is_empty() => {
+                        node.task.clone_from(&node.title);
+                    }
+                    _ => {}
+                }
+                if node.kind != Kind::Agent {
+                    node.debate = false;
+                }
+                if node.kind == Kind::Approval
+                    || node.kind == Kind::Command && node.choices.len() != 2
+                {
+                    node.choices.clear();
+                }
+            }
+            Field::Bot => node.bot = to.checked_sub(1).map(|i| bots[i].id.clone()),
+            Field::When => node.when = when,
+            Field::ReadOnly => node.read_only = to == 1,
+            Field::Debate => node.debate = to == 1,
+            Field::Keep => node.keep = to == 1,
+            Field::Duty => node.duty = duties()[to],
+            _ => {}
+        }
+    }
+
+    /// 글로 적지 않는 칸을 `options`의 `to`번째 값으로 바꾼다.
+    pub fn choose(&mut self, at: usize, field: Field, to: usize, bots: &[Bot]) -> Result<()> {
+        let count = self.count(at, field, bots);
+        ensure!(count > 0, "글로 적는 칸");
+        ensure!(to < count, "없는 값");
         self.try_change(|flow| {
-            let mut conditions = vec![None];
-            for step in flow.before(at) {
-                let step = &flow.steps[step];
-                conditions.extend(step.choices.iter().map(|is| {
-                    Some(Condition {
-                        step: step.key.clone(),
-                        is: is.clone(),
-                    })
-                }));
-            }
-            let node = &mut flow.steps[at];
-            match field {
-                Field::Kind => {
-                    node.kind = match node.kind {
-                        Kind::Agent => Kind::Command,
-                        Kind::Command => Kind::Approval,
-                        Kind::Approval => Kind::Agent,
-                    };
-                    match node.kind {
-                        // 지침을 명령으로 옮기면 글이 셸에서 실행된다. 아무 일도 하지 않는 명령을 둔다.
-                        Kind::Command if node.command.is_empty() => node.command = "true".into(),
-                        Kind::Agent | Kind::Approval if node.task.is_empty() => {
-                            node.task.clone_from(&node.title);
-                        }
-                        _ => {}
-                    }
-                    if node.kind != Kind::Agent {
-                        node.debate = false;
-                    }
-                    if node.kind == Kind::Approval
-                        || node.kind == Kind::Command && node.choices.len() != 2
-                    {
-                        node.choices.clear();
-                    }
-                }
-                Field::Bot => {
-                    let mut all = vec![None];
-                    all.extend(bots.iter().map(|b| Some(b.id.clone())));
-                    node.bot = next(&all, &node.bot).flatten();
-                }
-                Field::When => {
-                    ensure!(
-                        conditions.len() > 1,
-                        "조건으로 쓸 말이 없음. 앞 단계의 `고를 말`을 먼저 적으세요"
-                    );
-                    node.when = next(&conditions, &node.when).flatten();
-                }
-                Field::ReadOnly => node.read_only = !node.read_only,
-                Field::Debate => node.debate = !node.debate,
-                Field::Keep => {
-                    node.keep = !node.keep;
-                    ensure!(
-                        !node.keep || node.kind == Kind::Agent && node.after.len() == 1,
-                        "앞 단계가 하나일 때만 대화를 이어서 쓸 수 있음"
-                    );
-                }
-                Field::Duty => {
-                    let mut all = vec![None];
-                    let duties = Duty::ALL.into_iter().filter(|d| *d != Duty::T0Machine);
-                    all.extend(duties.map(Some));
-                    node.duty = next(&all, &node.duty).flatten();
-                }
-                _ => bail!("글로 적는 칸"),
-            }
+            flow.put(at, field, to, bots);
+            let node = &flow.steps[at];
+            ensure!(
+                field != Field::Keep
+                    || !node.keep
+                    || node.kind == Kind::Agent && node.after.len() == 1,
+                "앞 단계가 하나일 때만 대화를 이어서 쓸 수 있음"
+            );
             Ok(())
         })
+    }
+
+    /// 글로 적지 않는 칸을 다음 값으로 바꾼다.
+    pub fn turn(&mut self, at: usize, field: Field, bots: &[Bot]) -> Result<()> {
+        let (names, now) = self.options(at, field, bots);
+        ensure!(!names.is_empty(), "글로 적는 칸");
+        ensure!(
+            field != Field::When || names.len() > 1,
+            "조건으로 쓸 말이 없음. 앞 단계의 `고를 말`을 먼저 적으세요"
+        );
+        self.choose(at, field, now.map_or(0, |n| (n + 1) % names.len()), bots)
     }
 
     /// `from`이 끝난 뒤 `to`를 하게 잇는다. 이미 이었으면 끊는다. 이었으면 true

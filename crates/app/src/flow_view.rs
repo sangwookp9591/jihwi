@@ -19,6 +19,8 @@ use crate::{
         Agents, Approve, Connect, Delete, Deny, Dismiss, NewWork, NextAttention, Open, PickFolder,
         Skill, Undo, Verify,
     },
+    dialog::{Look, press, press_with},
+    flow_tune::rich,
     flows::{Item, Spot, Want},
     frame::SIDE,
     progress::{Progress, short_model},
@@ -34,8 +36,6 @@ const HEIGHT: f32 = 60.0;
 const GAP: f32 = 14.0;
 /// 다음 줄까지의 거리. 사이에 조건을 적을 자리를 둔다.
 const DROP: f32 = 104.0;
-/// 그래프 앞에 있는 머리말의 자식 수
-const HEAD: usize = 1;
 
 /// 다른 단계에 놓아 이을 단계
 #[derive(Clone)]
@@ -107,7 +107,7 @@ fn clip(text: &str) -> String {
     jihwi_core::run::clip(text, 4000)
 }
 
-fn auto_help(auto: Auto) -> &'static str {
+pub(crate) fn auto_help(auto: Auto) -> &'static str {
     match auto {
         Auto::Ask => {
             "파일 수정과 명령을 할 때마다 사람에게 묻습니다. 읽기만 하는 단계는 폴더 안을 보는 명령만 묻지 않고 허락하고 나머지는 거부합니다."
@@ -213,12 +213,12 @@ impl Jihwi {
         };
         let spots = self.spots();
         let Some(Spot::Node(node)) = spots.get(at) else {
-            self.flows.scroll.scroll_to_item(HEAD + at);
+            self.flows.scroll.scroll_to_item(at);
             return;
         };
         let settings = spots.iter().filter(|s| !matches!(s, Spot::Node(_))).count();
         let (Some(graph), Some((line, _))) = (
-            self.flows.scroll.bounds_for_item(HEAD + settings),
+            self.flows.scroll.bounds_for_item(settings),
             arrange(&after).get(*node).copied(),
         ) else {
             return;
@@ -341,7 +341,7 @@ impl Jihwi {
         )
     }
 
-    /// 왼쪽 메뉴에서 세션 목록 자리에 들어가는 워크플로우와 봇, 실행 기록
+    /// 왼쪽 메뉴에서 세션 목록 자리에 들어가는 워크플로우와 실행 기록
     pub(crate) fn render_flow_list(
         &self,
         theme: Theme,
@@ -367,7 +367,7 @@ impl Jihwi {
                 .rounded(px(5.0))
                 .cursor_pointer()
                 .when(on, |el| el.bg(color(theme.selection)))
-                .on_click(cx.listener(move |this, _, _, cx| this.pick_item(at, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_item(at, window, cx)))
                 .child(div().truncate().child(title))
                 .child(
                     div()
@@ -403,7 +403,6 @@ impl Jihwi {
                 rows.push(label("아직 실행한 적이 없음").into_any_element());
             }
         } else {
-            let mut bots = false;
             rows.push(label("워크플로우").into_any_element());
             if let Some(thinking) = self.flows.thinking.as_ref().filter(|t| t.new) {
                 let now = cx.background_executor().now();
@@ -458,27 +457,40 @@ impl Jihwi {
                         };
                         line(at, on, flow.name.clone(), note, ink).into_any_element()
                     }
-                    Item::Bot(i) => {
-                        if !bots {
-                            bots = true;
-                            rows.push(label("봇").into_any_element());
-                        }
-                        let bot = &self.flows.bots[i];
-                        let model = bot.model.as_deref().map(short_model);
-                        let note = model.map_or("모델 자동".to_owned(), |m| m.to_string());
-                        line(at, on, bot.name.clone(), note, theme.muted).into_any_element()
-                    }
                 };
                 rows.push(element);
             }
             if self.flows.list.is_empty() {
                 rows.insert(1, label("아직 없음").into_any_element());
             }
+            if self.flows.proposal.is_none() && self.flows.thinking.is_none() {
+                rows.push(
+                    div()
+                        .id("flow-add")
+                        .debug_selector(|| "flow-add".into())
+                        .role(Role::Button)
+                        .aria_label("새 워크플로우")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .text_color(muted)
+                        .hover(|el| el.bg(color(theme.selection)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.keep_flow_field(window, cx) {
+                                this.flows.spot = None;
+                                this.new_flow(window, cx);
+                            }
+                        }))
+                        .child("+ 새 워크플로우")
+                        .into_any_element(),
+                );
+            }
         }
         div()
             .id("flow-side")
             .role(Role::ListBox)
-            .aria_label("워크플로우와 봇")
+            .aria_label("워크플로우")
             .flex_1()
             .min_h_0()
             .mt(px(4.0))
@@ -503,7 +515,10 @@ impl Jihwi {
                 .flex_none()
                 .mx(px(MARGIN - 10.0))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| this.pick_spot(spot_here, cx)))
+                .debug_selector(move || format!("flow-set-{at}"))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.pick_spot(spot_here, window, cx)),
+                )
                 .child(div().flex_none().w(px(120.0)).text_color(muted).child(name))
                 .child(
                     div()
@@ -568,34 +583,6 @@ impl Jihwi {
                 "연결한 CLI가 보냈습니다. ↩로 열어 확인하고 저장해야 적용됩니다.".into(),
                 theme.attention,
             ));
-        } else if let Some(bot) = self.flows.bot() {
-            rows.push(head(
-                bot.name.clone(),
-                format!("봇 · {}", bot.id),
-                theme.muted,
-            ));
-            let model = match (&bot.provider, &bot.model) {
-                (Some(provider), Some(model)) => format!("{} {model}", provider.name()),
-                _ => "자동. 단계의 난도와 남은 사용량을 보고 고름".into(),
-            };
-            let effort = bot.effort.clone().unwrap_or_else(|| "자동".into());
-            let memories = self.flows.memory(&bot.id).lines().count();
-            rows.push(setting(0, Spot::Model, "모델".into(), model, theme.text));
-            rows.push(setting(
-                1,
-                Spot::Effort,
-                "effort".into(),
-                effort,
-                theme.text,
-            ));
-            let memories = format!("{memories}개");
-            rows.push(setting(
-                2,
-                Spot::Memory,
-                "기억".into(),
-                memories,
-                theme.text,
-            ));
         } else if let Some(flow) = self.flows.flow() {
             let proposal = self.flows.proposal.is_some();
             let state = match (proposal, flow.enabled) {
@@ -604,19 +591,18 @@ impl Jihwi {
                 (_, true) => "켜짐",
                 _ => "꺼짐. ⌘T로 켜야 저절로 시작함",
             };
-            rows.push(head(
-                flow.name.clone(),
-                format!(
-                    "{state} · v{} · {}",
-                    flow.version,
-                    shorten(&flow.folder.display().to_string())
-                ),
-                if proposal {
-                    theme.attention
-                } else {
-                    theme.muted
-                },
-            ));
+            let note = format!(
+                "{state} · v{} · {}",
+                flow.version,
+                shorten(&flow.folder.display().to_string())
+            );
+            let ink = if proposal {
+                theme.attention
+            } else {
+                theme.muted
+            };
+            let named = self.render_flow_head(flow, note, ink, theme, cx);
+            rows.push(named);
             let auto = flow.auto.label().to_owned();
             rows.push(setting(0, Spot::Auto, "자동 허용".into(), auto, theme.text));
             let merge = if flow.merge {
@@ -632,7 +618,7 @@ impl Jihwi {
                 theme.text,
             ));
             for (i, trigger) in flow.triggers.iter().enumerate() {
-                let mut value = trigger.describe();
+                let mut value = self.flows.when(trigger);
                 let waits = matches!(trigger, Trigger::Webhook { .. })
                     && !proposal
                     && !self.flows.has_secret(&flow.id);
@@ -640,7 +626,7 @@ impl Jihwi {
                     value.push_str(" · 꺼짐");
                     theme.muted
                 } else if waits && flow.enabled {
-                    value.push_str(" · ↩로 비밀값을 정해야 받음");
+                    value.push_str(" · 비밀값을 정해야 받음");
                     theme.attention
                 } else {
                     theme.text
@@ -648,6 +634,13 @@ impl Jihwi {
                 let name = trigger.name().to_owned();
                 rows.push(setting(i + 2, Spot::Trigger(i), name, value, ink));
             }
+            let add = "+ 시작하는 때 더하기".to_owned();
+            let at = flow.triggers.len() + 2;
+            let label = match at {
+                2 => "시작하는 때".to_owned(),
+                _ => String::new(),
+            };
+            rows.push(setting(at, Spot::Add, label, add, theme.muted));
             shapes = self.drawn(flow, theme);
         }
         if !shapes.is_empty() {
@@ -793,9 +786,10 @@ impl Jihwi {
                     .border_color(color(edge))
                     .bg(color(if on { theme.selection } else { theme.panel }))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .debug_selector(move || format!("flow-node-{at}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.pick_spot(Spot::Node(at), cx);
+                        this.pick_spot(Spot::Node(at), window, cx);
                     }))
                     .when(!self.flows.history, |el| {
                         let line = theme.message;
@@ -876,14 +870,6 @@ impl Jihwi {
             };
             return self.replay_text(run);
         }
-        if let Some(bot) = self.flows.bot() {
-            more.push(("역할", bot.role.clone()));
-            let memory = self.flows.memory(&bot.id);
-            if !memory.trim().is_empty() {
-                more.push(("기억", memory));
-            }
-            return (bot.name.clone(), more);
-        }
         let Some(flow) = self.flows.flow() else {
             return (String::new(), more);
         };
@@ -892,20 +878,12 @@ impl Jihwi {
             at.map_or_else(|| key.clone(), |i| flow.steps[i].title.clone())
         };
         match self.spot() {
-            Some(Spot::Auto) => {
-                more.push(("설명", auto_help(flow.auto).into()));
-                return ("자동 허용".into(), more);
-            }
-            Some(Spot::Merge) => {
-                more.push((
-                    "설명",
-                    "켜면 완료 명령이 성공하고 필요한 검토를 받은 결과만 앱이 원래 브랜치에 합칩니다. 하나라도 확인하지 못하면 사람을 기다립니다.".into(),
-                ));
-                return ("합치기".into(), more);
-            }
+            Some(Spot::Auto) => return ("자동 허용".into(), more),
+            Some(Spot::Merge) => return ("합치기".into(), more),
+            Some(Spot::Add) => return ("시작하는 때 더하기".into(), more),
             Some(Spot::Trigger(i)) => {
                 let trigger = &flow.triggers[i];
-                more.push(("언제", trigger.describe()));
+                more.push(("언제", self.flows.when(trigger)));
                 if let Trigger::Webhook { only, .. } = trigger {
                     more.push(("주소", self.flows.url(&flow.id)));
                     if !only.is_empty() {
@@ -979,6 +957,87 @@ impl Jihwi {
         }
         more.push(("ID", flow.id.clone()));
         (flow.name.clone(), more)
+    }
+
+    /// 이름과 자주 쓰는 단추. 이름을 누르면 그 자리에서 고친다.
+    fn render_flow_head(
+        &self,
+        flow: &Workflow,
+        note: String,
+        ink: u32,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let naming = self.flows.want == Want::Name && self.field_in_flow();
+        let on = self.spot() == Some(Spot::Name);
+        let name = match naming {
+            true => self.flow_field("저장", true, theme).into_any_element(),
+            false => div()
+                .id("flow-name")
+                .debug_selector(|| "flow-name".into())
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("이름 고치기: {}", flow.name)))
+                .mx(px(-6.0))
+                .px(px(6.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .when(on, |el| el.bg(color(theme.selection)))
+                .hover(|el| el.bg(color(theme.selection)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.pick_spot(Spot::Name, window, cx);
+                    if this.spot() == Some(Spot::Name) {
+                        this.flows.want = Want::Name;
+                        this.fill_field(window, cx);
+                    }
+                }))
+                .text_size(px(16.0))
+                .font_weight(FontWeight::MEDIUM)
+                .truncate()
+                .child(flow.name.clone())
+                .into_any_element(),
+        };
+        let saved = self.flows.proposal.is_none() && self.flows.thinking.is_none();
+        let turn = if flow.enabled { "끄기" } else { "켜기" };
+        div()
+            .flex_none()
+            .px(px(MARGIN))
+            .pt(px(12.0))
+            .pb(px(10.0))
+            .flex()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(name)
+                    .child(div().text_size(px(12.0)).text_color(color(ink)).child(note)),
+            )
+            .when(saved && !naming, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(press("실행 기록", Look::Plain, true, theme, || {
+                            Box::new(NextAttention)
+                        }))
+                        .child(press_with(
+                            turn,
+                            Look::Plain,
+                            true,
+                            theme,
+                            cx.listener(|this, _, _, cx| this.turn_whole_flow(cx)),
+                        ))
+                        .child(press_with(
+                            "시작",
+                            Look::Main,
+                            true,
+                            theme,
+                            cx.listener(|this, _, window, cx| this.start_from_top(window, cx)),
+                        )),
+                )
+            })
+            .into_any_element()
     }
 
     fn replay_text(&self, run: &Run) -> (String, Vec<(&'static str, String)>) {
@@ -1057,29 +1116,43 @@ impl Jihwi {
             let on = self.flows.field == Some(i);
             let (name, value) = (field.name(kind), flow.shown(at, field, &bots));
             let empty = matches!(value.as_str(), "없음" | "꺼짐" | "자동" | "항상");
-            div()
+            let writes = self.flows.want == Want::Field(field) && on && self.field_in_flow();
+            let small = div()
+                .text_size(px(12.0))
+                .text_color(color(theme.muted))
+                .child(name);
+            let cell = div()
                 .id(("flow-field", i))
+                .debug_selector(move || format!("flow-field-{name}"))
                 .role(Role::ListBoxOption)
                 .aria_label(SharedString::from(format!("{name}: {value}")))
                 .mx(px(-8.0))
                 .px(px(8.0))
                 .py(px(5.0))
-                .rounded(px(5.0))
-                .cursor_pointer()
+                .rounded(px(5.0));
+            if writes {
+                return cell
+                    .bg(color(theme.selection))
+                    .child(small)
+                    .child(self.flow_field("저장", true, theme))
+                    .into_any_element();
+            }
+            let options = (on && !field.typed()).then(|| self.render_options(at, field, theme, cx));
+            let options = options.flatten();
+            cell.cursor_pointer()
                 .when(on, |el| el.bg(color(theme.selection)))
+                .hover(|el| el.bg(color(theme.selection).opacity(0.6)))
                 .on_click(cx.listener(move |this, _, window, cx| this.press_field(i, window, cx)))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(color(theme.muted))
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .line_height(px(20.0))
-                        .when(empty, |el| el.text_color(color(theme.muted)))
-                        .child(value),
-                )
+                .child(small)
+                .map(|el| match options {
+                    Some(options) => el.child(options),
+                    None => el.child(
+                        div()
+                            .line_height(px(20.0))
+                            .when(empty, |el| el.text_color(color(theme.muted)))
+                            .child(rich(&value, theme)),
+                    ),
+                })
                 .into_any_element()
         });
         rows.collect()
@@ -1088,6 +1161,7 @@ impl Jihwi {
     fn render_spot(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (title, more) = self.spot_text();
         let fields = self.render_fields(theme, cx);
+        let tune = self.render_setting(theme, cx);
         let parts = more.into_iter().map(|(name, text)| {
             let ink = match name {
                 "실패한 이유" | "사람이 정할 것" | "오류" => theme.attention,
@@ -1096,7 +1170,7 @@ impl Jihwi {
             div()
                 .pt(px(12.0))
                 .child(div().text_size(px(12.0)).text_color(color(ink)).child(name))
-                .child(div().line_height(px(20.0)).child(text))
+                .child(div().line_height(px(20.0)).child(rich(&text, theme)))
         });
         div()
             .id("flow-detail")
@@ -1114,6 +1188,7 @@ impl Jihwi {
             .children(parts)
             .child(div().h(px(8.0)))
             .children(fields)
+            .children(tune)
     }
 
     pub(crate) fn flows_hints(&self) -> Vec<(String, &'static str, Option<ActionOf>)> {
@@ -1143,13 +1218,6 @@ impl Jihwi {
             Want::New => {}
             Want::Input | Want::Again(_) => return vec![hint("↩", "시작", open), back],
             Want::Secret => return vec![hint("↩", "저장", open), back],
-            Want::Bot => {
-                return vec![
-                    hint("↩", "봇 만들기", open),
-                    hint("tab", "워크플로우 만들기", turn),
-                    back,
-                ];
-            }
             Want::Step { .. } => {
                 return vec![
                     hint("↑↓", "종류 고르기", None),
@@ -1157,7 +1225,7 @@ impl Jihwi {
                     back,
                 ];
             }
-            Want::Field(_) => return vec![hint("↩", "저장", open), back],
+            Want::Field(_) | Want::Name => return vec![hint("↩", "저장", open), back],
             Want::Edit if self.flows.linking.is_some() => {
                 return vec![
                     hint("↑↓", "고르기", None),
@@ -1239,14 +1307,10 @@ impl Jihwi {
             return hints;
         }
         let add: Option<ActionOf> = Some(|| Box::new(NewWork));
-        if self.flows.bot().is_some() {
-            if matches!(self.spot(), Some(Spot::Model | Spot::Effort)) {
-                hints.push(hint("↩", "바꾸기", open));
-            }
-            hints.push(hint("⌘N", "새 봇", add));
-            hints.push(hint("⌘⌫", "지우기", delete));
-        } else if let Some(flow) = self.flows.flow() {
+        if let Some(flow) = self.flows.flow() {
             let enter = match self.spot() {
+                Some(Spot::Name) => "이름 고치기",
+                Some(Spot::Add) => "시각 더하기",
                 Some(Spot::Auto | Spot::Merge) => "바꾸기",
                 Some(Spot::Trigger(i)) => match flow.triggers[i] {
                     Trigger::Webhook { .. } => "주소 복사",
