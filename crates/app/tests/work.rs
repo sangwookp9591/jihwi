@@ -92,6 +92,17 @@ struct App {
     view: Entity<Jihwi>,
     cx: VisualTestContext,
     log: Shared,
+    /// 처음 설정을 고칠 때 만든다.
+    home: Option<Home>,
+}
+
+/// 테스트가 끝나면 지우는 설정 폴더
+struct Home(std::path::PathBuf);
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
 }
 
 fn external(address: &str, pid: u32) -> Fact {
@@ -189,7 +200,13 @@ impl App {
             );
         });
         cx.run_until_parked();
-        let mut app = Self { view, cx, log };
+        let home = None;
+        let mut app = Self {
+            view,
+            cx,
+            log,
+            home,
+        };
         let folder = std::env::temp_dir().display().to_string();
         app.edit_settings(|s| s.recent_folders = vec![folder]);
         app
@@ -3585,6 +3602,7 @@ impl App {
         let name = format!("jihwi-settings-{:?}", std::thread::current().id());
         let folder = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let file = folder.join("settings.json");
+        self.home.get_or_insert_with(|| Home(folder));
         settings.save(&file).unwrap();
         self.view.update(&mut self.cx, |v, _| v.load_settings(file));
     }

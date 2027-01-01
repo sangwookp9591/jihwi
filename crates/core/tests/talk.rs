@@ -192,9 +192,11 @@ fn append(file: &Path, text: &str) {
 
 #[test]
 fn deeds_of_a_bot_are_kept_apart_from_other_events() {
-    let file = std::env::temp_dir().join(format!("jihwi-deed-{}.sqlite", std::process::id()));
-    let _ = fs::remove_file(&file);
-    let journal = Journal::open(&file).unwrap();
+    // SQLite가 옆에 만드는 파일까지 함께 지우도록 폴더에 둔다.
+    let home = std::env::temp_dir().join(format!("jihwi-deed-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
+    let journal = Journal::open(&home.join("runs.sqlite")).unwrap();
     let now = jiff::Timestamp::now().as_second();
     let add = |bot, deed, target| {
         journal
@@ -227,5 +229,6 @@ fn deeds_of_a_bot_are_kept_apart_from_other_events() {
     );
     journal.forget_deeds("a").unwrap();
     assert_eq!(journal.deeds(9).unwrap().len(), 1);
-    fs::remove_file(&file).unwrap();
+    drop(journal);
+    fs::remove_dir_all(&home).unwrap();
 }
