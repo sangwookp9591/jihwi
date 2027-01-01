@@ -17,6 +17,7 @@ use gpui::{
 };
 use jihwi_core::{
     budget::BudgetState,
+    github,
     ledger::{self, HandoffRecord, LedgerSummary, Packet, WorkEvent},
     metrics::effective_session_limit,
     model::{Certainty, Fact, LinkKind},
@@ -47,6 +48,8 @@ use crate::{
 pub(crate) enum End {
     /// 결과를 사용자의 폴더에 합친다.
     Merge,
+    /// 결과를 새 브랜치로 올려 PR을 만든다.
+    Pull,
     /// 결과를 버린다.
     Discard,
     /// 합치다 만난 충돌을 새 세션에 맡긴다. 작업은 끝나지 않는다.
@@ -394,6 +397,8 @@ fn summary(run: &Run) -> (String, Need) {
         .any(|p| matches!(p.phase, Phase::Doubtful(_)));
     let (state, need) = if run.done() && run.clash.is_some() {
         ("모두 끝남, 충돌해서 합치지 못함", Need::Look)
+    } else if run.done() && main_end(run) == End::Pull {
+        ("모두 끝남, PR 만들기 전", Need::Look)
     } else if run.done() {
         ("모두 끝남, 합치기 전", Need::Look)
     } else if run.halted {
@@ -1339,7 +1344,8 @@ impl Jihwi {
                 self.reveal(index, window, cx);
             }
         } else if live.run.done() {
-            self.ask_end(End::Merge, cx);
+            let end = main_end(&live.run);
+            self.ask_end(end, cx);
         } else if live.run.halted && live.pending > 0 {
             self.works.warning = Some("하던 일을 정리하는 중. 잠시 뒤에 다시".into());
         } else if live.run.halted {
@@ -1347,6 +1353,23 @@ impl Jihwi {
             self.drive(&id, Vec::new(), cx);
         }
         cx.notify();
+    }
+
+    /// 이슈로 시작한 작업의 확인 창에서 바꿔 고를 수 있는 끝맺기
+    pub(crate) fn other_end(&self) -> Option<End> {
+        let Mode::Confirm(Confirm {
+            end: Some((id, end)),
+            ..
+        }) = &self.works.mode
+        else {
+            return None;
+        };
+        self.runs.get(id)?.run.issue()?;
+        match end {
+            End::Pull => Some(End::Merge),
+            End::Merge => Some(End::Pull),
+            End::Discard | End::Resolve => None,
+        }
     }
 
     /// 합치거나 버리기 전에 무엇이 바뀌는지 보여준다.
@@ -1363,19 +1386,22 @@ impl Jihwi {
         let clash = run.clash.clone().filter(|_| end == End::Merge);
         cx.spawn(async move |this, cx| {
             let found = repo.clone();
-            let (changes, diff_stat, same) = cx
+            let (changes, diff_stat, same, slug) = cx
                 .background_spawn(async move {
                     // 그사이 사용자가 커밋했으면 충돌이 없어졌을 수 있어 먼저 다시 합쳐 본다.
                     let now = found.as_ref().and_then(|r| r.head().ok());
                     let same = clash.is_some_and(|c| Some(c.head) == now);
-                    let stat = if end == End::Merge {
+                    let stat = if matches!(end, End::Merge | End::Pull) {
                         found
                             .as_ref()
                             .and_then(|r| r.diff_stat(&results).ok().flatten())
                     } else {
                         None
                     };
-                    (found.map(|r| r.summary(&results)).transpose(), stat, same)
+                    let slug = found.as_ref().filter(|_| end == End::Pull);
+                    let slug = slug.map(|r| github::repo_of(&r.top));
+                    let sum = found.map(|r| r.summary(&results)).transpose();
+                    (sum, stat, same, slug)
                 })
                 .await;
             let end = if same { End::Resolve } else { end };
@@ -1383,8 +1409,17 @@ impl Jihwi {
                 let here = matches!(this.works.mode, Mode::Run);
                 let same = this.run_now().is_some_and(|r| r.id == id);
                 if here && same {
-                    let confirm =
-                        this.confirm_run(end, repo, changes.map(Option::flatten), diff_stat);
+                    let slug = match slug.transpose() {
+                        Ok(slug) => slug,
+                        Err(e) => {
+                            let why = format!("PR을 만들 수 없음. {e:#}");
+                            this.works.warning = Some(Alert::failed(why));
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    let changes = changes.map(Option::flatten);
+                    let confirm = this.confirm_run(end, repo, changes, diff_stat, slug);
                     this.works.mode = Mode::Confirm(confirm);
                     cx.notify();
                 }
@@ -1400,6 +1435,7 @@ impl Jihwi {
         repo: Option<Repo>,
         changes: Result<Option<String>>,
         diff_stat: Option<String>,
+        slug: Option<String>,
     ) -> Confirm {
         let mut detail = Vec::new();
         let run = self.run_now();
@@ -1432,6 +1468,19 @@ impl Jihwi {
                     repo.branch.as_deref().unwrap_or("없음")
                 ));
             }
+            (Some(repo), End::Pull) => {
+                let branch = run.and_then(Run::pull_text).map(|(branch, ..)| branch);
+                detail.push(format!("GitHub: {}", slug.unwrap_or_default()));
+                detail.push(format!(
+                    "새 브랜치: {} → {}",
+                    branch.unwrap_or_default(),
+                    repo.branch.as_deref().unwrap_or("없음")
+                ));
+                detail.push(
+                    "이 저장소를 볼 수 있는 사람 모두에게 보입니다. 원래 폴더는 바뀌지 않습니다."
+                        .into(),
+                );
+            }
             (Some(_), End::Discard) => {
                 detail.push("작업용 폴더와 그 안의 변경을 지웁니다. 되돌릴 수 없습니다.".into());
                 detail.push("원래 폴더는 바뀌지 않습니다.".into());
@@ -1449,7 +1498,8 @@ impl Jihwi {
             let unchecked = r.parts.iter().filter(|p| p.phase == Phase::Unchecked);
             unchecked.count()
         });
-        if end == End::Merge && unchecked > 0 {
+        let keeps = matches!(end, End::Merge | End::Pull);
+        if keeps && unchecked > 0 {
             detail.push(format!(
                 "명령으로 확인하지 않은 단계가 {unchecked}개 있습니다."
             ));
@@ -1459,20 +1509,23 @@ impl Jihwi {
         };
         let accepted = count(|p| p.phase == Phase::Accepted);
         let unreviewed = count(|p| p.unreviewed);
-        if end == End::Merge && accepted > 0 {
+        if keeps && accepted > 0 {
             detail.push(format!(
                 "문제를 보고도 받아들인 단계가 {accepted}개 있습니다."
             ));
         }
-        if end == End::Merge && unreviewed > 0 {
+        if keeps && unreviewed > 0 {
             detail.push(format!(
                 "교차 검토를 받지 못한 단계가 {unreviewed}개 있습니다."
             ));
         }
         let mut notes = Vec::new();
-        if end == End::Merge
-            && let Some(run) = run
+        if end == End::Pull
+            && let Some((_, title, body)) = run.and_then(Run::pull_text)
         {
+            notes.push(format!("제목: {title}\n\n{body}"));
+        }
+        if keeps && let Some(run) = run {
             let resolved = run.resolved_notes();
             if !resolved.is_empty() {
                 let written: Vec<&str> = resolved.into_iter().filter(|n| !n.is_empty()).collect();
@@ -1492,6 +1545,7 @@ impl Jihwi {
         let name = run.map(|r| title(&r.plan.task)).unwrap_or_default();
         let (action, word) = match (end, &repo) {
             (End::Merge, Some(_)) => ("작업 합치기", None),
+            (End::Pull, Some(_)) => ("PR 만들기", None),
             (End::Discard, Some(_)) => ("작업 버리기", Some("삭제")),
             (End::Resolve, _) | (_, None) => ("작업 끝맺기", None),
         };
@@ -1541,30 +1595,46 @@ impl Jihwi {
         };
         let (repo, results) = (run.repo.clone(), run.results());
         let busy = repo.as_ref().filter(|_| end == End::Merge);
+        if busy.is_some_and(|r| self.settling(&r.top)) {
+            self.works.warning = Some("앞에서 합친 결과를 확인하는 중. 끝난 뒤에 다시".into());
+            cx.notify();
+            return;
+        }
         if let Some((_, name)) = busy.and_then(|r| self.busy_in(&r.top)) {
             let why = format!("‘{name}’ 세션이 합칠 폴더에서 일하는 중. 끝난 뒤에 다시");
             self.works.warning = Some(why.into());
             cx.notify();
             return;
         }
-        let check = crate::ground::checker(self.run.clone(), run.landing_check());
+        let command = run.landing_check();
+        let check = crate::ground::checker(self.run.clone(), command.clone());
         let (id, name) = (run.id.clone(), title(&run.plan.task));
         let folder = self.runs.folder(&id);
+        let (text, gh) = (run.pull_text(), self.flows.gh.clone());
         self.runs.busy = true;
         let mut closing = Vec::new();
         if end == End::Discard {
             closing = self.close_seats(&id);
         }
-        self.works.warning = Some(Alert::info("작업을 끝맺는 중"));
+        self.works.warning = Some(Alert::info(match end {
+            End::Pull => "브랜치를 올리고 PR을 만드는 중",
+            _ => "작업을 끝맺는 중",
+        }));
         cx.spawn(async move |this, cx| {
             if end == End::Merge
                 && let Some(repo) = repo.clone()
             {
                 let place = folder.join("merge");
-                let merged = cx
-                    .background_spawn(async move { repo.merge(&results, &name, &place, check) })
+                let message = name.clone();
+                let (merged, joined) = cx
+                    .background_spawn(async move {
+                        crate::undo::joining(&repo, || {
+                            repo.merge(&results, &message, &place, check)
+                        })
+                    })
                     .await;
                 let stopped = this.update(cx, |this, cx| {
+                    this.keep_landed(joined, name, command, None);
                     let reason = match merged {
                         Ok(None) => return false,
                         Ok(Some(clash)) => this.note_clash(&id, clash),
@@ -1578,8 +1648,50 @@ impl Jihwi {
                 if stopped.unwrap_or(true) {
                     return;
                 }
+            } else if end == End::Pull
+                && let (Some(repo), Some((branch, name, body))) = (repo.clone(), text)
+            {
+                let place = folder.join("merge");
+                let made = cx
+                    .background_spawn(async move {
+                        let slug = github::repo_of(&repo.top)?;
+                        let clash = repo.offer(&results, &name, &place, &branch, check)?;
+                        if let Some(clash) = clash {
+                            let why = match clash.files.is_empty() {
+                                true => clash.why,
+                                false => format!(
+                                    "원격에 새로 올라온 변경과 겹침: {}. 내 폴더에 합쳐 겹친 곳을 푼 뒤 직접 올리세요",
+                                    clash.files.join(", ")
+                                ),
+                            };
+                            anyhow::bail!("{why}");
+                        }
+                        let base = repo.branch.unwrap_or_default();
+                        gh.pull(&slug, &branch, &base, &name, &body)
+                    })
+                    .await;
+                let stopped = this.update(cx, |this, cx| match made {
+                    Ok(url) => {
+                        let live = this.runs.get_mut(&id);
+                        if let Some(origin) = live.and_then(|l| l.run.origin.as_mut()) {
+                            origin.pull = Some(url);
+                        }
+                        this.save_run(&id);
+                        false
+                    }
+                    Err(e) => {
+                        this.runs.busy = false;
+                        let why = format!("PR을 만들지 못함. {e:#}");
+                        this.works.warning = Some(Alert::failed(why));
+                        cx.notify();
+                        true
+                    }
+                });
+                if stopped.unwrap_or(true) {
+                    return;
+                }
             }
-            if end == End::Merge {
+            if matches!(end, End::Merge | End::Pull) {
                 let Ok(works) = this.update(cx, |this, _| this.close_seats(&id)) else {
                     return;
                 };
@@ -1616,13 +1728,17 @@ impl Jihwi {
                 this.works.warning = Some(match (result, end) {
                     (Err(e), _) => Alert::failed(format!("{e:#}")),
                     (Ok(()), End::Merge) => Alert::info("작업을 끝맺음"),
+                    (Ok(()), End::Pull) => {
+                        let url = run.as_ref().and_then(|r| r.origin.as_ref()?.pull.clone());
+                        Alert::info(format!("PR을 만듦: {}", url.unwrap_or_default()))
+                    }
                     (Ok(()), _) if run.as_ref().is_some_and(|r| r.done() && !r.changed()) => {
                         Alert::info("바꾼 것 없이 끝남")
                     }
                     (Ok(()), _) => Alert::info("작업을 버림"),
                 });
                 if let Some(run) = run {
-                    this.flow_ended(&run, end == End::Merge, cx);
+                    this.flow_ended(&run, end != End::Discard, cx);
                 }
                 this.refresh(cx);
                 this.start_waiting(cx);
@@ -1694,6 +1810,8 @@ impl Jihwi {
                         "충돌 풀기"
                     } else if run.repo.is_none() {
                         "끝맺기"
+                    } else if main_end(run) == End::Pull {
+                        "PR 만들기"
                     } else {
                         "합치기"
                     };
@@ -1962,8 +2080,16 @@ impl Jihwi {
                             "충돌 풀기",
                             "끝맺기",
                             "합치기",
+                            "PR 만들기",
                         ],
-                        &["받아들이기", "이어 하기", "충돌 풀기", "끝맺기", "합치기"],
+                        &[
+                            "받아들이기",
+                            "이어 하기",
+                            "충돌 풀기",
+                            "끝맺기",
+                            "합치기",
+                            "PR 만들기",
+                        ],
                         theme,
                     )
                     .justify_end()
@@ -2114,5 +2240,13 @@ pub(crate) fn last_answer(lines: &[Line]) -> Result<String, String> {
         Ok(String::new())
     } else {
         Err("답이 없음".into())
+    }
+}
+
+/// 끝난 작업을 끝맺을 때 먼저 권하는 방법
+pub(crate) fn main_end(run: &Run) -> End {
+    match run.issue() {
+        Some(_) if run.changed() => End::Pull,
+        _ => End::Merge,
     }
 }

@@ -32,7 +32,8 @@ use crate::{
     },
     crew_map::is_group,
     desk::Leaf,
-    flows::Flows,
+    flow_edit::Act,
+    flows::{Flows, Gone},
     frame::{Icon, SIDE, icon},
     input::TextInput,
     processes::Diagnosis,
@@ -139,6 +140,8 @@ pub struct Jihwi {
     pub(crate) method_next: Option<Option<jihwi_core::plan::Pattern>>,
     /// 다음 새 작업을 할 봇
     pub(crate) bot_next: Option<String>,
+    /// 다음 새 작업을 이어서 할 남은 worktree
+    pub(crate) place_next: Option<std::path::PathBuf>,
     pub(crate) crew: crate::crew::Crew,
     /// 봇을 뺀 지도의 세션과, 거기에 더한 봇
     pub(crate) map_facts: Vec<Fact>,
@@ -198,6 +201,8 @@ pub struct Jihwi {
     pub(crate) stay: Option<crate::stay::Stay>,
     pub(crate) awake: Option<jihwi_core::awake::Awake>,
     pub(crate) approvals: crate::inbox::Approvals,
+    /// 선택지로 물은 것에 고른 답
+    pub(crate) choice: crate::choose::Choosing,
     /// 설정 파일을 읽지 못했는지. 처음 저장할 때 그 파일을 따로 남긴다.
     pub(crate) settings_unread: bool,
     scroll: Point<Pixels>,
@@ -278,11 +283,13 @@ impl Jihwi {
             stay: None,
             awake: None,
             approvals: Default::default(),
+            choice: Default::default(),
             reviews: HashMap::new(),
             judged: HashSet::new(),
             menu: None,
             method_next: None,
             bot_next: None,
+            place_next: None,
             crew: Default::default(),
             map_facts: Vec::new(),
             map_bots: Vec::new(),
@@ -636,6 +643,8 @@ impl Jihwi {
         if self.palette.is_some() {
             self.palette = Some(0);
             self.reveal_entry();
+        } else if self.choice_typed(text) {
+            // 물음에 직접 적는 답이다.
         } else if !text.is_empty() && self.addressee().is_some() {
             // 적은 글은 그대로 두고 채팅만 연다.
             self.detail = Detail::Open;
@@ -705,7 +714,10 @@ impl Jihwi {
             self.history_cursor = None;
             self.selected = Some(next_addr.clone());
             if self.detail == Detail::Open && self.browsing() {
-                let restored = self.drafts.get(&next_addr).cloned().unwrap_or_default();
+                // 답할 것이 있으면 적던 글은 답한 뒤에 돌려준다.
+                let held = self.purpose() == Purpose::Answer;
+                let restored = self.drafts.get(&next_addr).filter(|_| !held);
+                let restored = restored.cloned().unwrap_or_default();
                 if self.input.read(cx).text() != restored {
                     self.input
                         .update(cx, |input, cx| input.set_text(&restored, window, cx));
@@ -1018,6 +1030,14 @@ impl Jihwi {
                 return;
             }
         }
+        if self.choosing() {
+            match step {
+                Step::Up => self.step_choice(-1, window, cx),
+                Step::Down => self.step_choice(1, window, cx),
+                Step::Left | Step::Right => false,
+            };
+            return;
+        }
         let walking = self.query.is_empty() || self.purpose() == Purpose::Instruct;
         self.aimed |= walking && self.browsing();
         let next = if walking {
@@ -1092,7 +1112,11 @@ impl Jihwi {
         }
         // 지우지 않기로 했으면 보던 화면으로 돌아간다.
         if matches!(&self.works.mode, Mode::Confirm(c) if c.act.is_some()) {
-            self.works.mode = self.asked_from();
+            let tree = matches!(&self.works.mode, Mode::Confirm(c) if matches!(c.act, Some(Act::Remove(Gone::Tree(_)))));
+            self.works.mode = match tree {
+                true => Mode::Inbox,
+                false => self.asked_from(),
+            };
             self.clear_input(window, cx);
             cx.notify();
             return;
@@ -1203,7 +1227,7 @@ impl Jihwi {
         if self.purpose() == Purpose::Instruct && self.complete_file_mention(window, cx) {
             return;
         }
-        if self.switch_scope() {
+        if self.switch_scope(cx) {
             cx.notify();
             return;
         }
@@ -2419,6 +2443,16 @@ impl Jihwi {
                     || Box::new(crate::command::Approve),
                     || Box::new(crate::command::Deny),
                 );
+                if self.choosing() {
+                    return vec![
+                        arrows("↑↓", "고르기"),
+                        enter("정하기"),
+                        ("⌘Y".into(), crate::choose::SEND, Some(yes)),
+                        ("⌘⇧Y".into(), crate::choose::SKIP, Some(no)),
+                        arrows("←→", "단추"),
+                        ("esc".into(), "닫기", Some(|| Box::new(Dismiss))),
+                    ];
+                }
                 return vec![
                     ("⌘Y".into(), "허용", Some(yes)),
                     ("⌘⇧Y".into(), "거부", Some(no)),
@@ -2515,6 +2549,23 @@ impl Jihwi {
             }
             Purpose::Settings => {
                 return vec![arrows("↑↓", "항목"), arrows("←→", "바꾸기"), close];
+            }
+            Purpose::Answer if self.choosing() => {
+                return vec![
+                    arrows("↑↓", "고르기"),
+                    enter("정하기"),
+                    (
+                        "⌘Y".into(),
+                        crate::choose::SEND,
+                        Some(|| Box::new(crate::command::Approve)),
+                    ),
+                    (
+                        "⌘⇧Y".into(),
+                        crate::choose::SKIP,
+                        Some(|| Box::new(crate::command::Deny)),
+                    ),
+                    ("esc".into(), "닫기", Some(|| Box::new(Dismiss))),
+                ];
             }
             Purpose::Find | Purpose::Answer | Purpose::Instruct => {}
         }
@@ -2723,13 +2774,24 @@ impl Jihwi {
                     .child(text)
             }))
             .children(warning.map(|text| {
+                let url = text.split_whitespace().find(|w| w.starts_with("https://"));
+                let url = url.map(str::to_owned);
                 div()
+                    .id("line-warning")
                     .debug_selector(|| "line-warning".into())
                     .flex_none()
                     .max_w(px(640.0))
                     .truncate()
                     .text_color(color(text.ink(theme)))
                     .child(one_line(&text))
+                    .when_some(url, |el, url| {
+                        el.role(Role::Link)
+                            .aria_label(SharedString::from(url.clone()))
+                            .cursor_pointer()
+                            .text_color(color(theme.message))
+                            .hover(|el| el.underline())
+                            .on_click(move |_, _, cx| cx.open_url(&url))
+                    })
             }))
             .children(hints);
         div()
@@ -2851,7 +2913,8 @@ impl Render for Jihwi {
         let theme = self
             .theme
             .unwrap_or_else(|| Theme::for_appearance(window.appearance()));
-        self.note_shown(cx);
+        self.note_shown(window, cx);
+        self.note_choice();
         self.settle_menu();
         self.follow_side(window, cx);
         if std::mem::take(&mut self.flows.stale) {

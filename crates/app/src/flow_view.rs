@@ -238,11 +238,27 @@ fn detour(
     Some((lane, above, below))
 }
 
+/// 누르면 브라우저에서 여는 주소
+fn link(url: String, theme: Theme) -> AnyElement {
+    div()
+        .id("flow-link")
+        .role(Role::Link)
+        .aria_label(SharedString::from(url.clone()))
+        .line_height(px(20.0))
+        .cursor_pointer()
+        .text_color(color(theme.message))
+        .hover(|el| el.underline())
+        .child(url.clone())
+        .on_click(move |_, _, cx| cx.open_url(&url))
+        .into_any_element()
+}
+
 fn start_icon(trigger: &Trigger) -> Icon {
     match trigger {
         Trigger::Schedule { .. } => Icon::Clock,
         Trigger::After { .. } => Icon::Flow,
         Trigger::Webhook { .. } => Icon::Plug,
+        Trigger::Issue { .. } => Icon::Flag,
     }
 }
 
@@ -410,6 +426,8 @@ impl Jihwi {
         Some(
             div()
                 .flex_1()
+                .w_full()
+                .min_w_0()
                 .min_h_0()
                 .flex()
                 .text_size(px(13.0))
@@ -893,6 +911,16 @@ impl Jihwi {
                 let ink = if !trigger.on() {
                     value.push_str(" · 꺼짐");
                     theme.muted
+                } else if flow.enabled
+                    && matches!(trigger, Trigger::Issue { .. })
+                    && let Some((state, bad)) = self.issue_state(flow)
+                {
+                    value.push_str(" · ");
+                    value.push_str(&state);
+                    match bad {
+                        true => theme.attention,
+                        false => theme.text,
+                    }
                 } else if waits && flow.enabled {
                     value.push_str(" · 비밀값을 정해야 받음");
                     theme.attention
@@ -930,7 +958,11 @@ impl Jihwi {
                 theme.muted,
             ));
             rows.push(group("시작", starts));
+            // 이슈로 시작하면 앱이 스스로 합치지 않는다.
+            let issue =
+                (flow.triggers.iter()).any(|t| matches!(t, Trigger::Issue { on: true, .. }));
             let merge = match flow.merge {
+                Merging::Person if issue => "사람이 PR로",
                 Merging::Person => "사람이",
                 Merging::Trial => "사람이 · 시험 운영",
                 Merging::App => "모두 확인되면 앱이",
@@ -991,6 +1023,7 @@ impl Jihwi {
                     }
                 },
                 match flow.merge {
+                    _ if issue => "끝 · 사람이 PR로 올림".to_owned(),
                     Merging::App => "끝 · 확인되면 앱이 합침".to_owned(),
                     _ => "끝 · 사람이 합침".to_owned(),
                 },
@@ -1005,6 +1038,8 @@ impl Jihwi {
             .role(Role::List)
             .aria_label("흐름으로 돌아가기")
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
@@ -1376,6 +1411,16 @@ impl Jihwi {
                         "이 컴퓨터 안에서만 받습니다. 밖의 서비스가 부르게 하려면 이 주소로 터널을 여세요.".into(),
                     ));
                 }
+                if matches!(trigger, Trigger::Issue { .. }) {
+                    more.push((
+                        "하는 일",
+                        "1분마다 이 폴더의 origin 저장소를 읽어, 아직 맡지 않은 이슈를 번호가 작은 것부터 하나씩 시작합니다. 라벨을 떼었다 다시 붙이면 또 맡습니다.".into(),
+                    ));
+                    more.push((
+                        "끝나면",
+                        "승인 화면에서 묻고, 사람이 누르면 새 브랜치를 올려 PR을 만듭니다.".into(),
+                    ));
+                }
                 return (trigger.name().into(), more);
             }
             Some(Spot::Node(i)) => {
@@ -1543,6 +1588,9 @@ impl Jihwi {
                 if !origin.input.is_empty() {
                     more.push(("받은 글", clip(&origin.input)));
                 }
+                if let Some(url) = &origin.pull {
+                    more.push(("PR", url.clone()));
+                }
                 more.push(("자동 허용", origin.auto.label().into()));
             }
             if let Some(note) = &run.note {
@@ -1696,7 +1744,13 @@ impl Jihwi {
             div()
                 .pt(px(12.0))
                 .child(div().text_size(px(12.0)).text_color(color(ink)).child(name))
-                .child(div().line_height(px(20.0)).child(rich(&text, theme)))
+                .child(match text.starts_with("https://") {
+                    true => link(text, theme),
+                    false => div()
+                        .line_height(px(20.0))
+                        .child(rich(&text, theme))
+                        .into_any_element(),
+                })
         });
         div()
             .id("flow-detail")
@@ -1768,7 +1822,7 @@ impl Jihwi {
             }
             Want::New => {}
             Want::Input | Want::Again(_) => return vec![hint("↩", "시작", open), back],
-            Want::Secret => return vec![hint("↩", "저장", open), back],
+            Want::Secret | Want::Label => return vec![hint("↩", "저장", open), back],
             Want::Step { .. } => {
                 return vec![
                     hint("↑↓", "종류 고르기", None),

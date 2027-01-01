@@ -1,6 +1,6 @@
 # 인계 문서
 
-2026-12-31 기준. 새 세션이 이 문서만 읽고 이어서 작업할 수 있게 적었다. 코드와 어긋나면 코드가 맞다.
+2027-01-01 기준. 새 세션이 이 문서만 읽고 이어서 작업할 수 있게 적었다. 코드와 어긋나면 코드가 맞다.
 
 ## 지금 상태
 
@@ -29,7 +29,11 @@
   - `Bot.check`를 적은 봇 파일은 이 앞의 앱이 읽지 못한다.
 - **충돌 방지(2027-01-01, `b1fc014` 뒤):** 한 폴더에서는 한 세션만 고친다(`ground.rs`). 겹치면 새 워크트리에서 시작하거나 기다리고, 끝난 결과는 승인 화면에서 합친다. 합친 상태에서 완료 명령을 실행하고, 두 세션이 같은 파일을 고치면 알린다. 규칙은 [ARCHITECTURE.md](ARCHITECTURE.md), 까닭은 [DECISIONS.md](DECISIONS.md) 39번에 있다.
 - **빨리 멈추기(2027-01-01, `5573aa5` 뒤):** 같은 실패면 사람에게 넘기기, 비밀값 찾기(`leak.rs`), 검사 파일을 고치면 앱이 합치지 않기, 합치기 시험 운영, 명령 단계를 저장한 뒤 실행하기. 까닭은 [DECISIONS.md](DECISIONS.md) 40번에 있다. `merge = "trial"`을 적은 워크플로우 파일은 이 앞의 앱이 읽지 못한다.
-- 테스트 **454개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
+- **되돌리기, 남은 작업, 물음, 이슈에서 PR까지(2027-01-01, `f6909ce` 뒤):** 합친 뒤 원래 폴더에서 다시 확인하고 실패하면 되돌릴지 묻는다(`undo.rs`). 끝낸 세션의 합치지 않은 작업을 승인 화면에 올린다. 세션이 선택지로 물으면 골라서 답한다(`choose.rs`). 라벨이 붙은 GitHub 이슈로 워크플로우를 시작하고, 사람이 눌러 PR을 만든다(`issues.rs`, `core/src/github.rs`). 까닭은 [DECISIONS.md](DECISIONS.md) 41~43번에 있다.
+  - 실제로 확인한 것: claude와 codex가 묻고 답을 받아 이어서 일하는 것, `gh`로 공개 저장소의 이슈를 읽는 것.
+  - 확인하지 못한 것: 진짜 GitHub 저장소에 브랜치를 올리고 PR을 만드는 것. 가짜 `gh`와 로컬 원격으로만 시험했다. 네 가지 모두 실제 앱 창에서는 눌러 보지 않았다.
+  - `kind = "issue"`를 적은 워크플로우 파일은 이 앞의 앱이 읽지 못한다.
+- 테스트 **477개**, `cargo fmt --check`, clippy(`-D warnings`)를 통과했다.
 - 실제 CLI 및 로컬 검증(2026-12-30)으로 확인한 것:
   - 분담(claude, codex, agy, `mixed`), 토론(세 구독) — 이전 확인
   - 작업판(codex 이전 확인 + **claude 43초/3세션, agy 49초/4세션 통과**; 두 쪽 모두 `packets/step-*.md` 파일 패킷 읽기 확인)
@@ -37,7 +41,7 @@
   - `probe`(48.1초, 활성 세션 9개·`Antigravity.app` 포함·관계 84개/전체 2092개·3개 구독 예산 수집)
   - `preview` 릴리스 측정(CPU 프레임 시간 중앙값 10.28ms, 99% 80.64ms, 최대 812.99ms — 활성 세션 9개 동시 실행 환경 기준; 한가할 때 이전 기준은 4.86ms)
   - 실제 `/Applications/Jihwi.app` 종료(`osascript -e 'tell application "Jihwi" to quit'`, 2.06초 종료) 중 `claude -p /usage`가 PPID 1로 남는 버그를 발견해 `crates/core/src/provider/command.rs`를 수정했다.
-- `/Applications/Jihwi.app`은 봇 화면의 입력칸과 지도의 봇까지 든 버전으로 2026-12-31에 다시 설치했다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
+- `/Applications/Jihwi.app`은 `f6909ce`까지 든 버전이다. 이후 다시 바꿀 때는 앱을 끈 뒤 `scripts/bundle.sh --install`로 바꾼다. 사용자가 쓰는 중일 수 있으니 묻고 끈다.
 - GitHub Actions(`.github/workflows/test.yml`): 최근 push(`ad406ff`, `f608e57`)는 코드 오류가 아니라 `macos-26` hosted runner 용량 부족 대기 타임아웃으로 실패했다(`The job was not acquired by Runner of type hosted even after multiple attempts`).
 - 정해진 다음 단계는 없다. 아래 "남은 일"에서 사용자가 고른다.
 
@@ -93,6 +97,9 @@
 | 봇이 맡은 일의 장부와 완료 판정 | 규칙과 글은 `crates/core/src/errand.rs`, 세션과 잇기는 `crates/app/src/errand.rs`. 실제 CLI로는 `cargo run -p jihwi-core --example errand` |
 | 승인 화면(`⌘I`) | `crates/app/src/inbox.rs`. 무엇이 사람을 기다리는지는 `waits` |
 | 확인창과 승인 단추 | `crates/app/src/dialog.rs` |
+| 합친 뒤 확인과 되돌리기 | `crates/app/src/undo.rs`. git 쪽은 `worktree.rs`의 `Joined` |
+| 세션이 선택지로 묻는 것 | `crates/app/src/choose.rs`. CLI별 모양은 `session/protocol.rs` |
+| GitHub 이슈와 PR | `crates/core/src/github.rs`, `crates/app/src/issues.rs`. 올리기는 `worktree.rs`의 `offer` |
 | 세션 지도의 봇 | `crates/app/src/crew_map.rs`. 자리 정하기는 `core/src/layout.rs` |
 | 봇의 기억 | `crates/core/src/memory.rs`. 장부와 기억 화면은 `crates/app/src/desk.rs` |
 | 노드에 보이는 상태 | `crates/app/src/progress.rs` |

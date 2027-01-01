@@ -501,3 +501,197 @@ fn uncommitted_work_on_the_same_file_is_named_before_merging() {
     assert_eq!(done, None);
     assert_eq!(read(repo.join("app.txt")), "세션\n");
 }
+
+#[test]
+fn a_merge_can_be_undone_and_the_work_merged_again() {
+    let root = TempDir::new("undo");
+    let (repo, grounds, mine) = session(&root);
+    let (folder, home) = home_of(&mine, &grounds).unwrap();
+    assert_eq!(home.task, "work");
+    let place = grounds.join("landing");
+    let land = || {
+        let before = home.repo().head().unwrap();
+        assert_eq!(
+            home.land(&folder, "일", &place, |_| Ok(None)).unwrap(),
+            None
+        );
+        home.repo().joined(&before)
+    };
+    fs::write(mine.join("one.txt"), "1\n").unwrap();
+    let joined = land().expect("합친 커밋이 있다");
+    assert_eq!(home.repo().joined(&joined.commit), None);
+
+    // 관계없는 사람의 변경은 그대로 두고 되돌린다.
+    fs::write(repo.join("mine.txt"), "사람\n").unwrap();
+    assert_eq!(joined.doubts(), ["커밋하지 않은 변경이 1개 있음"]);
+    let undo = joined.undo(&place).unwrap();
+    assert!(!repo.join("one.txt").exists() && !place.exists());
+    assert_eq!(read(repo.join("mine.txt")), "사람\n");
+
+    // 살려 두지 않으면 앞에서 합친 파일은 다시 들어오지 않는다.
+    joined.revive(&folder, &undo).unwrap();
+    assert!(mine.join("one.txt").exists());
+    assert!(home.pending(&folder, "일").unwrap().is_some());
+    fs::write(mine.join("two.txt"), "2\n").unwrap();
+    land().unwrap();
+    assert!(repo.join("one.txt").exists() && repo.join("two.txt").exists());
+}
+
+#[test]
+fn an_undo_that_cannot_be_done_changes_nothing() {
+    let root = TempDir::new("undo-stuck");
+    let (repo, grounds, mine) = session(&root);
+    let (folder, home) = home_of(&mine, &grounds).unwrap();
+    let place = grounds.join("landing");
+    fs::write(mine.join("app.txt"), "세션\n").unwrap();
+    let before = home.repo().head().unwrap();
+    home.land(&folder, "일", &place, |_| Ok(None)).unwrap();
+    let joined = home.repo().joined(&before).unwrap();
+
+    fs::write(repo.join("app.txt"), "고치는 중\n").unwrap();
+    let why = joined.undo(&place).unwrap_err().to_string();
+    assert!(
+        why.contains("커밋하지 않은") && why.contains("app.txt"),
+        "{why}"
+    );
+    assert_eq!(read(repo.join("app.txt")), "고치는 중\n");
+
+    git(&repo, &["commit", "-qam", "그 뒤"]);
+    let head = home.repo().head().unwrap();
+    let why = joined.undo(&place).unwrap_err().to_string();
+    assert!(
+        why.contains("그 뒤에 같은 곳을") && why.contains("app.txt"),
+        "{why}"
+    );
+    assert_eq!(home.repo().head().unwrap(), head);
+    assert!(Repo::find(&repo).is_some_and(|r| !r.dirty) && !place.exists());
+
+    git(&repo, &["checkout", "-qb", "other"]);
+    assert!(
+        joined.undo(&place).is_err(),
+        "다른 브랜치는 건드리지 않는다"
+    );
+}
+
+#[test]
+fn work_left_after_a_session_is_found_until_merged_pushed_or_discarded() {
+    let root = TempDir::new("left");
+    let (repo, grounds, mine) = session(&root);
+    let (folder, home) = home_of(&mine, &grounds).unwrap();
+    let left = || home.left(&folder, "일").unwrap().is_some();
+    assert!(!left());
+    fs::write(mine.join("one.txt"), "1\n").unwrap();
+    assert!(left());
+
+    let far = root.0.join("far.git");
+    fs::create_dir_all(&far).unwrap();
+    git(&far, &["init", "-q", "--bare"]);
+    git(&repo, &["remote", "add", "origin", &far.to_string_lossy()]);
+    git(&mine, &["add", "."]);
+    git(&mine, &["commit", "-qm", "일"]);
+    assert!(left());
+    git(&mine, &["push", "-q", "origin", "HEAD"]);
+    assert!(!left(), "올린 것은 잊은 것이 아니다");
+
+    fs::write(mine.join("two.txt"), "2\n").unwrap();
+    assert!(left());
+    home.discard(&folder).unwrap();
+    assert!(!folder.exists() && home_of(&mine, &grounds).is_none());
+    assert_eq!(fs::read_dir(grounds.join("sessions")).unwrap().count(), 0);
+}
+
+/// 주소는 GitHub이고 실제로는 옆 폴더인 원격을 둔 저장소
+fn with_remote(root: &Path) -> (PathBuf, PathBuf) {
+    let (repo, far) = (root.join("repo"), root.join("far.git"));
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    git(root, &["init", "-q", "--bare", "-b", "main", "far.git"]);
+    let to = format!("url.{}.insteadOf", far.display());
+    let url = "https://github.com/acme/shop.git";
+    git(&repo, &["config", &to, url]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["remote", "add", "origin", url]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    (repo, far)
+}
+
+fn step(repo: &Repo, folder: &Path, file: &str, text: &str) -> String {
+    let ground = repo.prepare(folder, &[]).unwrap();
+    fs::write(ground.cwd.join(file), text).unwrap();
+    let hush = Hush {
+        allowed: Vec::new(),
+        last: true,
+    };
+    let sealed = repo.seal(folder, "단계", &[], None, &hush).unwrap();
+    sealed.commit
+}
+
+#[test]
+fn work_is_offered_as_one_commit_on_a_new_branch() {
+    let root = TempDir::new("offer");
+    let (dir, far) = with_remote(&root.0);
+    assert_eq!(jihwi_core::github::repo_of(&dir).unwrap(), "acme/shop");
+    let repo = Repo::find(&dir).unwrap();
+    let commit = step(&repo, &root.0.join("w/a"), "a.txt", "a\n");
+    let before = said(&dir, &["rev-parse", "HEAD"]);
+    let offer = || {
+        let place = root.0.join("w/offer");
+        repo.offer(
+            std::slice::from_ref(&commit),
+            "제목 (#3)",
+            &place,
+            "jihwi/issue-3-1",
+            |_| panic!("시작한 곳 그대로면 다시 확인하지 않는다"),
+        )
+    };
+    assert!(offer().unwrap().is_none());
+    let log = ["log", "--format=%s", "main..jihwi/issue-3-1"];
+    assert_eq!(said(&far, &log), "제목 (#3)");
+    assert_eq!(said(&far, &["show", "jihwi/issue-3-1:a.txt"]), "a");
+    // PR을 만들지 못해 다시 눌러도 같은 브랜치를 쓴다.
+    assert!(offer().unwrap().is_none());
+    assert_eq!(said(&dir, &["rev-parse", "HEAD"]), before);
+    assert!(!dir.join("a.txt").exists());
+}
+
+#[test]
+fn work_is_not_offered_when_something_else_would_go_out() {
+    let root = TempDir::new("offer-no");
+    let (dir, far) = with_remote(&root.0);
+    let pass = |_: &Path| Ok(None);
+    let repo = Repo::find(&dir).unwrap();
+    let key = format!("const KEY = \"{}{}\";\n", "sk-", "a1B2c3D4e5F6g7H8i9J0k1L2");
+    let leak = step(&repo, &root.0.join("w/leak"), "key.js", &key);
+    let place = root.0.join("w/offer");
+    let why = repo.offer(&[leak], "제목", &place, "jihwi/x", pass);
+    let why = format!("{:#}", why.unwrap_err());
+    assert!(why.contains("비밀값") && !why.contains("a1B2"), "{why}");
+
+    // 원격이 앞서 나가면 그 위에서 확인하고, 실패하면 올리지 않는다.
+    let other = root.0.join("other");
+    git(&root.0, &["clone", "-q", "far.git", "other"]);
+    fs::write(other.join("app.txt"), "바뀜\n").unwrap();
+    git(&other, &["commit", "-qam", "다른 사람"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+    let good = step(&repo, &root.0.join("w/good"), "a.txt", "a\n");
+    let clash = repo.offer(&[good], "제목", &place, "jihwi/x", |at| {
+        assert_eq!(fs::read_to_string(at.join("app.txt")).unwrap(), "바뀜\n");
+        Ok(Some("실패".into()))
+    });
+    assert_eq!(clash.unwrap().unwrap().why, "실패");
+    let same = step(&repo, &root.0.join("w/same"), "app.txt", "겹침\n");
+    let clash = repo.offer(&[same], "제목", &place, "jihwi/x", pass);
+    assert_eq!(clash.unwrap().unwrap().files, ["app.txt"]);
+
+    // 올리지 않은 커밋 위에서 한 작업은 그 커밋까지 나가므로 막는다.
+    fs::write(dir.join("mine.txt"), "아직\n").unwrap();
+    git(&dir, &["add", "mine.txt"]);
+    git(&dir, &["commit", "-qm", "내 커밋"]);
+    let ahead = Repo::find(&dir).unwrap();
+    let more = step(&ahead, &root.0.join("w/more"), "b.txt", "b\n");
+    let why = ahead.offer(&[more], "제목", &place, "jihwi/x", pass);
+    let why = format!("{:#}", why.unwrap_err());
+    assert!(why.contains("없는 커밋 1개"), "{why}");
+    assert_eq!(said(&far, &["branch", "--format=%(refname:short)"]), "main");
+}

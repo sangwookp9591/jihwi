@@ -244,9 +244,27 @@ impl Journal {
         )?;
         // 받은 요청의 번호는 다시 보내올 만한 동안만 기억한다.
         self.db.execute(
-            "DELETE FROM flow_marks WHERE at < ?1 AND key NOT LIKE 'cron:%'",
+            "DELETE FROM flow_marks WHERE at < ?1 AND key NOT LIKE 'cron:%' AND key NOT LIKE 'issue:%'",
             [at - 7 * DAY],
         )?;
+        Ok(())
+    }
+
+    /// 맡았던 이슈 가운데 지금 목록에 없는 것을 잊는다. 라벨을 떼었다 다시 붙이면 또 맡는다.
+    pub fn forget_issues(&self, workflow: &str, open: &[u64]) -> Result<()> {
+        let front = format!("issue:{workflow}:");
+        let mut all = self
+            .db
+            .prepare("SELECT key FROM flow_marks WHERE key LIKE 'issue:%'")?;
+        let keys = all.query_map([], |r| r.get::<_, String>(0))?;
+        let keys: Vec<String> = keys.collect::<std::result::Result<_, _>>()?;
+        for key in keys {
+            let number = key.strip_prefix(&front).and_then(|n| n.parse().ok());
+            if number.is_some_and(|n: u64| !open.contains(&n)) {
+                self.db
+                    .execute("DELETE FROM flow_marks WHERE key = ?1", [&key])?;
+            }
+        }
         Ok(())
     }
 

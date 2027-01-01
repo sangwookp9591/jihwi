@@ -122,6 +122,7 @@ fn go(confirm: &Confirm) -> &'static str {
     if let Some((_, end)) = &confirm.end {
         return match end {
             End::Merge => "합치기",
+            End::Pull => "PR 만들기",
             End::Discard => "버리기",
             End::Resolve => "충돌 풀기",
         };
@@ -170,13 +171,17 @@ impl Jihwi {
 
     /// 창 안의 입력칸
     pub(crate) fn lifted_field(&self, theme: Theme) -> gpui::Div {
+        self.field_box(theme.accent, theme)
+    }
+
+    pub(crate) fn field_box(&self, line: u32, theme: Theme) -> gpui::Div {
         div()
             .w_full()
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(8.0))
             .border_1()
-            .border_color(color(theme.accent))
+            .border_color(color(line))
             .bg(color(theme.background))
             .text_size(px(13.0))
             .line_height(px(20.0))

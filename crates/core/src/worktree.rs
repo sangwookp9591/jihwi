@@ -282,6 +282,13 @@ pub fn list_branches(cwd: &Path) -> Vec<Branch> {
     branches
 }
 
+/// PR을 올리는 원격
+const ORIGIN: &str = "origin";
+
+pub fn origin_url(folder: &Path) -> Result<String> {
+    ask(folder, &["config", "--get", "remote.origin.url"])
+}
+
 /// 원격 저장소의 최신 브랜치 정보를 가져온다.
 pub fn fetch(cwd: &Path) -> Result<()> {
     ask(cwd, &["fetch", "--all", "--prune"])?;
@@ -555,6 +562,119 @@ fn slugify(hint: &str) -> String {
     }
 }
 
+/// 커밋하지 않은 변경이 `from`에서 `to`로 가며 바뀌는 파일과 겹치면 그 이름을 알린다.
+fn clear_of(top: &Path, from: &str, to: &str) -> Result<()> {
+    let names = |args: &[&str]| -> Result<BTreeSet<String>> {
+        let quiet = ["-c", "core.quotePath=false"];
+        let names = ask(top, &[&quiet[..], args].concat())?;
+        Ok(names.lines().map(str::to_owned).collect())
+    };
+    let mut mine = names(&["diff", "--name-only", "HEAD"])?;
+    mine.extend(names(&["ls-files", "--others", "--exclude-standard"])?);
+    let coming = names(&["diff", "--name-only", "--no-renames", from, to])?;
+    let both: Vec<String> = mine.intersection(&coming).cloned().collect();
+    ensure!(
+        both.is_empty(),
+        "원래 폴더에 커밋하지 않은 변경이 있는 파일과 겹칩니다: {}. 그 변경을 커밋하거나 치운 뒤 다시 하세요",
+        few(&both)
+    );
+    Ok(())
+}
+
+/// 사용자의 폴더에 만든 합치기 커밋
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Joined {
+    pub top: PathBuf,
+    pub prefix: PathBuf,
+    pub branch: Option<String>,
+    pub commit: String,
+}
+
+impl Joined {
+    /// 완료 명령을 돌릴 폴더
+    pub fn folder(&self) -> PathBuf {
+        self.top.join(&self.prefix)
+    }
+
+    /// 완료 명령이 실패했을 때 다른 탓일 수 있는 것
+    pub fn doubts(&self) -> Vec<String> {
+        let mut doubts = Vec::new();
+        let status = ask(&self.top, &["status", "--porcelain"]).unwrap_or_default();
+        if !status.is_empty() {
+            let count = status.lines().count();
+            doubts.push(format!("커밋하지 않은 변경이 {count}개 있음"));
+        }
+        if ask(&self.top, &["rev-parse", "HEAD"]).is_ok_and(|head| head != self.commit) {
+            doubts.push("합친 뒤에 다른 커밋이 더 들어옴".to_owned());
+        }
+        doubts
+    }
+
+    /// 합친 것을 되돌리는 커밋을 만든다. 기록은 지우지 않는다.
+    ///
+    /// `place`에서 먼저 되돌려 보므로, 안 되면 사용자의 폴더는 그대로다.
+    pub fn undo(&self, place: &Path) -> Result<String> {
+        let now = ask(&self.top, &["symbolic-ref", "--short", "-q", "HEAD"]).ok();
+        ensure!(
+            now == self.branch,
+            "합친 브랜치({})가 아님",
+            self.branch.as_deref().unwrap_or("없음")
+        );
+        ensure!(
+            contains(&self.top, &self.commit)?,
+            "합친 커밋이 이 브랜치에 없음"
+        );
+        let head = ask(&self.top, &["rev-parse", "HEAD"])?;
+        let path = place.to_string_lossy();
+        let clear = || {
+            git(&self.top, &["worktree", "remove", "--force", &path]).ok();
+        };
+        clear();
+        if let Some(parent) = place.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        quietly(&self.top, &["worktree", "add", "--detach", &path, &head])?;
+        let undone = (|| {
+            if let Err(error) = quietly(place, &["revert", "--no-edit", "-m", "1", &self.commit]) {
+                let quiet = ["-c", "core.quotePath=false"];
+                let open = ["diff", "--name-only", "--diff-filter=U"];
+                let files = ask(place, &[&quiet[..], &open].concat())?;
+                let files: Vec<String> = files.lines().map(str::to_owned).collect();
+                ensure!(
+                    files.is_empty(),
+                    "그 뒤에 같은 곳을 고친 변경이 있어 되돌리지 못함: {}",
+                    few(&files)
+                );
+                return Err(error);
+            }
+            let undo = ask(place, &["rev-parse", "HEAD"])?;
+            clear_of(&self.top, &head, &undo)?;
+            ask(&self.top, &["merge", "--ff-only", &undo])?;
+            Ok(undo)
+        })();
+        clear();
+        undone
+    }
+
+    /// 되돌린 작업을 그 worktree에 다시 살린다. 그래야 고친 뒤 합쳤을 때 모두 들어간다.
+    ///
+    /// git은 한 번 합친 커밋을 다시 합치지 않는다. 살리지 못하면 worktree는 그대로다.
+    pub fn revive(&self, folder: &Path, undo: &str) -> Result<()> {
+        ensure!(
+            ask(folder, &["status", "--porcelain"])?.is_empty(),
+            "커밋하지 않은 변경이 있음"
+        );
+        let start = ask(folder, &["rev-parse", "HEAD"])?;
+        let revived = quietly(folder, &["merge", "--no-edit", undo])
+            .and_then(|_| quietly(folder, &["revert", "--no-edit", undo]));
+        if let Err(error) = revived {
+            git(folder, &["reset", "-q", "--hard", &start])?;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 /// 세션용 worktree를 만든 곳. 결과를 여기로 합친다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Home {
@@ -564,6 +684,9 @@ pub struct Home {
     /// 갈라져 나온 브랜치. 원격 브랜치나 커밋에서 시작했으면 없고, 앱이 합치지 않는다.
     pub branch: Option<String>,
     pub base: String,
+    /// 시킨 일. 세션을 끝낸 뒤에도 무슨 작업인지 알 수 있게 한다.
+    #[serde(default)]
+    pub task: String,
 }
 
 /// worktree 옆에 두는 쪽지. 안에 두면 세션의 변경으로 보인다.
@@ -600,7 +723,7 @@ fn snapshot(folder: &Path, title: &str) -> Result<String> {
 }
 
 impl Home {
-    fn repo(&self) -> Repo {
+    pub fn repo(&self) -> Repo {
         Repo {
             top: self.top.clone(),
             prefix: self.prefix.clone(),
@@ -614,6 +737,28 @@ impl Home {
     pub fn pending(&self, folder: &Path, title: &str) -> Result<Option<String>> {
         let commit = snapshot(folder, title)?;
         self.repo().summary(&[commit])
+    }
+
+    /// 세션을 끝낸 worktree에 합치지도 올리지도 않은 작업이 있으면 바뀌는 양
+    pub fn left(&self, folder: &Path, title: &str) -> Result<Option<String>> {
+        let commit = snapshot(folder, title)?;
+        let pushed = ask(&self.top, &["branch", "-r", "--contains", &commit])?;
+        if !pushed.is_empty() {
+            return Ok(None);
+        }
+        self.repo().summary(&[commit])
+    }
+
+    /// 합치지 않은 작업까지 worktree와 그 브랜치를 지운다. 되돌릴 수 없다.
+    pub fn discard(&self, folder: &Path) -> Result<()> {
+        let branch = ask(folder, &["symbolic-ref", "--short", "-q", "HEAD"]).ok();
+        let path = folder.to_string_lossy();
+        ask(&self.top, &["worktree", "remove", "--force", &path])?;
+        if let Some(branch) = branch.filter(|b| b.starts_with("jihwi/")) {
+            ask(&self.top, &["branch", "-D", &branch])?;
+        }
+        std::fs::remove_file(note_of(folder)).ok();
+        Ok(())
     }
 
     /// `place`에서 먼저 합쳐 보고 `check`를 통과해야 원래 폴더에 합친다.
@@ -726,6 +871,7 @@ pub fn create_session_worktree(
         prefix: repo.prefix.clone(),
         branch,
         base: commit,
+        task: hint.to_owned(),
     };
     std::fs::write(note_of(&wt_dir), serde_json::to_vec(&home)?)?;
     // 빈 경로를 붙이면 끝에 `/`가 남아 폴더 이름을 읽지 못한다.
@@ -870,6 +1016,21 @@ impl Repo {
         ask(&self.top, &["rev-parse", "HEAD"])
     }
 
+    /// `before`에 있던 폴더에 방금 만든 합치기 커밋. 합친 것이 없으면 None
+    pub fn joined(&self, before: &str) -> Option<Joined> {
+        let parents = ask(&self.top, &["rev-list", "--parents", "-1", "HEAD"]).ok()?;
+        let ids: Vec<&str> = parents.split(' ').collect();
+        let [commit, first, _] = ids[..] else {
+            return None;
+        };
+        (first == before).then(|| Joined {
+            top: self.top.clone(),
+            prefix: self.prefix.clone(),
+            branch: self.branch.clone(),
+            commit: commit.to_owned(),
+        })
+    }
+
     /// 합치면 바뀌는 양. 바뀐 것이 없으면 None
     pub fn summary(&self, commits: &[String]) -> Result<Option<String>> {
         let mut lines = Vec::new();
@@ -948,6 +1109,81 @@ impl Repo {
         Ok(None)
     }
 
+    /// 원격의 같은 브랜치 위에 결과를 커밋 하나로 얹어 새 브랜치 `name`으로 올린다.
+    ///
+    /// 사용자의 폴더와 브랜치는 건드리지 않는다. 겹치거나 `check`가 실패하면 올리지 않고 그 까닭을 돌려준다.
+    pub fn offer(
+        &self,
+        commits: &[String],
+        message: &str,
+        folder: &Path,
+        name: &str,
+        check: impl FnOnce(&Path) -> Result<Option<String>>,
+    ) -> Result<Option<Clash>> {
+        let base = self.branch.as_deref();
+        let base = base.context("브랜치에서 시작하지 않아 어디로 PR을 낼지 알 수 없음")?;
+        let onto = format!("refs/remotes/{ORIGIN}/{base}");
+        let refs = format!("+refs/heads/{base}:{onto}");
+        ask(&self.top, &["fetch", "-q", ORIGIN, &refs])
+            .with_context(|| format!("원격에서 {base} 브랜치를 읽지 못함"))?;
+        // 이 작업이 시작한 곳까지의 커밋이 원격에 없으면 그것까지 함께 나간다.
+        let own = ask(
+            &self.top,
+            &["rev-list", "--count", &format!("{onto}..{}", self.base)],
+        )?;
+        ensure!(
+            own == "0",
+            "원격의 {base}에 없는 커밋 {own}개 위에서 한 작업이라 그 커밋까지 올라감. {base}를 먼저 올리고 다시 하세요"
+        );
+        let head = ask(&self.top, &["rev-parse", &onto])?;
+        let ready = match self.stack(&head, commits, folder)? {
+            Ok(ready) => ready,
+            Err(clash) => return Ok(Some(clash)),
+        };
+        let tree = format!("{ready}^{{tree}}");
+        let same = ask(&self.top, &["diff", "--quiet", &head, &ready]).is_ok();
+        ensure!(!same, "원격의 {base}와 다른 것이 없음");
+        if head != self.base {
+            link_env(&self.top, folder);
+            if let Some(why) = check(&folder.join(&self.prefix))? {
+                return Ok(Some(Clash {
+                    head,
+                    files: Vec::new(),
+                    why,
+                }));
+            }
+        }
+        let range = [&DIFF[..], &[&head, &ready]].concat();
+        let leaks = leak::leaks(&format!("{}\n{message}", ask(&self.top, &range)?));
+        ensure!(
+            leaks.is_empty(),
+            "비밀값처럼 보이는 줄이 있어 올리지 않음: {}",
+            leaks.join(", ")
+        );
+        let to = format!("refs/heads/{name}");
+        // 올린 뒤 PR을 만들지 못해 다시 할 때는 같은 것을 또 올리지 않는다.
+        let there = ask(&self.top, &["ls-remote", ORIGIN, &to])?;
+        if let Some(there) = there.split_whitespace().next() {
+            ask(&self.top, &["fetch", "-q", ORIGIN, &to])?;
+            let is = |what: String| ask(&self.top, &["rev-parse", &what]);
+            ensure!(
+                is(format!("{there}^{{tree}}"))? == is(tree)?,
+                "원격에 내용이 다른 {name} 브랜치가 이미 있음"
+            );
+            return Ok(None);
+        }
+        // 단계마다의 커밋에는 나중에 지운 것도 남아 있어 마지막 모습만 올린다.
+        let commit = ask(
+            &self.top,
+            &["commit-tree", &tree, "-p", &head, "-m", message],
+        )?;
+        ask(
+            &self.top,
+            &["push", "-q", ORIGIN, &format!("{commit}:{to}")],
+        )?;
+        Ok(None)
+    }
+
     /// `folder`에서 합쳐 본다. 합쳐지면 사용자의 지금 커밋과 합친 커밋을 돌려준다.
     fn rehearse(
         &self,
@@ -961,11 +1197,22 @@ impl Repo {
             self.branch.as_deref().unwrap_or("없음")
         );
         let head = self.head()?;
+        let stacked = self.stack(&head, commits, folder)?;
+        Ok(stacked.map(|ready| (head, ready)))
+    }
+
+    /// `folder`를 `head`에 두고 그 위에 합친다.
+    fn stack(
+        &self,
+        head: &str,
+        commits: &[String],
+        folder: &Path,
+    ) -> Result<Result<String, Clash>> {
         if folder.exists() {
-            quietly(folder, &["checkout", "-q", "--detach", &head])?;
+            quietly(folder, &["checkout", "-q", "--detach", head])?;
         } else {
             let path = folder.to_string_lossy();
-            quietly(&self.top, &["worktree", "add", "--detach", &path, &head])?;
+            quietly(&self.top, &["worktree", "add", "--detach", &path, head])?;
         }
         for commit in commits {
             if contains(folder, commit)? {
@@ -981,14 +1228,13 @@ impl Repo {
                     return Err(error);
                 }
                 return Ok(Err(Clash {
-                    head,
+                    head: head.to_owned(),
                     files: files.lines().map(str::to_owned).collect(),
                     why: String::new(),
                 }));
             }
         }
-        let ready = ask(folder, &["rev-parse", "HEAD"])?;
-        Ok(Ok((head, ready)))
+        Ok(Ok(ask(folder, &["rev-parse", "HEAD"])?))
     }
 
     /// 합쳐 본 커밋을 사용자의 폴더로 가져온다.
@@ -998,20 +1244,7 @@ impl Repo {
             "합쳐 보는 사이 원래 폴더에 새 커밋이 생김. 다시 합치세요"
         );
         if ready != head {
-            let names = |args: &[&str]| -> Result<BTreeSet<String>> {
-                let quiet = ["-c", "core.quotePath=false"];
-                let names = ask(&self.top, &[&quiet[..], args].concat())?;
-                Ok(names.lines().map(str::to_owned).collect())
-            };
-            let mut mine = names(&["diff", "--name-only", "HEAD"])?;
-            mine.extend(names(&["ls-files", "--others", "--exclude-standard"])?);
-            let coming = names(&["diff", "--name-only", "--no-renames", head, ready])?;
-            let both: Vec<String> = mine.intersection(&coming).cloned().collect();
-            ensure!(
-                both.is_empty(),
-                "원래 폴더에 커밋하지 않은 변경이 있는 파일과 겹칩니다: {}. 그 변경을 커밋하거나 치운 뒤 다시 합치세요",
-                few(&both)
-            );
+            clear_of(&self.top, head, ready)?;
             ask(&self.top, &["merge", "--no-ff", "-m", message, ready])?;
         }
         Ok(())

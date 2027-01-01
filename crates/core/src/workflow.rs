@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     budget::BudgetState,
     cron::Cron,
+    github::{self, Issue},
     hook::Auth,
     plan::{Assigned, Flow, Kind, MAX_PIECES, Plan, Step, When},
     planner::{self, Request, object},
@@ -174,7 +175,16 @@ pub enum Trigger {
         #[serde(default = "yes")]
         on: bool,
     },
+    /// 이 폴더의 GitHub 저장소에서 라벨이 붙은 열린 이슈
+    Issue {
+        label: String,
+        #[serde(default = "yes")]
+        on: bool,
+    },
 }
+
+/// 정하지 않았을 때 찾는 라벨
+pub const LABEL: &str = "jihwi";
 
 fn cooldown() -> u32 {
     60
@@ -183,13 +193,19 @@ fn cooldown() -> u32 {
 impl Trigger {
     pub fn on(&self) -> bool {
         match self {
-            Self::Schedule { on, .. } | Self::After { on, .. } | Self::Webhook { on, .. } => *on,
+            Self::Schedule { on, .. }
+            | Self::After { on, .. }
+            | Self::Webhook { on, .. }
+            | Self::Issue { on, .. } => *on,
         }
     }
 
     pub fn flip(&mut self) {
         match self {
-            Self::Schedule { on, .. } | Self::After { on, .. } | Self::Webhook { on, .. } => {
+            Self::Schedule { on, .. }
+            | Self::After { on, .. }
+            | Self::Webhook { on, .. }
+            | Self::Issue { on, .. } => {
                 *on = !*on;
             }
         }
@@ -200,6 +216,7 @@ impl Trigger {
             Self::Schedule { .. } => "정기 시간",
             Self::After { .. } => "다른 워크플로우 뒤",
             Self::Webhook { .. } => "웹훅",
+            Self::Issue { .. } => "GitHub 이슈",
         }
     }
 
@@ -225,6 +242,7 @@ impl Trigger {
                 };
                 format!("{}, {again}", auth.label())
             }
+            Self::Issue { label, .. } => format!("‘{label}’ 라벨이 붙으면"),
         }
     }
 
@@ -247,6 +265,16 @@ impl Trigger {
                 only: Vec::new(),
                 key: key.into(),
                 cooldown: cooldown(),
+                on: true,
+            });
+        }
+        if let Some(rest) = text.strip_prefix("이슈") {
+            let label = match rest.trim() {
+                "" => LABEL,
+                label => label,
+            };
+            return Some(Self::Issue {
+                label: label.into(),
                 on: true,
             });
         }
@@ -336,6 +364,9 @@ pub struct Fire {
     /// 멈춰 둔 동안에도 사람이 눌러 시작한 것
     #[serde(default)]
     pub pressed: bool,
+    /// 처리할 GitHub 이슈
+    #[serde(default)]
+    pub issue: Option<Issue>,
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -438,8 +469,15 @@ impl Workflow {
                     ensure!(valid_id(workflow), "워크플로우 ID가 아님: {workflow}");
                 }
                 Trigger::Webhook { .. } => {}
+                Trigger::Issue { label, .. } => github::check_label(label)?,
             }
         }
+        let issues = self.triggers.iter();
+        let issues = issues.filter(|t| matches!(t, Trigger::Issue { .. }));
+        ensure!(
+            issues.count() <= 1,
+            "GitHub 이슈는 워크플로우마다 하나만 가능"
+        );
         let hooks = self.triggers.iter();
         let hooks = hooks.filter(|t| matches!(t, Trigger::Webhook { .. }));
         ensure!(hooks.count() <= 1, "웹훅은 워크플로우마다 하나만 가능");
@@ -622,6 +660,8 @@ impl Workflow {
             told: false,
             reply: fire.reply.clone(),
             back: fire.back.clone(),
+            issue: fire.issue.clone(),
+            pull: None,
         }
     }
 
@@ -892,6 +932,7 @@ impl Library {
                     reply: Some(name.into_owned()),
                     back: None,
                     pressed: false,
+                    issue: None,
                 }),
                 None => broken.push(format!("해석할 수 없는 요청 파일: {name}.json")),
             }
@@ -1184,7 +1225,7 @@ pub fn schema() -> Value {
             "reviews": list(text.clone()), "when_step": text, "when_is": text,
         }))),
         "triggers": list(object(json!({
-            "kind": one_of(names(&["schedule", "after", "webhook"])),
+            "kind": one_of(names(&["schedule", "after", "webhook", "issue"])),
             "cron": text, "workflow": text,
             "ending": one_of(names(&["passed", "failed", "any"])),
             "auth": one_of(names(&["token", "sentry", "github"])),
@@ -1212,7 +1253,7 @@ pub fn guide() -> String {
          - 쓰지 않는 칸은 빈 글이나 빈 목록으로 둡니다. 단계는 {MAX_PIECES}개까지입니다.\n\
          - 삭제, 배포, 푸시처럼 되돌리기 어려운 명령은 넣지 마세요. 사람이 직접 넣습니다.\n\n\
          발동(triggers)\n\
-         - schedule: cron 다섯 칸. after: 끝나기를 기다릴 workflow의 id와 ending. webhook: auth와, 같은 일을 묶을 본문의 자리 key\n\
+         - schedule: cron 다섯 칸. after: 끝나기를 기다릴 workflow의 id와 ending. webhook: auth와, 같은 일을 묶을 본문의 자리 key. issue: GitHub 이슈를 맡길 라벨을 key에\n\
          - 부탁에 없으면 빈 목록\n\n\
          봇(bots): 새로 필요한 봇만 적습니다. 있는 봇은 단계의 bot에 id만 적습니다. id와 워크플로우 id는 영어 소문자, 숫자, `-`만 씁니다.\n\n"
     )
@@ -1346,6 +1387,10 @@ pub fn accept(
                 ending: t.ending,
                 on: true,
             },
+            "issue" => Trigger::Issue {
+                label: some(t.key).unwrap_or_else(|| LABEL.into()),
+                on: true,
+            },
             _ => Trigger::Webhook {
                 auth: t.auth,
                 only: Vec::new(),
@@ -1362,6 +1407,7 @@ pub fn accept(
                 (Trigger::Schedule { cron: a, .. }, Trigger::Schedule { cron: b, .. }) => a == b,
                 (Trigger::After { workflow: a, .. }, Trigger::After { workflow: b, .. }) => a == b,
                 (Trigger::Webhook { auth: a, .. }, Trigger::Webhook { auth: b, .. }) => a == b,
+                (Trigger::Issue { label: a, .. }, Trigger::Issue { label: b, .. }) => a == b,
                 _ => false,
             });
         let mut kept = old.cloned().unwrap_or_else(|| new.clone());
@@ -1545,5 +1591,74 @@ pub fn example(folder: PathBuf, check: &str) -> Drafted {
             steps,
         },
         bots,
+    }
+}
+
+/// 이슈를 살펴 고치고 검토까지 마치는 예시. 봇을 쓰지 않는다.
+pub fn issue_example(folder: PathBuf, check: &str) -> Drafted {
+    let when = |is: &str| {
+        Some(Condition {
+            step: "look".into(),
+            is: is.into(),
+        })
+    };
+    let steps = vec![
+        Node {
+            key: "look".into(),
+            title: "이슈 살펴보기".into(),
+            task: "입력의 이슈가 지금 코드에서도 맞는지 확인하고, 어디를 어떻게 고칠지 파일과 줄로 적으세요. \
+                   작게 고칠 수 있으면 `고치기`, 요구가 불분명하거나 데이터·보안·결제에 영향이 있으면 `사람`을 고르세요."
+                .into(),
+            choices: vec!["고치기".into(), "사람".into()],
+            duty: Some(Duty::T2Judge),
+            read_only: true,
+            ..Node::default()
+        },
+        Node {
+            key: "ask".into(),
+            title: "사람이 확인".into(),
+            kind: Kind::Approval,
+            task: "앱이 고치기 어려운 이슈입니다. 살펴본 결과를 보고 확인했으면 받아들이세요.".into(),
+            after: vec!["look".into()],
+            when: when("사람"),
+            ..Node::default()
+        },
+        Node {
+            key: "fix".into(),
+            title: "고치고 테스트 더하기".into(),
+            task: "앞 단계에서 확인한 것만 고치세요. 고친 것을 지키는 테스트를 더하고, 관련 없는 곳은 건드리지 마세요.".into(),
+            after: vec!["look".into()],
+            check: check.into(),
+            duty: Some(Duty::T2Code),
+            when: when("고치기"),
+            ..Node::default()
+        },
+        Node {
+            key: "review".into(),
+            title: "고친 것 검토".into(),
+            task: "이슈가 실제로 풀렸는지, 다른 동작이 깨지지 않았는지 코드로 확인하세요.".into(),
+            after: vec!["fix".into()],
+            reviews: vec!["fix".into()],
+            duty: Some(Duty::T2Judge),
+            read_only: true,
+            ..Node::default()
+        },
+    ];
+    Drafted {
+        flow: Workflow {
+            id: "issue-to-pr".into(),
+            name: "GitHub 이슈 처리".into(),
+            about: "라벨이 붙은 이슈를 살펴 고치고 검토한다. PR은 사람이 확인하고 올린다.".into(),
+            folder,
+            version: 1,
+            enabled: false,
+            auto: Auto::Edits,
+            merge: Merging::Person,
+            per_day: PER_DAY,
+            input: "이슈의 제목과 본문".into(),
+            triggers: Trigger::from_words("이슈").into_iter().collect(),
+            steps,
+        },
+        bots: Vec::new(),
     }
 }

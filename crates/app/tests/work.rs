@@ -16,6 +16,7 @@ use jihwi_app::{
 use jihwi_core::{
     control::Job,
     errand::{self, Errand, Item, Mark, Status, Task},
+    github::Gh,
     hook::Delivery,
     host::{Found, Kept},
     keeper::{self, Order},
@@ -30,7 +31,7 @@ use jihwi_core::{
     session::{Agent, Ask, Choice, Grant, Line, Provider, Record, Spec, State, Update, Wants},
     transcript::{Usage, Vital},
     verify::Outcome,
-    workflow::{Bot, Library, Workflow, example},
+    workflow::{Bot, Library, Trigger, Workflow, example},
 };
 
 #[derive(Default)]
@@ -72,6 +73,9 @@ impl Agent for Mock {
     }
     fn answer(&self, ask: &str, allow: bool) {
         self.log(format!("answer {ask} {allow}"));
+    }
+    fn reply(&self, ask: &str, answers: &[Vec<String>]) {
+        self.log(format!("reply {ask} {answers:?}"));
     }
     fn interrupt(&self) {
         self.log("interrupt".into());
@@ -6530,4 +6534,393 @@ async fn a_session_that_fails_the_same_way_twice_is_left_alone(cx: &mut TestAppC
     app.wait(100);
     assert!(app.calls().is_empty());
     assert!(app.warning().contains("결과가 같아"), "{}", app.warning());
+}
+
+impl App {
+    /// 완료 명령을 정한 저장소에서 따로 한 작업을 끝내고 승인 화면을 연다.
+    fn finish_apart(&mut self, repo: &Repo) {
+        self.crowd(repo);
+        self.keys("enter");
+        let folder = repo.top().display().to_string();
+        self.edit_settings(|s| {
+            s.folder_checks.insert(folder, "make test".into());
+        });
+        self.see(vec![outside(&repo.top(), "idle")]);
+        self.work_and_answer(0, "a.txt");
+        self.tick(AT);
+        self.keys("escape cmd-i");
+        self.wait(500);
+    }
+
+    fn landed(&self) -> usize {
+        self.view
+            .read_with(&self.cx, |v, _| v.settings().landed.len())
+    }
+
+    /// 첫 세션을 앱에서 끝낸다.
+    fn end_first(&mut self) {
+        self.click("세션 지도");
+        self.right_click("session-claude:0");
+        self.click("menu-세션 끝내기");
+        self.keys("enter");
+        for _ in 0..4 {
+            self.tick(AT);
+        }
+        self.keys("escape cmd-i");
+        self.wait(500);
+    }
+}
+
+#[gpui::test]
+async fn a_merge_that_fails_in_the_real_folder_can_be_undone_and_fixed(cx: &mut TestAppContext) {
+    let repo = Repo::new("undo-fix");
+    let mut app = App::open(cx).await;
+    app.finish_apart(&repo);
+    app.click("ask-0-합치기");
+    assert!(repo.top().join("a.txt").exists(), "{}", app.warning());
+    assert_eq!(app.landed(), 1);
+
+    // 따로 확인할 때는 통과했지만 원래 폴더에서는 실패한다.
+    app.log.lock().unwrap().code = 1;
+    app.tick(AT);
+    assert_eq!(app.log.lock().unwrap().checks.len(), 2);
+    app.wait(500);
+    assert!(app.sees("ask-0-되돌리기") && app.sees("ask-0-다시 확인"));
+    app.calls();
+    app.click("ask-0-되돌리고 고치게 하기");
+    assert!(!repo.top().join("a.txt").exists(), "{}", app.warning());
+    assert!(app.cwds()[0].join("a.txt").exists(), "작업은 남아 있다");
+    let sent = app.calls().join("\n");
+    assert!(
+        sent.contains("되돌렸습니다") && sent.contains("그대로 살아"),
+        "{sent}"
+    );
+    assert_eq!(app.landed(), 0);
+
+    app.log.lock().unwrap().code = 0;
+    app.event(0, Update::Working);
+    app.tick(AT);
+    app.work_and_answer(0, "b.txt");
+    app.tick(AT);
+    app.wait(500);
+    app.click("ask-0-합치기");
+    for file in ["a.txt", "b.txt"] {
+        assert!(repo.top().join(file).exists(), "{file}: {}", app.warning());
+    }
+    app.tick(AT);
+    assert_eq!(app.landed(), 0, "통과하면 더 묻지 않는다");
+    assert!(!app.sees("ask-0"));
+}
+
+#[gpui::test]
+async fn a_failed_merge_can_be_kept_or_checked_again(cx: &mut TestAppContext) {
+    let repo = Repo::new("undo-keep");
+    let mut app = App::open(cx).await;
+    app.finish_apart(&repo);
+    app.click("ask-0-합치기");
+    app.log.lock().unwrap().code = 1;
+    // 다른 세션이 고치는 중이면 끝난 뒤에 확인한다.
+    app.see(vec![outside(&repo.top(), "busy")]);
+    app.tick(AT);
+    assert_eq!(app.log.lock().unwrap().checks.len(), 1);
+    app.see(vec![outside(&repo.top(), "idle")]);
+    app.tick(AT);
+    app.wait(500);
+    app.click("ask-0-다시 확인");
+    assert_eq!(app.log.lock().unwrap().checks.len(), 3);
+    app.wait(500);
+    app.click("ask-0-그대로 두기");
+    app.tick(AT);
+    assert_eq!((app.landed(), app.sees("ask-0")), (0, false));
+    assert!(repo.top().join("a.txt").exists());
+}
+
+#[gpui::test]
+async fn work_left_by_an_ended_session_is_merged_from_approvals(cx: &mut TestAppContext) {
+    let repo = Repo::new("left-merge");
+    let mut app = App::open(cx).await;
+    app.finish_apart(&repo);
+    app.click("ask-0-나중에");
+    app.end_first();
+    app.click("ask-0-합치기");
+    assert!(repo.top().join("a.txt").exists(), "{}", app.warning());
+    app.tick(AT);
+    assert!(!app.sees("ask-0"));
+}
+
+#[gpui::test]
+async fn work_left_by_an_ended_session_is_resumed_or_discarded(cx: &mut TestAppContext) {
+    let repo = Repo::new("left-drop");
+    let mut app = App::open(cx).await;
+    app.finish_apart(&repo);
+    let cwd = app.cwds().remove(0);
+    app.end_first();
+    app.click("ask-0-이어서 하기");
+    assert_eq!(app.purpose(), Purpose::Compose);
+    app.text("마저 하기");
+    app.keys("enter");
+    let folder = app.view.read_with(&app.cx, |v, _| v.draft_folder());
+    assert_eq!(folder, Some(cwd.clone()));
+
+    app.keys("escape escape escape cmd-i");
+    app.wait(500);
+    app.click("ask-0-지우기");
+    app.keys("enter");
+    assert!(cwd.exists(), "확인어를 적기 전에는 지우지 않는다");
+    app.keys("escape");
+    assert_eq!(app.purpose(), Purpose::Inbox, "취소하면 보던 곳으로");
+    app.wait(500);
+    app.click("ask-0-지우기");
+    app.text("삭제");
+    app.keys("enter");
+    assert!(!cwd.exists(), "{}", app.warning());
+    app.tick(AT);
+    assert!(!app.sees("ask-0"));
+}
+
+fn question(text: &str, many: bool, options: &[&str]) -> jihwi_core::session::Question {
+    jihwi_core::session::Question {
+        id: text.into(),
+        text: text.into(),
+        options: options
+            .iter()
+            .map(|label| jihwi_core::session::Pick {
+                label: (*label).into(),
+                about: String::new(),
+            })
+            .collect(),
+        many,
+        secret: false,
+    }
+}
+
+impl App {
+    fn choose(&mut self, session: usize, id: &str, questions: &[(&str, bool, &[&str])]) {
+        let questions = questions.iter().map(|(t, m, o)| question(t, *m, o));
+        self.event(
+            session,
+            Update::Ask(Ask {
+                id: id.into(),
+                title: "물음".into(),
+                detail: String::new(),
+                risk: None,
+                wants: Wants::Choose(questions.collect()),
+            }),
+        );
+    }
+}
+
+#[gpui::test]
+async fn a_question_is_answered_in_the_chat(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.text("적던 글");
+    app.choose(
+        0,
+        "q",
+        &[
+            ("저장소?", false, &["SQLite", "파일"]),
+            ("언어?", true, &["한국어", "영어"]),
+        ],
+    );
+    app.wait(500);
+    app.keys("cmd-y");
+    assert!(app.calls().is_empty(), "고르지 않으면 보내지 않는다");
+    assert!(app.warning().contains("1번째"), "{}", app.warning());
+    // 하나만 고르는 물음은 고르면 다음으로 간다.
+    app.keys("down enter");
+    app.keys("enter down enter");
+    app.keys("cmd-y");
+    assert_eq!(app.calls(), [r#"0 reply q [["파일"], ["한국어", "영어"]]"#]);
+    assert_eq!(
+        app.chat().last().unwrap(),
+        &Line::You("저장소?\n→ 파일\n\n언어?\n→ 한국어, 영어".into())
+    );
+    // 적던 글은 답이 되지 않고 돌아온다.
+    app.keys("enter");
+    assert!(app.calls().last().unwrap().contains("적던 글"));
+}
+
+#[gpui::test]
+async fn a_written_answer_replaces_the_choice(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.choose(0, "q1", &[("저장소?", false, &["SQLite", "파일"])]);
+    app.wait(500);
+    app.click("pick-0-0-0");
+    app.text("둘 다 아니고 메모리에");
+    app.keys("enter");
+    assert_eq!(app.calls(), [r#"0 reply q1 [["둘 다 아니고 메모리에"]]"#]);
+    app.choose(0, "q2", &[("저장소?", false, &["SQLite", "파일"])]);
+    app.wait(500);
+    app.text("적다가");
+    app.click("pick-0-0-1");
+    app.click("press-답 보내기");
+    app.choose(0, "q3", &[("저장소?", false, &["SQLite"])]);
+    app.wait(500);
+    app.click("press-알아서 정하게 하기");
+    assert_eq!(
+        app.calls(),
+        [r#"0 reply q2 [["파일"]]"#, "0 answer q3 false"]
+    );
+}
+
+#[gpui::test]
+async fn questions_are_answered_from_approvals(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    app.begin("가", "claude:a");
+    app.begin("나", "claude:b");
+    let ask: &[(&str, bool, &[&str])] = &[("어느 쪽?", false, &["왼쪽", "오른쪽"])];
+    app.choose(0, "a", ask);
+    app.choose(1, "b", ask);
+    app.keys("escape cmd-i");
+    app.wait(500);
+    assert_eq!(app.purpose(), Purpose::Inbox);
+    // 둘째 카드의 선택지를 눌러도 그 카드의 답이 된다.
+    app.click("pick-1-0-1");
+    app.wait(500);
+    app.click("ask-1-답 보내기");
+    let first = app.calls();
+    assert!(
+        first.len() == 1 && first[0].ends_with(r#"[["오른쪽"]]"#),
+        "{first:?}"
+    );
+    app.wait(500);
+    app.keys("enter");
+    assert!(app.calls().is_empty(), "고르기만 하고 보내지는 않는다");
+    app.keys("right enter");
+    let second = app.calls();
+    assert!(
+        second.len() == 1 && second[0].ends_with(r#"[["왼쪽"]]"#),
+        "{second:?}"
+    );
+    assert_ne!(first[0].split(' ').next(), second[0].split(' ').next());
+}
+
+const ISSUE: &str = r#"
+name = "이슈 처리"
+merge = true
+[[triggers]]
+kind = "issue"
+label = "jihwi"
+[[steps]]
+key = "a"
+title = "고치기"
+task = "고쳐"
+check = "make test"
+duty = "t0-machine"
+"#;
+
+/// GitHub 주소의 원격과 가짜 gh. 받은 인자는 `gh.log`에 남는다.
+fn fake_github(repo: &Repo) -> Gh {
+    use std::os::unix::fs::PermissionsExt;
+    let root = &repo.0;
+    repo.git(&["init", "-q", "--bare", "-b", "main", "../far.git"]);
+    let url = "https://github.com/acme/shop.git";
+    let to = format!("url.{}.insteadOf", root.join("far.git").display());
+    repo.git(&["config", &to, url]);
+    repo.git(&["remote", "add", "origin", url]);
+    repo.git(&["push", "-q", "origin", "main"]);
+    let issue = |n: u32| {
+        format!(
+            r#"{{"number":{n},"title":"버튼 {n}","url":"https://github.com/acme/shop/issues/{n}","body":"안 눌림","author":{{"login":"kim"}}}}"#
+        )
+    };
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n\"issue list\") echo '[{},{}]';;\n\"pr create\") echo https://github.com/acme/shop/pull/7;;\nesac\n",
+        root.join("gh.log").display(),
+        issue(9),
+        issue(3),
+    );
+    let file = root.join("gh");
+    std::fs::write(&file, script).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Gh(file)
+}
+
+#[gpui::test]
+async fn a_labelled_issue_becomes_a_pull_request_only_when_a_person_says_so(
+    cx: &mut TestAppContext,
+) {
+    let repo = Repo::new("issue");
+    let gh = fake_github(&repo);
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("fix", ISSUE)]);
+    app.view.update(&mut app.cx, |view, _| view.replace_gh(gh));
+    app.tick("2026-12-31T09:00:00");
+    app.wait(300);
+    assert_eq!(
+        app.started(),
+        1,
+        "번호가 작은 것부터 하나만: {}",
+        app.warning()
+    );
+    app.tick("2026-12-31T09:00:01");
+    app.wait(61_000);
+    app.tick("2026-12-31T09:01:02");
+    app.wait(300);
+    assert_eq!(app.started(), 1, "도는 동안에는 더 맡지 않는다");
+
+    let cwd = app.log.lock().unwrap().specs[0].cwd.clone();
+    std::fs::write(cwd.join("a.txt"), "a").unwrap();
+    app.say(0, "고침");
+    app.tick("2026-12-31T09:01:03");
+    app.wait(300);
+    assert!(!repo.top().join("a.txt").exists(), "앱이 합치지 않는다");
+    let log = || std::fs::read_to_string(repo.0.join("gh.log")).unwrap();
+    assert!(!log().contains("pr create"), "앱이 올리지 않는다");
+
+    app.keys("escape cmd-i");
+    app.wait(500);
+    app.click("ask-0-PR 만들기");
+    app.wait(300);
+    assert!(!log().contains("pr create"), "확인 창에서 한 번 더 묻는다");
+    app.keys("enter");
+    app.wait(1000);
+    assert!(app.warning().contains("pull/7"), "{}", app.warning());
+    let said = log();
+    assert!(
+        said.contains("--title=버튼 3 (#3)") && said.contains("Closes #3"),
+        "{said}"
+    );
+    let branches = repo.git(&["ls-remote", "--heads", "origin"]);
+    assert!(
+        branches.contains("refs/heads/jihwi/issue-3-1"),
+        "{branches}"
+    );
+    assert!(!repo.top().join("a.txt").exists(), "원래 폴더는 그대로");
+
+    app.wait(61_000);
+    app.tick("2026-12-31T09:03:00");
+    app.wait(300);
+    assert_eq!(
+        app.started(),
+        2,
+        "끝나면 다음 이슈를 맡는다: {}",
+        app.warning()
+    );
+}
+
+#[gpui::test]
+async fn an_issue_start_is_added_and_its_label_changed_by_clicking(cx: &mut TestAppContext) {
+    let repo = Repo::new("issue-add");
+    let gh = fake_github(&repo);
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("tidy", SOLO)]);
+    app.view.update(&mut app.cx, |view, _| view.replace_gh(gh));
+    app.keys("cmd-r");
+    app.text("+이슈");
+    app.keys("enter");
+    let label = |app: &App| {
+        let view = app.view.read_with(&app.cx, |v, _| v.workflows().to_vec());
+        match view[0].triggers.last() {
+            Some(Trigger::Issue { label, .. }) => label.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(label(&app), "jihwi");
+    app.click("press-라벨 바꾸기");
+    app.text("bug");
+    app.keys("enter");
+    assert_eq!(label(&app), "jihwibug", "{}", app.warning());
 }

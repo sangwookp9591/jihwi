@@ -204,8 +204,10 @@ impl Spec {
                     // 사용자의 기본값이 무승인이어도 여기서는 묻게 한다.
                     command.args(["--permission-mode", "manual"]);
                 }
-                // 선택지 질문은 아직 그릴 수 없으므로 글로 묻게 한다.
-                command.args(["--disallowedTools", "AskUserQuestion"]);
+                // 읽기만 하는 단계는 사람을 기다리지 않는다.
+                if self.read_only {
+                    command.args(["--disallowedTools", "AskUserQuestion"]);
+                }
                 match &self.resume {
                     Some(id) => command.args(["--resume", id]),
                     None => command.args(["--name", &self.label()]),
@@ -257,6 +259,42 @@ pub enum Wants {
     Read(String),
     /// 고칠 파일
     Edit(Vec<String>),
+    /// 허락이 아니라 사람이 골라 답할 물음
+    Choose(Vec<Question>),
+}
+
+/// 에이전트가 선택지와 함께 물은 것 하나
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    /// 답을 돌려줄 때 쓰는 이름
+    pub id: String,
+    pub text: String,
+    pub options: Vec<Pick>,
+    /// 여러 개를 고를 수 있는지
+    pub many: bool,
+    /// 답을 화면과 기록에 남기지 않을지
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pick {
+    pub label: String,
+    pub about: String,
+}
+
+/// 답을 기다리지 않고 차례를 이어 가는 물음의 ID 앞부분
+const OPEN: &str = "say:";
+
+/// 물음과 답을 글로 적는다.
+fn answered(questions: &[Question], answers: &[Vec<String>], hide: bool) -> String {
+    let pairs = questions.iter().zip(answers).map(|(question, answer)| {
+        let answer = match hide && question.secret {
+            true => "(가림)".to_owned(),
+            false => answer.join(", "),
+        };
+        format!("{}\n→ {answer}", question.text)
+    });
+    pairs.collect::<Vec<_>>().join("\n\n")
 }
 
 impl Ask {
@@ -267,7 +305,7 @@ impl Ask {
             return false;
         }
         match &self.wants {
-            Wants::Other => false,
+            Wants::Other | Wants::Choose(_) => false,
             // 캡처한 화면을 볼 때마다 묻지 않도록 임시 폴더까지는 읽게 한다.
             Wants::Read(file) => {
                 inside(folder, file)
@@ -412,7 +450,10 @@ pub enum Update {
 /// 화면이 세션을 조작하는 방법. 테스트에서는 모의 구현을 쓴다.
 pub trait Agent {
     fn send(&self, prompt: &str);
+    /// 허락하거나 거부한다. 물음을 거부하면 답하지 않고 알아서 정하게 한다.
     fn answer(&self, ask: &str, allow: bool);
+    /// 물음마다 고른 것을 차례로 보낸다.
+    fn reply(&self, ask: &str, answers: &[Vec<String>]);
     fn interrupt(&self);
     fn close(&self);
     /// 프로세스가 완전히 끝났는지
@@ -553,6 +594,12 @@ impl Agent for Session {
         wire.write(messages);
     }
 
+    fn reply(&self, ask: &str, answers: &[Vec<String>]) {
+        let mut wire = lock(&self.wire);
+        let messages = wire.driver.reply(ask, answers);
+        wire.write(messages);
+    }
+
     fn interrupt(&self) {
         let mut wire = lock(&self.wire);
         let messages = wire.driver.interrupt();
@@ -646,6 +693,20 @@ impl Record {
 
     pub fn said(&mut self, prompt: &str) {
         self.push(Line::You(prompt.to_owned()));
+        self.state = State::Working;
+        // 물음에 답하는 대신 다른 말을 했다.
+        self.asks.retain(|a| !a.id.starts_with(OPEN));
+    }
+
+    /// 물음에 답했다.
+    pub fn replied(&mut self, ask: &str, answers: &[Vec<String>]) {
+        let found = self.asks.iter().position(|a| a.id == ask);
+        let Some(ask) = found.and_then(|at| self.asks.remove(at)) else {
+            return;
+        };
+        if let Wants::Choose(questions) = &ask.wants {
+            self.push(Line::You(answered(questions, answers, true)));
+        }
         self.state = State::Working;
     }
 

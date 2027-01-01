@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::{Ask, Provider, Spec, Update, Wants, risk};
+use super::{Ask, OPEN, Pick, Provider, Question, Spec, Update, Wants, answered, risk};
 use crate::{provider::text, transcript::Usage};
 
 type Step = (Vec<Value>, Vec<Update>);
@@ -18,6 +18,10 @@ pub trait Driver: Send {
     fn receive(&mut self, message: &Value) -> Step;
     fn prompt(&mut self, prompt: &str) -> Vec<Value>;
     fn answer(&mut self, ask: &str, allow: bool) -> Vec<Value>;
+    /// 물음에 답한다. 선택지로 묻지 않는 CLI는 할 일이 없다.
+    fn reply(&mut self, _ask: &str, _answers: &[Vec<String>]) -> Vec<Value> {
+        Vec::new()
+    }
     fn interrupt(&mut self) -> Vec<Value>;
 }
 
@@ -38,6 +42,8 @@ pub fn driver(spec: &Spec) -> Box<dyn Driver> {
             changes: HashMap::new(),
             sent: HashMap::new(),
             held: Vec::new(),
+            open: Vec::new(),
+            parked: None,
             next: TURN,
         }),
         Provider::Agy => Box::new(Agy {
@@ -48,6 +54,51 @@ pub fn driver(spec: &Spec) -> Box<dyn Driver> {
             next: PROMPT,
             message: None,
         }),
+    }
+}
+
+/// 사람이 답하지 않고 넘겼을 때 에이전트에 하는 말
+const SKIPPED: &str =
+    "사용자가 고르지 않고 넘김. 알맞게 정해서 계속하고, 무엇을 정했는지 답에 적으세요.";
+
+/// claude와 codex의 요청에 든 물음. claude는 물음의 글을 이름으로 쓴다.
+fn questions(list: &Value) -> Vec<Question> {
+    let list = list.as_array().into_iter().flatten();
+    let list = list.filter_map(|q| {
+        // codex가 메시지에 붙이는 물음은 `title`과 글자로 된 선택지만 있다.
+        let asked = text(q, "question").or_else(|| text(q, "title"))?;
+        let options = q["options"].as_array().into_iter().flatten();
+        let options = options.filter_map(|o| {
+            Some(Pick {
+                label: o.as_str().map(str::to_owned).or_else(|| text(o, "label"))?,
+                about: text(o, "description").unwrap_or_default(),
+            })
+        });
+        Some(Question {
+            id: text(q, "id").unwrap_or_else(|| asked.clone()),
+            text: asked,
+            options: options.collect(),
+            many: q["multiSelect"] == true,
+            secret: q["isSecret"] == true,
+        })
+    });
+    list.collect()
+}
+
+fn question_ask(id: String, questions: Vec<Question>) -> Ask {
+    let lines = questions.iter().map(|q| {
+        let options = q.options.iter().map(|o| format!("\n- {}", o.label));
+        format!("{}{}", q.text, options.collect::<String>())
+    });
+    Ask {
+        id,
+        title: questions
+            .first()
+            .map(|q| q.text.clone())
+            .unwrap_or_default(),
+        detail: lines.collect::<Vec<_>>().join("\n\n"),
+        risk: None,
+        wants: Wants::Choose(questions),
     }
 }
 
@@ -81,6 +132,9 @@ fn usage_update(used: &Value, size: &Value) -> Option<Update> {
         assumed: false,
     }))
 }
+
+/// 선택지로 묻는 claude의 도구
+const QUESTION: &str = "AskUserQuestion";
 
 struct Claude {
     spec: Spec,
@@ -143,6 +197,14 @@ impl Driver for Claude {
                     let (_, detail, risk) = claude_tool(&name, &request["input"]);
                     self.asks.insert(id.clone(), request["input"].clone());
                     let input = &request["input"];
+                    let asked = match name.as_str() {
+                        QUESTION => questions(&input["questions"]),
+                        _ => Vec::new(),
+                    };
+                    if !asked.is_empty() {
+                        updates.push(Update::Ask(question_ask(id, asked)));
+                        return (replies, updates);
+                    }
                     let wants = match name.as_str() {
                         "Bash" => Wants::Command,
                         "Read" => text(input, "file_path").map_or(Wants::Other, Wants::Read),
@@ -214,10 +276,28 @@ impl Driver for Claude {
         let decision = if allow {
             json!({"behavior": "allow", "updatedInput": input})
         } else {
-            json!({"behavior": "deny", "message": "사용자가 거부함"})
+            let why = match questions(&input["questions"]).is_empty() {
+                true => "사용자가 거부함",
+                false => SKIPPED,
+            };
+            json!({"behavior": "deny", "message": why})
         };
         vec![json!({"type": "control_response", "response": {
             "subtype": "success", "request_id": ask, "response": decision}})]
+    }
+
+    fn reply(&mut self, ask: &str, answers: &[Vec<String>]) -> Vec<Value> {
+        let Some(mut input) = self.asks.remove(ask) else {
+            return Vec::new();
+        };
+        let asked = questions(&input["questions"]);
+        let pairs = asked.iter().zip(answers);
+        input["answers"] = pairs
+            .map(|(q, a)| (q.id.clone(), json!(a.join(", "))))
+            .collect();
+        vec![json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": ask,
+            "response": {"behavior": "allow", "updatedInput": input}}})]
     }
 
     fn interrupt(&mut self) -> Vec<Value> {
@@ -235,6 +315,12 @@ pub(crate) fn claude_tool(name: &str, input: &Value) -> (String, String, Option<
     if let Some(command) = text(input, "command") {
         return (command.clone(), clip(&command), risk(&command));
     }
+    if name == QUESTION {
+        let asked = questions(&input["questions"]);
+        let asked: Vec<_> = asked.iter().map(|q| q.text.as_str()).collect();
+        let asked = asked.join(" / ");
+        return (format!("물음: {asked}"), clip(&asked), None);
+    }
     let target = ["file_path", "path", "url", "pattern", "description"]
         .iter()
         .find_map(|key| text(input, key))
@@ -242,6 +328,9 @@ pub(crate) fn claude_tool(name: &str, input: &Value) -> (String, String, Option<
     let detail = serde_json::to_string_pretty(input).unwrap_or_default();
     (format!("{name} {target}"), clip(&detail), risk(name))
 }
+
+/// codex가 사람에게 고르게 하는 요청. 설정에서 켠 사람에게만 온다.
+const CHOOSE: &str = "item/tool/requestUserInput";
 
 const THREAD: u64 = 1;
 const TURN: u64 = 2;
@@ -259,10 +348,16 @@ struct Codex {
     sent: HashMap<u64, Sent>,
     /// 도는 차례에 덧붙이지 못해 끝난 뒤에 보낼 말
     held: Vec<String>,
+    /// 메시지로 물은 것. 답은 다음 말로 보낸다.
+    open: Vec<(String, Vec<Question>)>,
+    /// 물음에 답을 받지 못한 채 끝난 차례. 답할 때까지 쉬는 것으로 알리지 않는다.
+    parked: Option<String>,
     next: u64,
 }
 
 enum Sent {
+    /// 묻고 끝난 차례를 사람이 멈춤
+    Unpark,
     Turn,
     Steer(String),
     Interrupt,
@@ -274,6 +369,48 @@ fn edited(call: &Value) -> Option<Vec<String>> {
         .as_array()
         .filter(|_| call["kind"] == "edit")?;
     places.iter().map(|p| text(p, "path")).collect()
+}
+
+impl Codex {
+    /// 도는 차례가 있으면 덧붙이고, 없으면 새 차례를 시작한다.
+    fn say(&mut self, prompt: &str) -> Vec<Value> {
+        self.parked = None;
+        let Some(thread) = &self.thread else {
+            return Vec::new();
+        };
+        let id = self.next;
+        self.next += 1;
+        let mut params = json!({
+            "threadId": thread,
+            "input": [{"type": "text", "text": prompt}],
+        });
+        if let Some(effort) = &self.spec.effort {
+            params["effort"] = json!(effort);
+        }
+        // 도는 중에 보낸 말은 새 차례가 아니라 지금 차례에 덧붙인다.
+        let method = match &self.turn {
+            Some(turn) => {
+                self.sent.insert(id, Sent::Steer(prompt.to_owned()));
+                params = json!({
+                    "threadId": thread,
+                    "expectedTurnId": turn,
+                    "input": params["input"],
+                });
+                "turn/steer"
+            }
+            None => {
+                self.sent.insert(id, Sent::Turn);
+                "turn/start"
+            }
+        };
+        vec![json!({"id": id, "method": method, "params": params})]
+    }
+
+    /// 메시지로 물은 것이면 꺼낸다.
+    fn take_open(&mut self, ask: &str) -> Option<Vec<Question>> {
+        let at = self.open.iter().position(|(id, _)| id == ask)?;
+        Some(self.open.remove(at).1)
+    }
 }
 
 impl Driver for Codex {
@@ -314,11 +451,14 @@ impl Driver for Codex {
         let params = &m["params"];
         let Some(method) = m["method"].as_str() else {
             let sent = m["id"].as_u64().and_then(|id| self.sent.remove(&id));
+            if matches!(sent, Some(Sent::Unpark)) {
+                return (replies, vec![Update::Idle]);
+            }
             if let Some(error) = text(&m["error"], "message") {
                 match sent {
                     Some(Sent::Turn) => updates.extend([Update::Error(error), Update::Idle]),
                     // 요청만 실패했고 하던 차례는 그대로 돈다.
-                    Some(Sent::Interrupt) => updates.push(Update::Error(error)),
+                    Some(Sent::Interrupt | Sent::Unpark) => updates.push(Update::Error(error)),
                     Some(Sent::Steer(text)) if self.turn.is_some() => self.held.push(text),
                     Some(Sent::Steer(text)) => replies = self.prompt(&text),
                     None => updates.push(Update::Broken(error)),
@@ -342,6 +482,16 @@ impl Driver for Codex {
             let key = id_text(id);
             let item = params["itemId"].as_str().unwrap_or_default();
             let reason = text(params, "reason");
+            let asked = match method {
+                CHOOSE => questions(&params["questions"]),
+                _ => Vec::new(),
+            };
+            if !asked.is_empty() {
+                let kept = (id.clone(), method.to_owned(), params.clone());
+                self.asks.insert(key.clone(), kept);
+                updates.push(Update::Ask(question_ask(key, asked)));
+                return (replies, updates);
+            }
             let ask = match method {
                 "item/commandExecution/requestApproval" => {
                     let command = text(params, "command").or(reason).unwrap_or_default();
@@ -423,7 +573,15 @@ impl Driver for Codex {
                 }
             }
             "item/completed" if params["item"]["type"] == "agentMessage" => {
-                updates.extend(text(&params["item"], "text").map(Update::Text));
+                let item = &params["item"];
+                updates.extend(text(item, "text").map(Update::Text));
+                let asked = questions(&item["questions"]);
+                // 읽기만 하는 단계는 사람을 기다리지 않는다.
+                if !asked.is_empty() && !self.spec.read_only {
+                    let id = format!("{OPEN}{}", text(item, "id").unwrap_or_default());
+                    self.open.push((id.clone(), asked.clone()));
+                    updates.push(Update::Ask(question_ask(id, asked)));
+                }
             }
             "thread/tokenUsage/updated" => {
                 let usage = &params["tokenUsage"];
@@ -446,6 +604,13 @@ impl Driver for Codex {
                     updates.push(Update::Error(error.unwrap_or_else(|| "실패함".into())));
                 }
                 let held = std::mem::take(&mut self.held).join("\n\n");
+                let finished = params["turn"]["status"] == "completed";
+                if finished && held.is_empty() && !self.open.is_empty() {
+                    self.parked = text(&params["turn"], "id");
+                    return (replies, updates);
+                }
+                let open = std::mem::take(&mut self.open).into_iter();
+                updates.extend(open.map(|(id, _)| Update::Settled(id)));
                 if held.is_empty() {
                     updates.push(Update::Idle);
                 } else if params["turn"]["status"] == "interrupted" {
@@ -461,42 +626,20 @@ impl Driver for Codex {
     }
 
     fn prompt(&mut self, prompt: &str) -> Vec<Value> {
-        let Some(thread) = &self.thread else {
-            return Vec::new();
-        };
-        let id = self.next;
-        self.next += 1;
-        let mut params = json!({
-            "threadId": thread,
-            "input": [{"type": "text", "text": prompt}],
-        });
-        if let Some(effort) = &self.spec.effort {
-            params["effort"] = json!(effort);
-        }
-        // 도는 중에 보낸 말은 새 차례가 아니라 지금 차례에 덧붙인다.
-        let method = match &self.turn {
-            Some(turn) => {
-                self.sent.insert(id, Sent::Steer(prompt.to_owned()));
-                params = json!({
-                    "threadId": thread,
-                    "expectedTurnId": turn,
-                    "input": params["input"],
-                });
-                "turn/steer"
-            }
-            None => {
-                self.sent.insert(id, Sent::Turn);
-                "turn/start"
-            }
-        };
-        vec![json!({"id": id, "method": method, "params": params})]
+        self.open.clear();
+        self.say(prompt)
     }
 
     fn answer(&mut self, ask: &str, allow: bool) -> Vec<Value> {
+        if self.take_open(ask).is_some() {
+            return self.say(SKIPPED);
+        }
         let Some((id, method, params)) = self.asks.remove(ask) else {
             return Vec::new();
         };
-        let result = if method == "item/permissions/requestApproval" {
+        let result = if method == CHOOSE {
+            json!({"answers": {}})
+        } else if method == "item/permissions/requestApproval" {
             let granted = if allow {
                 params["permissions"].clone()
             } else {
@@ -509,15 +652,47 @@ impl Driver for Codex {
         vec![json!({"id": id, "result": result})]
     }
 
+    fn reply(&mut self, ask: &str, answers: &[Vec<String>]) -> Vec<Value> {
+        if let Some(asked) = self.take_open(ask) {
+            return self.say(&answered(&asked, answers, false));
+        }
+        let Some((id, _, params)) = self.asks.remove(ask) else {
+            return Vec::new();
+        };
+        let asked = questions(&params["questions"]);
+        let pairs = asked.iter().zip(answers);
+        let pairs = pairs.map(|(q, a)| (q.id.clone(), json!({"answers": a})));
+        let answers: serde_json::Map<String, Value> = pairs.collect();
+        vec![json!({"id": id, "result": {"answers": answers}})]
+    }
+
     fn interrupt(&mut self) -> Vec<Value> {
+        let parked = self.parked.take();
+        let stopped = parked.is_some();
+        if stopped {
+            self.open.clear();
+            self.turn = parked;
+        }
         let (Some(thread), Some(turn)) = (&self.thread, &self.turn) else {
             return Vec::new();
         };
         let id = self.next;
         self.next += 1;
-        self.sent.insert(id, Sent::Interrupt);
-        vec![json!({"id": id, "method": "turn/interrupt",
-            "params": {"threadId": thread, "turnId": turn}})]
+        let call = json!({"id": id, "method": "turn/interrupt",
+            "params": {"threadId": thread, "turnId": turn}});
+        // 이미 끝난 차례라 거절되지만, 그 답을 받고 쉬는 것으로 알린다.
+        self.sent.insert(
+            id,
+            if stopped {
+                Sent::Unpark
+            } else {
+                Sent::Interrupt
+            },
+        );
+        if stopped {
+            self.turn = None;
+        }
+        vec![call]
     }
 }
 

@@ -18,7 +18,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const BUDGET_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn run(command: &mut Command) -> Result<String> {
-    let (ok, output) = execute(command, COMMAND_TIMEOUT)?;
+    let (ok, output, _) = execute(command, COMMAND_TIMEOUT)?;
     if !ok {
         bail!("{} 실행 실패", command.get_program().to_string_lossy());
     }
@@ -26,7 +26,7 @@ pub(crate) fn run(command: &mut Command) -> Result<String> {
 }
 
 pub(crate) fn run_budget(command: &mut Command) -> Result<String> {
-    let (ok, output) = execute(command, BUDGET_TIMEOUT)?;
+    let (ok, output, _) = execute(command, BUDGET_TIMEOUT)?;
     if !ok {
         bail!("{} 실행 실패", command.get_program().to_string_lossy());
     }
@@ -37,18 +37,28 @@ pub(crate) fn run_lenient(command: &mut Command) -> Result<String> {
     Ok(execute(command, COMMAND_TIMEOUT)?.1)
 }
 
-fn execute(command: &mut Command, timeout: Duration) -> Result<(bool, String)> {
+/// 성공했는지, 출력, 오류 출력. 네트워크를 쓰는 명령이라 넉넉히 기다린다.
+pub(crate) fn run_said(command: &mut Command) -> Result<(bool, String, String)> {
+    execute(command, BUDGET_TIMEOUT)
+}
+
+fn execute(command: &mut Command, timeout: Duration) -> Result<(bool, String, String)> {
     let program = command.get_program().to_string_lossy().into_owned();
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let (mut child, _living) =
         living::spawn(command).with_context(|| format!("{program} 실행 불가"))?;
     let mut stdout = child.stdout.take().context("stdout 없음")?;
+    let mut stderr = child.stderr.take().context("stderr 없음")?;
     let reader = thread::spawn(move || {
         let mut out = Vec::new();
         stdout.read_to_end(&mut out).map(|_| out)
+    });
+    let errors = thread::spawn(move || {
+        let mut out = Vec::new();
+        stderr.read_to_end(&mut out).map(|_| out)
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -62,13 +72,13 @@ fn execute(command: &mut Command, timeout: Duration) -> Result<(bool, String)> {
         }
         thread::sleep(Duration::from_millis(20));
     };
-    let output = reader
-        .join()
-        .map_err(|_| anyhow!("{program} 출력 읽기 실패"))??;
-    Ok((
-        status.success(),
-        String::from_utf8_lossy(&output).into_owned(),
-    ))
+    let text = |reader: thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+        let out = reader
+            .join()
+            .map_err(|_| anyhow!("{program} 출력 읽기 실패"))??;
+        anyhow::Ok(String::from_utf8_lossy(&out).into_owned())
+    };
+    Ok((status.success(), text(reader)?, text(errors)?))
 }
 
 /// 줄 단위 JSON을 주고받는 서버에 요청을 보내고 `id`가 맞는 응답을 돌려준다.

@@ -39,10 +39,11 @@ pub(crate) enum Start {
     Clock,
     Gap,
     Hook,
+    Issue,
     After,
 }
 
-const STARTS: [(Start, &str, &str); 4] = [
+const STARTS: [(Start, &str, &str); 5] = [
     (Start::Clock, "정한 시각", "요일과 시각을 골라 시작합니다."),
     (
         Start::Gap,
@@ -53,6 +54,11 @@ const STARTS: [(Start, &str, &str); 4] = [
         Start::Hook,
         "웹훅",
         "Sentry, GitHub, 다른 서비스가 부르면 시작합니다.",
+    ),
+    (
+        Start::Issue,
+        "GitHub 이슈",
+        "정한 라벨이 붙은 이슈를 하나씩 맡습니다. 끝나면 사람이 PR로 올립니다.",
     ),
     (
         Start::After,
@@ -138,7 +144,7 @@ fn chips(id: &'static str, all: Vec<AnyElement>) -> gpui::Stateful<gpui::Div> {
     div().id(id).flex().flex_wrap().gap(px(4.0)).children(all)
 }
 
-fn part(name: &'static str, theme: Theme, body: impl IntoElement) -> AnyElement {
+pub(crate) fn part(name: &'static str, theme: Theme, body: impl IntoElement) -> AnyElement {
     div()
         .pt(px(14.0))
         .flex()
@@ -193,7 +199,7 @@ fn choice(
         .into_any_element()
 }
 
-fn row() -> gpui::Div {
+pub(crate) fn row() -> gpui::Div {
     div().pt(px(16.0)).flex().flex_wrap().gap(px(8.0))
 }
 
@@ -209,6 +215,7 @@ impl Jihwi {
             Want::Name => self.flows.flow().is_some() && !self.flows.history,
             Want::Field(field) => self.picked_field() == Some(field),
             Want::Secret => self.secret_here(),
+            Want::Label => self.issue_here(),
             _ => false,
         }
     }
@@ -250,7 +257,11 @@ impl Jihwi {
                 let text = self.input.read(cx).text().to_owned();
                 self.write_flow_name(&text)
             }
-            Want::Field(_) | Want::Name | Want::Secret => Ok(()),
+            Want::Label if self.field_in_flow() => {
+                let text = self.input.read(cx).text().to_owned();
+                self.write_label(&text)
+            }
+            Want::Field(_) | Want::Name | Want::Secret | Want::Label => Ok(()),
             Want::Edit => return true,
             // 저장할 곳이 없는 글은 말없이 지우지 않는다.
             _ if !self.input.read(cx).text().trim().is_empty() => Err(anyhow::anyhow!(
@@ -289,7 +300,7 @@ impl Jihwi {
 
     pub(crate) fn flow_field_note(&self) -> &'static str {
         match self.flows.want {
-            Want::Field(_) | Want::Secret => "오른쪽 칸에 적고 있습니다",
+            Want::Field(_) | Want::Secret | Want::Label => "오른쪽 칸에 적고 있습니다",
             _ => "위에 적고 있습니다",
         }
     }
@@ -404,6 +415,16 @@ impl Jihwi {
                 }
                 None => Trigger::from_words("웹훅"),
             },
+            Start::Issue => {
+                let had = flow
+                    .triggers
+                    .iter()
+                    .any(|t| matches!(t, Trigger::Issue { .. }));
+                if had {
+                    self.works.warning = Some("GitHub 이슈는 워크플로우마다 하나만 둡니다".into());
+                }
+                Trigger::from_words("이슈").filter(|_| !had)
+            }
             Start::After => {
                 let other = self.flows.list.iter().find(|f| f.id != flow.id);
                 if other.is_none() {
@@ -714,6 +735,7 @@ impl Jihwi {
                 ]
             }
             Trigger::Webhook { auth, .. } => self.render_hook(*auth, theme, cx),
+            Trigger::Issue { label, .. } => self.render_issue(label, theme, cx),
         };
         let turn = if trigger.on() { "끄기" } else { "켜기" };
         let look = if trigger.on() {

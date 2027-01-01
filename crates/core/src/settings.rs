@@ -15,6 +15,7 @@ use crate::{
     qa,
     review::{Reviewer, Rule},
     session::{Grant, Provider, Spec},
+    worktree::Joined,
 };
 
 const MAX_RECENT_FOLDERS: usize = 20;
@@ -27,6 +28,18 @@ pub enum WhenFull {
     NewSession,
     /// 그대로 보낸다. 압축은 각 CLI가 알아서 한다.
     KeepGoing,
+}
+
+/// 합친 뒤 원래 폴더에서 완료 명령을 다시 확인할 것
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Landed {
+    pub joined: Joined,
+    pub title: String,
+    pub command: String,
+    /// 작업한 세션의 worktree. 나눈 작업이면 이미 지웠으므로 없다.
+    pub folder: Option<PathBuf>,
+    /// 명령이 실패했으면 그 결과. 아직 확인하지 않았으면 비어 있다.
+    pub why: Option<String>,
 }
 
 /// 같은 폴더에서 일하는 세션이 끝나면 시작할 새 작업
@@ -97,6 +110,8 @@ pub struct Settings {
     pub recent_folders: Vec<String>,
     /// 앞 작업이 끝나기를 기다리는 새 작업. 먼저 시킨 것이 앞이다.
     pub later: Vec<Later>,
+    /// 합쳤지만 원래 폴더에서 아직 통과하지 않은 것
+    pub landed: Vec<Landed>,
 }
 
 impl Default for Settings {
@@ -129,6 +144,7 @@ impl Default for Settings {
             folder_checks: BTreeMap::new(),
             recent_folders: Vec::new(),
             later: Vec::new(),
+            landed: Vec::new(),
         }
     }
 }

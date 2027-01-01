@@ -28,6 +28,7 @@ use jihwi_core::{
     run::Proof,
     session::{
         self, Agent, Ask, Choice, Grant, Line, Provider, Record, Session, Spec, State, Update,
+        Wants,
     },
     settings::{Later, Settings, WhenFull},
     transcript::{self, Usage},
@@ -1193,6 +1194,9 @@ impl Jihwi {
                 }
                 None => "세션을 찾거나 할 일을 입력".into(),
             },
+            Purpose::Compose if self.place_next.is_some() => {
+                "남은 작업에 이어서 할 일을 입력".into()
+            }
             Purpose::Compose => "할 일을 입력".into(),
             Purpose::Folder => match &self.works.mode {
                 Mode::Draft(d) if d.panel == DraftPanel::Models => {
@@ -1211,6 +1215,7 @@ impl Jihwi {
                 }
                 _ => "폴더 찾기, 또는 ~/경로 (없으면 새로 만듭니다)".into(),
             },
+            Purpose::Answer if self.choosing() => "직접 적기".into(),
             Purpose::Answer => match self.selected_ask().and_then(|a| a.risk.as_deref()) {
                 Some(risk) => risk.into(),
                 None => "허용하거나 거부하세요".into(),
@@ -1237,6 +1242,7 @@ impl Jihwi {
             Purpose::EditCheck => "완료를 확인할 명령. 비우면 명령을 없앱니다".into(),
             Purpose::Proofs | Purpose::Runs => "오른쪽 목록에서 고르세요".into(),
             Purpose::Flows => self.flows_placeholder(),
+            Purpose::Inbox if self.choosing() => "직접 적기".into(),
             Purpose::Inbox => self.inbox_risk().unwrap_or_default(),
             Purpose::Crew => self.crew_placeholder(),
             Purpose::Guide => "예: npm run dev, http://localhost:3000/cart. 비우면 지웁니다".into(),
@@ -1275,7 +1281,8 @@ impl Jihwi {
             Purpose::Compose if text.is_empty() => {}
             Purpose::Compose => self.draft(text, window, cx),
             Purpose::Folder => self.start(window, cx),
-            Purpose::Answer | Purpose::Proofs => {}
+            Purpose::Answer => self.enter_choice(window, cx),
+            Purpose::Proofs => {}
             Purpose::Processes => self.pick_process(window, cx),
             Purpose::Bot => self.submit_bot(window, cx),
             Purpose::Flows => self.submit_flows(&text, window, cx),
@@ -1320,11 +1327,13 @@ impl Jihwi {
         }
         let text = self.typed(cx);
         if self.purpose() == Purpose::Find && !text.is_empty() {
+            self.place_next = None;
             self.draft(text, window, cx);
         } else {
             self.works.mode = Mode::Compose;
             self.method_next = None;
             self.bot_next = None;
+            self.place_next = None;
             let unsent = std::mem::take(&mut self.unsent);
             self.type_text(&unsent, window, cx);
         }
@@ -1374,6 +1383,10 @@ impl Jihwi {
             if let Some(path) = placed.node.cwd.as_ref().map(PathBuf::from) {
                 push_dir(path);
             }
+        }
+        // 남은 작업에 이어서 하면 그 worktree를 그대로 쓴다.
+        if let Some(place) = self.place_next.take() {
+            known.insert(0, place);
         }
         let method = self.method_next.take();
         self.works.mode = Mode::Draft(Draft {
@@ -2282,7 +2295,11 @@ impl Jihwi {
             _ => None,
         };
         let waits = match &update {
-            Update::Ask(ask) if answer.is_none() => Some(ask.title.clone()),
+            Update::Ask(ask) if answer.is_none() => {
+                let chooses = matches!(ask.wants, Wants::Choose(_));
+                let how = if chooses { "답을" } else { "허락을" };
+                Some((how, ask.title.clone()))
+            }
             _ => None,
         };
         let answered_by = match &update {
@@ -2305,8 +2322,8 @@ impl Jihwi {
         }
         let run = place.as_ref().filter(|_| waits.is_some());
         let run = run.and_then(|p| self.run_of(p)?.origin.as_ref());
-        if let (Some(origin), Some(what)) = (run, waits) {
-            let title = format!("{} #{}: 허락을 기다림", origin.name, origin.number);
+        if let (Some(origin), Some((how, what))) = (run, waits) {
+            let title = format!("{} #{}: {how} 기다림", origin.name, origin.number);
             self.tell_person(&old, title, what, cx);
         }
         let Some(work) = self.works.by_key_mut(key) else {
@@ -2818,13 +2835,23 @@ impl Jihwi {
     }
 
     pub(crate) fn other_scope(&self) -> Option<&'static str> {
+        match self.other_end() {
+            Some(End::Pull) => return Some("PR로 올리기"),
+            Some(_) => return Some("내 폴더에 합치기"),
+            None => {}
+        }
         Some(match self.next_scope()? {
             Scope::Passed => "완료 확인된 세션만",
             Scope::Resting => "쉬는 세션도 포함",
         })
     }
 
-    pub(crate) fn switch_scope(&mut self) -> bool {
+    pub(crate) fn switch_scope(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(end) = self.other_end() {
+            self.works.mode = Mode::Run;
+            self.ask_end(end, cx);
+            return true;
+        }
         let next = self.next_scope();
         if let Some(scope) = next {
             self.works.mode = Mode::Confirm(self.confirm_clean(scope));
@@ -3007,7 +3034,7 @@ impl Jihwi {
             return;
         }
         match confirm.act.take() {
-            Some(Act::Remove(gone)) => return self.remove_gone(&gone),
+            Some(Act::Remove(gone)) => return self.remove_gone(&gone, cx),
             Some(Act::Wire(wire)) => return self.do_wire(wire, cx),
             None => {}
         }
@@ -3230,7 +3257,12 @@ impl Jihwi {
         if !read {
             return;
         }
-        if let Some(work) = self.works.by_key_mut(key) {
+        if allow && self.choosing() {
+            if !self.send_choice(window, cx) {
+                cx.notify();
+                return;
+            }
+        } else if let Some(work) = self.works.by_key_mut(key) {
             work.agent.answer(&id, allow);
             work.record.apply(Update::Settled(id));
         }
@@ -3244,7 +3276,7 @@ impl Jihwi {
         self.refresh(cx);
     }
 
-    pub(crate) fn note_shown(&mut self, cx: &Context<Self>) {
+    pub(crate) fn note_shown(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.note_requests(cx.background_executor().now());
         let ask = self
             .selected_work()
@@ -3252,7 +3284,27 @@ impl Jihwi {
             .and_then(|w| Some(ask_key(&(w.key, w.record.asks.front()?.id.clone()))));
         if self.works.shown.as_ref().map(|(shown, _)| shown) != ask.as_ref() {
             let now = cx.background_executor().now();
-            self.works.shown = ask.map(|ask| (ask, now));
+            let had = std::mem::replace(&mut self.works.shown, ask.map(|ask| (ask, now)));
+            self.hold_draft(had.is_some(), window, cx);
+        }
+    }
+
+    /// 메시지를 적는 중에 요청이 오면 그 글을 치워 두었다가 답한 뒤에 돌려준다.
+    fn hold_draft(&mut self, had: bool, window: &Window, cx: &mut Context<Self>) {
+        let Some(address) = self.selected.clone() else {
+            return;
+        };
+        let text = self.input.read(cx).text().to_owned();
+        if self.works.shown.is_some() && !had && !text.trim().is_empty() {
+            self.drafts.insert(address, text);
+            self.clear_input(window, cx);
+        } else if had
+            && text.is_empty()
+            && self.purpose() == Purpose::Instruct
+            && let Some(kept) = self.drafts.remove(&address)
+        {
+            self.input
+                .update(cx, |input, cx| input.set_text(&kept, window, cx));
         }
     }
 
@@ -4272,6 +4324,15 @@ impl Jihwi {
             .children(work.and_then(|work| {
                 let ask = work.record.asks.front()?;
                 let more = work.record.asks.len() - 1;
+                let asked = match &ask.wants {
+                    Wants::Choose(questions) => Some(questions),
+                    _ => None,
+                };
+                let title = match asked {
+                    Some(_) => "골라 주세요".to_owned(),
+                    None => format!("허용할까요?  {}", ask.title),
+                };
+                let on = self.purpose() == Purpose::Answer;
                 Some(
                     div()
                         .flex_none()
@@ -4292,10 +4353,17 @@ impl Jihwi {
                                 .justify_between()
                                 .text_size(px(12.0))
                                 .text_color(color(theme.attention))
-                                .child(format!("허용할까요?  {}", ask.title))
+                                .child(title)
                                 .when(more > 0, |el| el.child(format!("뒤에 {more}개"))),
                         )
-                        .child(
+                        .children(asked.map(|questions| {
+                            div()
+                                .id("ask-choice")
+                                .max_h(px(420.0))
+                                .overflow_y_scroll()
+                                .child(self.render_choice(questions, on, None, theme, cx))
+                        }))
+                        .children(asked.is_none().then(|| {
                             div()
                                 .id("ask")
                                 .max_h(px(300.0))
@@ -4303,10 +4371,13 @@ impl Jihwi {
                                 .font_family(MONO)
                                 .text_size(px(12.0))
                                 .line_height(px(18.0))
-                                .child(ask.detail.clone()),
-                        )
-                        .when(self.purpose() == Purpose::Answer, |el| {
-                            el.child(self.render_answer(theme))
+                                .child(ask.detail.clone())
+                        }))
+                        .when(on, |el| {
+                            el.child(match asked {
+                                Some(_) => self.render_choice_buttons(theme),
+                                None => self.render_answer(theme),
+                            })
                         }),
                 )
             }))
@@ -4416,7 +4487,7 @@ pub(crate) fn shorten(path: &str) -> String {
     }
 }
 
-fn ask_key((work, ask): &(usize, String)) -> String {
+pub(crate) fn ask_key((work, ask): &(usize, String)) -> String {
     format!("{work}/{ask}")
 }
 

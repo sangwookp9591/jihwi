@@ -53,7 +53,14 @@ pub struct Back {
 #[derive(Serialize, Deserialize)]
 enum Order {
     Send(String),
-    Answer { id: String, allow: bool },
+    Answer {
+        id: String,
+        allow: bool,
+    },
+    Reply {
+        id: String,
+        answers: Vec<Vec<String>>,
+    },
     Interrupt,
     Grant(Grant),
     Close,
@@ -304,6 +311,10 @@ impl Agent for Hosted {
         let id = ask.to_owned();
         self.order(Order::Answer { id, allow });
     }
+    fn reply(&self, ask: &str, answers: &[Vec<String>]) {
+        let (id, answers) = (ask.to_owned(), answers.to_vec());
+        self.order(Order::Reply { id, answers });
+    }
     fn interrupt(&self) {
         self.order(Order::Interrupt);
     }
@@ -544,6 +555,10 @@ fn welcome(
                     lock(&hub).record.apply(Update::Settled(id.clone()));
                     session.answer(&id, allow);
                 }
+                Order::Reply { id, answers } => {
+                    lock(&hub).record.replied(&id, &answers);
+                    session.reply(&id, &answers);
+                }
                 Order::Interrupt => session.interrupt(),
                 Order::Grant(grant) => lock(&hub).record.spec.grant = grant,
                 Order::Close => {
@@ -565,6 +580,7 @@ pub struct Asleep;
 impl Agent for Asleep {
     fn send(&self, _: &str) {}
     fn answer(&self, _: &str, _: bool) {}
+    fn reply(&self, _: &str, _: &[Vec<String>]) {}
     fn interrupt(&self) {}
     fn close(&self) {}
     fn closed(&self) -> bool {

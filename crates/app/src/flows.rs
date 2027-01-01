@@ -19,6 +19,7 @@ use jihwi_core::{
     cron::Cron,
     edit::Field,
     flowlog::Entry,
+    github::Gh,
     hook::{self, Auth, Delivery, Hook, Hooks, Server},
     plan::Kind,
     planner::{Request, Tell},
@@ -36,6 +37,7 @@ use crate::{
     flow_edit::Act,
     flow_make::{Way, kind_placeholder},
     flow_tune::Start,
+    issues::Lookout,
     notify::Told,
     progress::short_model,
     run::{End, Place},
@@ -46,7 +48,7 @@ use crate::{
 /// 사람이 앱에서 직접 시작함
 pub(crate) const BY_HAND: &str = "직접 시작";
 /// 끝맺지 않은 실행이 이만큼 쌓이면 더 시작하지 않는다.
-const OPEN_RUNS: usize = 5;
+pub(crate) const OPEN_RUNS: usize = 5;
 const SHOWN: usize = 50;
 
 /// 미리 돌려 본 워크플로우, 그때 쓸 수 있던 모델의 수, 결과
@@ -93,6 +95,8 @@ pub(crate) enum Want {
     Input,
     /// 서명을 확인할 비밀값
     Secret,
+    /// 이슈를 찾을 라벨
+    Label,
     /// 워크플로우의 이름
     Name,
     /// 지난 실행을 이 단계부터 다시
@@ -142,6 +146,8 @@ pub(crate) enum Spot {
 pub(crate) enum Gone {
     Flow(String),
     Bot(String),
+    /// 끝낸 세션의 합치지 않은 worktree
+    Tree(std::path::PathBuf),
 }
 
 pub(crate) struct Flows {
@@ -164,6 +170,9 @@ pub(crate) struct Flows {
     pub(crate) queue: VecDeque<(Option<i64>, Fire)>,
     /// 모델 목록을 읽기 전에는 배치할 수 없다.
     pub ready: bool,
+    pub gh: Gh,
+    /// 워크플로우마다 이슈를 마지막으로 읽은 결과
+    pub lookouts: HashMap<String, Lookout>,
     draft: DraftTask,
     pub want: Want,
     pub way: Way,
@@ -215,6 +224,8 @@ impl Default for Flows {
             kept: Vec::new(),
             kept_of: None,
             ready: false,
+            gh: Gh::default(),
+            lookouts: HashMap::new(),
             draft: Arc::new(workflow::draft),
             want: Want::Edit,
             way: Way::default(),
@@ -267,7 +278,7 @@ impl Flows {
         }
     }
 
-    fn flow_id(&self) -> Result<String> {
+    pub(crate) fn flow_id(&self) -> Result<String> {
         let flow = self.flow().context("고른 워크플로우가 없음")?;
         Ok(flow.id.clone())
     }
@@ -359,6 +370,11 @@ impl Jihwi {
         self.reload_flows();
     }
 
+    /// 시험에서 가짜 `gh`를 쓴다.
+    pub fn replace_gh(&mut self, gh: Gh) {
+        self.flows.gh = gh;
+    }
+
     pub fn replace_draft(&mut self, draft: DraftTask) {
         self.flows.draft = draft;
     }
@@ -438,7 +454,12 @@ impl Jihwi {
             }
             self.flows.spot = spot;
         }
-        if self.flows.want == Want::Secret && !self.secret_here() {
+        let lost = match self.flows.want {
+            Want::Secret => !self.secret_here(),
+            Want::Label => !self.issue_here(),
+            _ => false,
+        };
+        if lost {
             self.lose_place();
         }
         self.listen();
@@ -611,7 +632,7 @@ impl Jihwi {
         cx.notify();
     }
 
-    fn note_flow(&self, id: &str, summary: &str) {
+    pub(crate) fn note_flow(&self, id: &str, summary: &str) {
         self.runs
             .record_event("workflow", "scheduler", id, summary, "");
     }
@@ -628,6 +649,18 @@ impl Jihwi {
     }
 
     /// 시작할 차례를 기다리게 한다. 받지 않으면 이유를 남기고 돌려준다.
+    /// 오늘 저절로 시작할 수 있는 횟수가 남았는지
+    pub(crate) fn flow_quota(&self, flow: &Workflow) -> bool {
+        let Some(journal) = &self.runs.journal else {
+            return true;
+        };
+        let now = jiff::Timestamp::now().as_second();
+        let started = journal.fired_today(&flow.id, now).unwrap_or(flow.per_day);
+        let queued = self.flows.queue.iter();
+        let queued = queued.filter(|(_, f)| f.workflow == flow.id).count();
+        started as usize + queued < flow.per_day as usize
+    }
+
     pub(crate) fn enqueue(&mut self, fire: Fire) -> Result<()> {
         let by_hand = fire.trigger == BY_HAND;
         let Some(flow) = self.flows.list.iter().find(|f| f.id == fire.workflow) else {
@@ -639,18 +672,9 @@ impl Jihwi {
         if fire.depth > MAX_DEPTH {
             return self.refuse(&fire, "워크플로우가 너무 깊이 이어져 시작하지 않음");
         }
-        let limit = flow.per_day;
-        if !by_hand && let Some(journal) = &self.runs.journal {
-            let now = jiff::Timestamp::now().as_second();
-            let started = journal.fired_today(&fire.workflow, now).unwrap_or(limit);
-            let queued = self.flows.queue.iter();
-            let queued = queued.filter(|(_, f)| f.workflow == fire.workflow).count();
-            if started as usize + queued >= limit as usize {
-                return self.refuse(
-                    &fire,
-                    &format!("하루 상한 {limit}번을 다 써서 시작하지 않음"),
-                );
-            }
+        if !by_hand && !self.flow_quota(flow) {
+            let why = format!("하루 상한 {}번을 다 써서 시작하지 않음", flow.per_day);
+            return self.refuse(&fire, &why);
         }
         let journal = self.runs.journal.as_ref();
         let id = journal.and_then(|j| j.push_fire(&fire).ok());
@@ -669,6 +693,7 @@ impl Jihwi {
             self.listen();
         }
         self.fire_schedules(now);
+        self.watch_issues(cx);
         self.errand_tick(now, cx);
         self.read_candidates();
         self.sync_bots(cx);
@@ -781,7 +806,7 @@ impl Jihwi {
     }
 
     /// 사람을 기다리는 실행은 다음 실행을 막지 않는다.
-    fn flow_busy(&self, id: &str) -> bool {
+    pub(crate) fn flow_busy(&self, id: &str) -> bool {
         self.runs_of(id).any(|r| r.active() || r.waits_for_room())
     }
 
@@ -885,6 +910,7 @@ impl Jihwi {
                     at: jiff::Timestamp::now().as_second(),
                     told: false,
                     reply: None,
+                    pull: None,
                     ..origin
                 });
                 run
@@ -941,11 +967,16 @@ impl Jihwi {
         // 바꾼 것을 사람이 버렸으면 성공으로 보지 않는다.
         if run.done() && (merged || !run.changed()) {
             let title = format!("{} #{}", origin.name, origin.number);
-            self.tell_person(&run.id, title, "모두 끝남".into(), cx);
+            let what = match &origin.pull {
+                Some(url) => format!("PR을 만듦: {url}"),
+                None => "모두 끝남".into(),
+            };
+            self.tell_person(&run.id, title, what, cx);
             self.follow_flow(run, true);
         }
         let told = origin.told;
         let how = match (run.done(), merged, run.changed()) {
+            (true, true, _) if origin.pull.is_some() => "모두 끝나고 바꾼 것을 PR로 올림",
             (true, true, _) => "모두 끝나고 바꾼 것을 합침",
             (true, _, false) => "바꾼 것 없이 모두 끝남",
             _ => DROPPED,
@@ -978,6 +1009,8 @@ impl Jihwi {
                 ),
                 external: origin.external,
                 depth: origin.depth + 1,
+                // 성공했으면 이슈는 그 PR로 끝난다. 실패했으면 다음 워크플로우가 이어받는다.
+                issue: origin.issue.clone().filter(|_| !passed),
                 ..Fire::default()
             })
             .collect();
@@ -1020,6 +1053,8 @@ impl Jihwi {
                 && r.clean()
                 && let Some(repo) = &r.repo
                 && self.busy_in(&repo.top).is_none()
+                // 앞에서 합친 것이 통과하기 전에는 더 쌓지 않는다.
+                && !self.unsettled(&repo.top)
             {
                 Some((r.id.clone(), End::Merge))
             } else {
@@ -1215,7 +1250,12 @@ impl Jihwi {
         self.flows.linking = None;
         if matches!(
             self.flows.want,
-            Want::Field(_) | Want::Name | Want::Secret | Want::Step { .. } | Want::New
+            Want::Field(_)
+                | Want::Name
+                | Want::Secret
+                | Want::Label
+                | Want::Step { .. }
+                | Want::New
         ) {
             self.flows.want = Want::Edit;
         }
@@ -1347,6 +1387,7 @@ impl Jihwi {
                 self.works.warning = Some(Alert::info("비밀값을 저장함"));
             }
             Want::Name => self.write_flow_name(text)?,
+            Want::Label => self.write_label(text)?,
             Want::Again(part) => {
                 self.flows.want = Want::Edit;
                 self.run_again(part, cx)?;
@@ -1553,7 +1594,7 @@ impl Jihwi {
 
     fn add_trigger(&mut self, words: &str) -> Result<()> {
         let trigger = Trigger::from_words(words).context(
-            "발동은 `+매일 9:00`, `+매주 월 9:00`, `+30분마다`, `+웹훅`, `+웹훅 sentry`, `+<ID> 성공하면`처럼 적으세요",
+            "발동은 `+매일 9:00`, `+매주 월 9:00`, `+30분마다`, `+웹훅`, `+웹훅 sentry`, `+이슈 jihwi`, `+<ID> 성공하면`처럼 적으세요",
         )?;
         if let Trigger::After { workflow, .. } = &trigger {
             let known = self.flows.list.iter().any(|f| f.id == *workflow);
@@ -1914,7 +1955,10 @@ impl Jihwi {
         Ok(())
     }
 
-    pub(crate) fn remove_gone(&mut self, gone: &Gone) {
+    pub(crate) fn remove_gone(&mut self, gone: &Gone, cx: &mut Context<Self>) {
+        if let Gone::Tree(folder) = gone {
+            return self.discard_tree(folder, cx);
+        }
         let removed = self.flows.library().and_then(|library| match gone {
             Gone::Flow(id) => {
                 library.remove(id)?;
@@ -1924,6 +1968,7 @@ impl Jihwi {
                     .map_or(Ok(()), |j| j.forget_flow(id))
             }
             Gone::Bot(id) => library.remove_bot(id),
+            Gone::Tree(_) => Ok(()),
         });
         match (gone, &removed) {
             (Gone::Bot(id), Ok(())) => self.dismiss_bot(id),
@@ -2002,6 +2047,7 @@ impl Jihwi {
                 "말로 적으면 모델이 이 단계를 고칩니다".into()
             }
             Want::Secret => "보내는 서비스의 비밀값. Sentry는 Client Secret".into(),
+            Want::Label => "예: jihwi".into(),
             Want::Name => "워크플로우의 이름".into(),
             Want::Again(part) => {
                 let run = self.shown_flow_run();

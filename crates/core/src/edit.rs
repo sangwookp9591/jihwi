@@ -476,6 +476,10 @@ impl Workflow {
                         all["auth"] = json!(auth);
                         all["key"] = json!(key);
                     }
+                    Trigger::Issue { label, .. } => {
+                        all["kind"] = json!("issue");
+                        all["key"] = json!(label);
+                    }
                 }
                 all
             })

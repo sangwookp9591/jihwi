@@ -579,3 +579,138 @@ fn codex_drops_its_sandbox_only_for_a_full_grant() {
     );
     assert_eq!(opened(Grant::Full, true), pair("never", "read-only"));
 }
+
+fn asked(ask: &Ask) -> Vec<(String, usize, bool)> {
+    let Wants::Choose(questions) = &ask.wants else {
+        panic!("물음이 아님: {ask:?}");
+    };
+    let each = questions.iter();
+    each.map(|q| (q.text.clone(), q.options.len(), q.many))
+        .collect()
+}
+
+#[test]
+fn claude_questions_are_answered_by_their_text() {
+    let mut d = driver(&spec(Provider::Claude));
+    // 2.1.358이 실제로 보낸 모양
+    let input = json!({"questions": [
+        {"question": "과일은?", "header": "과일", "multiSelect": false,
+         "options": [{"label": "사과", "description": "빨강"}, {"label": "배", "description": ""}]},
+        {"question": "색은?", "header": "색", "multiSelect": true,
+         "options": [{"label": "빨강", "description": ""}, {"label": "파랑", "description": ""}]}]});
+    let request = |id: &str| {
+        json!({"type": "control_request", "request_id": id, "request": {
+            "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input}})
+    };
+    let ask = only_ask(updates(&mut *d, request("q1")));
+    assert_eq!(
+        asked(&ask),
+        [("과일은?".into(), 2, false), ("색은?".into(), 2, true)]
+    );
+    assert!(!ask.harmless(jihwi_core::run::Auto::Commands, &std::env::temp_dir()));
+    let answers = [vec!["귤".to_owned()], vec!["빨강".into(), "파랑".into()]];
+    let sent = &d.reply("q1", &answers)[0]["response"]["response"];
+    assert_eq!(sent["behavior"], "allow");
+    assert_eq!(sent["updatedInput"]["questions"], input["questions"]);
+    assert_eq!(
+        sent["updatedInput"]["answers"],
+        json!({"과일은?": "귤", "색은?": "빨강, 파랑"})
+    );
+    assert!(d.reply("q1", &answers).is_empty());
+    only_ask(updates(&mut *d, request("q2")));
+    let skipped = &d.answer("q2", false)[0]["response"]["response"];
+    assert_eq!(skipped["behavior"], "deny");
+    assert!(
+        skipped["message"]
+            .as_str()
+            .unwrap()
+            .contains("알맞게 정해서")
+    );
+}
+
+/// 0.180.0이 실제로 보낸 모양. 답을 기다리지 않고 차례가 끝난다.
+fn open_question() -> Value {
+    json!({"method": "item/completed", "params": {"threadId": "t1", "item": {
+        "type": "agentMessage", "id": "call_1", "text": "과일은?\n- 사과\n- 배", "delivery": "async",
+        "questions": [{"title": "과일은?", "options": ["사과", "배"]}]}}})
+}
+
+fn turn(method: &str, id: &str, status: &str) -> Value {
+    json!({"method": method, "params": {"threadId": "t1", "turn": {"id": id, "status": status}}})
+}
+
+#[test]
+fn codex_is_not_idle_until_its_question_is_answered() {
+    let mut d = codex();
+    updates(&mut *d, turn("turn/started", "u1", "inProgress"));
+    let seen = updates(&mut *d, open_question());
+    let [Update::Text(_), Update::Ask(ask)] = &seen[..] else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(asked(ask), [("과일은?".into(), 2, false)]);
+    assert!(updates(&mut *d, turn("turn/completed", "u1", "completed")).is_empty());
+    let sent = &d.reply(&ask.id, &[vec!["배".into()]])[0];
+    assert_eq!(sent["method"], "turn/start");
+    assert_eq!(sent["params"]["input"][0]["text"], "과일은?\n→ 배");
+    updates(&mut *d, turn("turn/started", "u2", "inProgress"));
+    let done = updates(&mut *d, turn("turn/completed", "u2", "completed"));
+    assert_eq!(done, [Update::Idle]);
+}
+
+#[test]
+fn codex_question_can_be_skipped_stopped_or_talked_over() {
+    let ask = |d: &mut dyn Driver| {
+        updates(d, turn("turn/started", "u1", "inProgress"));
+        updates(d, open_question());
+    };
+    let mut d = codex();
+    ask(&mut *d);
+    let sent = &d.answer("say:call_1", false)[0];
+    assert_eq!(sent["method"], "turn/steer", "도는 차례에 덧붙인다");
+
+    let mut d = codex();
+    ask(&mut *d);
+    updates(&mut *d, turn("turn/completed", "u1", "completed"));
+    let stop = d.interrupt().remove(0);
+    let refused = json!({"id": stop["id"], "error": {"message": "no active turn"}});
+    assert_eq!(updates(&mut *d, refused), [Update::Idle]);
+
+    let mut d = codex();
+    ask(&mut *d);
+    updates(&mut *d, turn("turn/completed", "u1", "completed"));
+    assert_eq!(d.prompt("다른 말")[0]["method"], "turn/start");
+    updates(&mut *d, turn("turn/started", "u2", "inProgress"));
+    let done = updates(&mut *d, turn("turn/completed", "u2", "completed"));
+    assert_eq!(done, [Update::Idle]);
+
+    let mut record = Record::new(spec(Provider::Codex), "codex:t1".into());
+    let mut d = codex();
+    updates(&mut *d, turn("turn/started", "u1", "inProgress"));
+    for update in updates(&mut *d, open_question()) {
+        record.apply(update);
+    }
+    assert!(
+        matches!(record.fact(), jihwi_core::model::Fact::Node { state, .. } if state == "waiting")
+    );
+    record.replied("say:call_1", &[vec!["사과".into()]]);
+    assert!(record.asks.is_empty() && record.state == State::Working);
+    assert_eq!(
+        record.lines.last(),
+        Some(&Line::You("과일은?\n→ 사과".into()))
+    );
+}
+
+#[test]
+fn codex_choice_request_is_answered_by_id() {
+    let mut d = codex();
+    let request = json!({"id": 7, "method": "item/tool/requestUserInput", "params": {
+        "threadId": "t1", "turnId": "u1", "itemId": "i", "isBlocking": true, "questions": [
+            {"id": "fruit", "header": "과일", "question": "과일은?",
+             "options": [{"label": "사과", "description": "빨강"}]}]}});
+    let ask = only_ask(updates(&mut *d, request));
+    let sent = d.reply(&ask.id, &[vec!["사과".into()]]).remove(0);
+    assert_eq!(
+        sent,
+        json!({"id": 7, "result": {"answers": {"fruit": {"answers": ["사과"]}}}})
+    );
+}

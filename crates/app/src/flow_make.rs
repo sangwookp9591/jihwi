@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, px};
 use jihwi_core::{
     plan::Kind,
-    workflow::{Drafted, Workflow},
+    workflow::{self, Drafted, Workflow},
 };
 
 use crate::{
@@ -21,9 +21,10 @@ pub(crate) enum Way {
     Hand,
     Words,
     Example,
+    Issue,
 }
 
-const WAYS: [Way; 3] = [Way::Hand, Way::Words, Way::Example];
+const WAYS: [Way; 4] = [Way::Hand, Way::Words, Way::Example, Way::Issue];
 const KINDS: [Kind; 3] = [Kind::Agent, Kind::Command, Kind::Approval];
 
 impl Way {
@@ -31,7 +32,8 @@ impl Way {
         match self {
             Self::Hand => "직접 조립",
             Self::Words => "말로 만들기",
-            Self::Example => "예시로 시작",
+            Self::Example => "에러 대응 예시",
+            Self::Issue => "이슈 처리 예시",
         }
     }
 
@@ -39,7 +41,8 @@ impl Way {
         match self {
             Self::Hand => "이름을 짓고 단계를 하나씩 더합니다. 모델을 쓰지 않습니다.",
             Self::Words => "되풀이할 일을 적으면 모델이 단계와 봇을 그립니다.",
-            Self::Example => "에러 대응 예시를 열어 내 일에 맞게 고칩니다.",
+            Self::Example => "세 봇이 원인을 찾고 판정 봇이 복구할지 정합니다.",
+            Self::Issue => "라벨이 붙은 GitHub 이슈를 고치고, 사람이 PR로 올립니다.",
         }
     }
 
@@ -52,7 +55,7 @@ impl Way {
             Self::Words => {
                 "1. 언제 무엇을 되풀이할지 적고 ↩\n2. 모델이 그린 것을 그래프로 봅니다.\n3. ↩로 저장하거나 더 고칠 것을 적습니다. 저장하기 전에는 남지 않습니다."
             }
-            Self::Example => {
+            Self::Example | Self::Issue => {
                 "1. ↩로 예시를 엽니다.\n2. 단계를 고르고 ↩를 누르면 직접 고칩니다.\n3. 목록으로 나와 ↩로 저장합니다."
             }
         }
@@ -62,7 +65,7 @@ impl Way {
         match self {
             Self::Hand => "워크플로우의 이름을 적고 ↩",
             Self::Words => "되풀이할 일을 적고 ↩. 예: 매일 아침 깨진 링크를 찾아 고치기",
-            Self::Example => "↩로 예시 열기",
+            Self::Example | Self::Issue => "↩로 예시 열기",
         }
     }
 
@@ -70,7 +73,7 @@ impl Way {
         match self {
             Self::Hand => "조립 시작",
             Self::Words => "그리기",
-            Self::Example => "예시 보기",
+            Self::Example | Self::Issue => "예시 보기",
         }
     }
 }
@@ -166,7 +169,7 @@ impl Jihwi {
                 ensure!(!text.is_empty(), "되풀이할 일을 먼저 적으세요");
                 self.draft_flow(text, true, cx)
             }
-            Way::Example => {
+            Way::Example | Way::Issue => {
                 ensure!(
                     text.is_empty(),
                     "예시는 적은 글을 쓰지 않음. 지우고 ↩를 누르세요"
@@ -189,7 +192,10 @@ impl Jihwi {
         let key = folder.to_string_lossy().into_owned();
         let check = self.works.settings.folder_checks.get(&key);
         let check = check.map(String::as_str).unwrap_or_default();
-        let mut made = jihwi_core::workflow::example(folder, check);
+        let mut made = match self.flows.way {
+            Way::Issue => workflow::issue_example(folder, check),
+            _ => workflow::example(folder, check),
+        };
         if self.flows.list.iter().any(|f| f.id == made.flow.id) {
             made.flow.id = self.flows.free_id(&made.flow.id);
         }

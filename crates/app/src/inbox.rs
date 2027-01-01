@@ -13,13 +13,14 @@ use jihwi_core::{
     keeper::Act,
     memory,
     run::{Merging, Phase},
-    session::{Update, Wants},
+    session::{Question, Update, Wants},
     worktree,
 };
 
 use crate::{
     after::Care,
     alert::Alert,
+    choose,
     command::Inbox,
     dialog::Look,
     flows::{Item, by_agent},
@@ -52,6 +53,8 @@ pub(crate) enum Wait {
     Offer(String),
     /// 따로 만든 worktree에서 끝낸 작업
     Land(PathBuf),
+    /// 합친 뒤 실패해 되돌릴지 정할 커밋
+    Undo(String),
     /// 앞 작업이 끝나기를 기다리는 새 작업. 답을 기다리는 것은 아니다.
     Later(String),
 }
@@ -61,6 +64,8 @@ enum Do {
     See,
     Allow,
     Refuse,
+    /// 고른 답을 보낸다.
+    Reply,
     Carry,
     Pass,
     Recheck,
@@ -71,6 +76,12 @@ enum Do {
     /// 실패한 단계를 다시 한다.
     Redo,
     Merge,
+    /// 새 브랜치로 올려 PR을 만든다.
+    Pull,
+    /// 합친 것을 되돌린다.
+    Undo,
+    /// 남은 작업에 새 세션으로 이어서 한다.
+    Resume,
     Drop,
     /// 기다리지 않고 시작
     Now,
@@ -87,6 +98,8 @@ struct Request {
     title: String,
     detail: String,
     code: bool,
+    /// 허락이 아니라 골라 달라는 것이면 그 물음
+    questions: Vec<Question>,
     risk: Option<String>,
     /// 올릴 커밋에서 찾은 비밀값
     leak: Option<String>,
@@ -102,12 +115,15 @@ impl Request {
     fn yes(&self) -> Option<usize> {
         self.find(&[
             Do::Allow,
+            Do::Reply,
             Do::Carry,
             Do::Settle(Status::Done),
             Do::Keep(memory::Status::Active),
             Do::Accept,
             Do::Now,
             Do::Merge,
+            Do::Pull,
+            Do::Undo,
         ])
     }
 
@@ -156,6 +172,8 @@ impl Jihwi {
                 waits.push(Wait::Merge(run.id.clone()));
             }
         }
+        // 이미 합쳐져 다른 작업에도 영향을 주므로 새로 합칠 것보다 먼저다.
+        waits.extend(self.waiting_undos().into_iter().map(Wait::Undo));
         waits.extend(self.waiting_lands().into_iter().map(Wait::Land));
         for placed in &self.layout.nodes {
             let address = &placed.node.address;
@@ -241,6 +259,7 @@ impl Jihwi {
             title: String::new(),
             detail: String::new(),
             code: false,
+            questions: Vec::new(),
             risk: None,
             leak: None,
             acts: Vec::new(),
@@ -252,6 +271,7 @@ impl Jihwi {
                     Wants::Command => ("명령 실행", "이 명령을 실행해도 될까요?".into()),
                     Wants::Edit(_) => ("파일 수정", "이 파일을 고쳐도 될까요?".into()),
                     Wants::Read(_) => ("파일 읽기", "작업 폴더 밖의 파일을 읽어도 될까요?".into()),
+                    Wants::Choose(_) => ("물음", one_line(&ask.title)),
                     Wants::Other => ("허락", format!("{} 사용을 허락할까요?", ask.title)),
                 };
                 made.who = self.session_name(&address);
@@ -269,6 +289,12 @@ impl Jihwi {
                     ("거부", Do::Refuse),
                     ("허용", Do::Allow),
                 ];
+                if let Wants::Choose(questions) = &ask.wants {
+                    made.questions = questions.clone();
+                    made.detail.clear();
+                    made.acts[1].0 = choose::SKIP;
+                    made.acts[2] = (choose::SEND, Do::Reply);
+                }
             }
             Wait::Step(id, part) => {
                 let run = self.all_runs().find(|r| r.id == id)?;
@@ -317,6 +343,18 @@ impl Jihwi {
                     "{}단계를 마쳤습니다. 무엇이 바뀌는지 다음 창에서 보고 정합니다.",
                     run.parts.len()
                 );
+                if let Some(issue) = run.issue().filter(|_| run.changed()) {
+                    made.kind = "PR 만들기";
+                    made.title =
+                        format!("이슈 #{}의 작업이 끝났습니다. PR을 만들까요?", issue.number);
+                    made.detail = format!("{}\n{}\n\n{}", issue.title, issue.url, made.detail);
+                    made.acts = vec![
+                        ("작업 보기", Do::See),
+                        ("내 폴더에 합치기", Do::Merge),
+                        ("PR 만들기", Do::Pull),
+                    ];
+                    return Some(made);
+                }
                 let merging = run.origin.as_ref().map(|o| o.merge).unwrap_or_default();
                 let unfit = run.unfit();
                 let list = format!("- {}", unfit.join("\n- "));
@@ -424,9 +462,16 @@ impl Jihwi {
                 let onto = land.home.branch.as_deref().unwrap_or_default();
                 let top = land.home.top.file_name().unwrap_or_default();
                 made.shape = Icon::Merge;
-                made.who = self.session_name(&land.address);
-                made.place = format!("{} · {onto}", top.to_string_lossy());
-                made.kind = "작업 합치기";
+                let ended = land.address.is_empty();
+                made.who = self.land_name(land);
+                made.place = match onto {
+                    "" => top.to_string_lossy().into_owned(),
+                    _ => format!("{} · {onto}", top.to_string_lossy()),
+                };
+                made.kind = match ended {
+                    true => "남은 작업",
+                    false => "작업 합치기",
+                };
                 let how = match self.land_check(land) {
                     Some(command) => {
                         format!("먼저 따로 합쳐서 `{command}` 명령을 실행하고, 통과하면 합칩니다.")
@@ -437,7 +482,40 @@ impl Jihwi {
                     made.kind = "합치는 중";
                     made.title = "따로 합쳐 보고 확인하는 중입니다".into();
                     made.detail = how;
-                    made.acts = vec![("세션 보기", Do::See)];
+                    made.acts = vec![match ended {
+                        true => ("나중에", Do::Pass),
+                        false => ("세션 보기", Do::See),
+                    }];
+                } else if ended {
+                    let (title, detail) = match (&land.clash, &land.why) {
+                        (Some(clash), _) => (
+                            "합치지 못했습니다. 이어서 고칠까요?".to_owned(),
+                            format!("{}\n\n{}", clash.reason(), clash.why),
+                        ),
+                        (None, Some(why)) => (
+                            format!("{onto}에 합치지 못했습니다. 다시 합칠까요?"),
+                            format!("{why}\n\n{}", land.stat),
+                        ),
+                        _ if onto.is_empty() => (
+                            "끝낸 세션의 작업이 올리지 않은 채 남아 있습니다".to_owned(),
+                            format!(
+                                "{}\n\n원격 브랜치에서 시작해 앱이 합치지 않습니다. 이어서 하며 올리거나 지우세요.",
+                                land.stat
+                            ),
+                        ),
+                        _ => (
+                            format!("끝낸 세션의 작업이 남아 있습니다. {onto}에 합칠까요?"),
+                            format!("{}\n\n{how}", land.stat),
+                        ),
+                    };
+                    (made.title, made.detail) = (title, detail);
+                    made.acts = vec![("지우기", Do::Drop), ("나중에", Do::Pass)];
+                    let carry = ("이어서 하기", Do::Resume);
+                    match land.clash {
+                        _ if onto.is_empty() => made.acts.push(carry),
+                        Some(_) => made.acts.extend([("다시 합치기", Do::Merge), carry]),
+                        None => made.acts.extend([carry, ("합치기", Do::Merge)]),
+                    }
                 } else if let Some(clash) = &land.clash {
                     made.title = "합치지 못했습니다. 이 세션이 고치게 할까요?".into();
                     made.detail = match &clash.why[..] {
@@ -467,6 +545,29 @@ impl Jihwi {
                         ("세션 보기", Do::See),
                         ("합치기", Do::Merge),
                     ];
+                }
+            }
+            Wait::Undo(commit) => {
+                let landed = self.landed_at(&commit)?;
+                let joined = &landed.joined;
+                let top = joined.top.file_name().unwrap_or_default();
+                let onto = joined.branch.as_deref().unwrap_or_default();
+                made.shape = Icon::Merge;
+                made.who = landed.title.clone();
+                made.place = format!("{} · {onto}", top.to_string_lossy());
+                made.kind = "합친 뒤 실패";
+                made.title = "합친 뒤 원래 폴더에서 완료 명령이 실패했습니다. 되돌릴까요?".into();
+                made.detail = format!(
+                    "되돌리는 커밋을 새로 만듭니다. 기록과 다른 변경은 그대로입니다.\n\n{}",
+                    landed.why.as_deref()?
+                );
+                made.acts = vec![
+                    ("그대로 두기", Do::Pass),
+                    ("다시 확인", Do::Recheck),
+                    ("되돌리기", Do::Undo),
+                ];
+                if self.fixer(landed).is_some() {
+                    made.acts.push(("되돌리고 고치게 하기", Do::Carry));
                 }
             }
             Wait::Later(id) => {
@@ -564,6 +665,19 @@ impl Jihwi {
         (at < list.len()).then(|| list.swap_remove(at))
     }
 
+    pub(crate) fn picked_wait(&self) -> Option<Wait> {
+        self.picked_request().map(|r| r.wait)
+    }
+
+    /// 카드 안의 선택지를 누르면 그 카드부터 고른다.
+    pub(crate) fn pick_wait(&mut self, wait: &Wait, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.requests().iter().position(|r| r.wait == *wait);
+        if let Some(at) = found {
+            self.approvals.act = None;
+            self.pick_request(at, window, cx);
+        }
+    }
+
     /// 고른 요청이 낱말을 적어야 허용되는지
     pub(crate) fn inbox_risk(&self) -> Option<String> {
         self.in_inbox().then(|| self.picked_request()?.risk)?
@@ -613,10 +727,26 @@ impl Jihwi {
         };
         if right != 0 {
             let last = request.acts.len() - 1;
+            if !request.questions.is_empty() && self.approvals.act.is_none() {
+                // 선택지에서 단추로 나온다. 오른쪽 끝이 보내기다.
+                self.approvals.act = Some(if right > 0 { last } else { 0 });
+                cx.notify();
+                return;
+            }
             let act = self.act_at(request).saturating_add_signed(right).min(last);
             self.approvals.act = Some(act);
             cx.notify();
             return;
+        }
+        if !request.questions.is_empty() {
+            // 단추에 있었으면 보던 선택지로 돌아간다.
+            if self.approvals.act.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.step_choice(down, window, cx) {
+                return;
+            }
         }
         let at = at.saturating_add_signed(down).min(list.len() - 1);
         self.pick_request(at, window, cx);
@@ -645,8 +775,13 @@ impl Jihwi {
         let Some(request) = self.picked_request() else {
             return;
         };
+        let chooses = !request.questions.is_empty();
+        if chooses && self.approvals.act.is_none() {
+            self.enter_choice(window, cx);
+            return;
+        }
         let act = self.act_at(&request);
-        if matches!(request.acts[act].1, Do::Allow | Do::Refuse) {
+        if !chooses && matches!(request.acts[act].1, Do::Allow | Do::Refuse) {
             self.works.warning = Some(Alert::info("허용은 ⌘Y, 거부는 ⌘⇧Y"));
             cx.notify();
             return;
@@ -709,6 +844,14 @@ impl Jihwi {
         self.works.warning = None;
         let who = list[at].who.clone();
         self.approvals.at = at;
+        if act == Do::Reply {
+            self.pick_wait(wait, window, cx);
+            if !self.send_choice(window, cx) {
+                cx.notify();
+                return;
+            }
+            self.refresh(cx);
+        }
         match (wait, act) {
             (_, Do::See) => return self.see_request(wait, window, cx),
             (Wait::Ask(address, id), Do::Allow | Do::Refuse) => {
@@ -728,9 +871,14 @@ impl Jihwi {
                 self.runs.look_at(id, part + 1);
                 self.turn_run(cx);
             }
-            (Wait::Merge(id), Do::Merge) => {
+            (Wait::Merge(id), Do::Merge | Do::Pull) => {
                 self.open_run_at(&id.clone(), 0, window, cx);
-                self.ask_end(End::Merge, cx);
+                let end = if act == Do::Pull {
+                    End::Pull
+                } else {
+                    End::Merge
+                };
+                self.ask_end(end, cx);
                 return;
             }
             (Wait::Care(address), Do::Carry) => {
@@ -749,6 +897,13 @@ impl Jihwi {
             (Wait::Land(folder), Do::Merge) => self.land(folder, cx),
             (Wait::Land(folder), Do::Carry) => self.send_clash(folder, cx),
             (Wait::Land(folder), Do::Pass) => self.skip_land(folder),
+            (Wait::Land(folder), Do::Resume) => return self.carry_on(folder, window, cx),
+            (Wait::Land(folder), Do::Drop) => return self.ask_discard(folder, window, cx),
+            (Wait::Undo(commit), Do::Undo | Do::Carry) => {
+                self.undo_landed(commit, act == Do::Carry, cx);
+            }
+            (Wait::Undo(commit), Do::Recheck) => self.recheck_landed(commit, cx),
+            (Wait::Undo(commit), Do::Pass) => self.leave_landed(commit),
             (Wait::Later(id), Do::Drop) => self.drop_later(id, cx),
             (Wait::Later(id), Do::Now) => self.press_later(id, window, cx),
             (Wait::Care(address), Do::Pass) => {
@@ -829,7 +984,7 @@ impl Jihwi {
                     self.show_session(&address, window, cx);
                 }
             }
-            Wait::Memory(..) => {}
+            Wait::Memory(..) | Wait::Undo(_) => {}
         }
         cx.notify();
     }
@@ -876,7 +1031,9 @@ impl Jihwi {
             0 => "지금은 없습니다. 세션이나 봇이 물으면 여기에 모입니다.".to_owned(),
             _ => format!("{count}개가 답을 기다립니다. 여기서 바로 답할 수 있습니다."),
         };
-        let field = list.get(picked).is_some_and(|r| r.risk.is_some());
+        let field = list
+            .get(picked)
+            .is_some_and(|r| r.risk.is_some() || !r.questions.is_empty());
         let rows: Vec<_> = list
             .iter()
             .enumerate()
@@ -923,6 +1080,7 @@ impl Jihwi {
                         .when(list.is_empty(), |el| {
                             let what = [
                                 "세션이 명령을 실행하거나 파일을 고쳐도 되는지 물을 때",
+                                "세션이 어느 쪽으로 할지 골라 달라고 할 때",
                                 "봇이 다음 지시나 워크플로우를 제안할 때, 일을 끝내지 못했을 때",
                                 "봇이 다음에도 쓸 것을 기억해도 되는지 물을 때",
                                 "나눈 작업의 단계를 확인할 때",
@@ -970,7 +1128,11 @@ impl Jihwi {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = color(theme.muted);
-        let focus = on.then(|| self.act_at(request));
+        let chooses = !request.questions.is_empty();
+        let focus = match chooses {
+            true => self.approvals.act.filter(|_| on),
+            false => on.then(|| self.act_at(request)),
+        };
         let main = request.yes();
         let ready = request
             .risk
@@ -982,7 +1144,11 @@ impl Jihwi {
                 true => Look::Main,
                 false => Look::Plain,
             };
-            let dim = *act == Do::Allow && !ready;
+            let dim = match act {
+                Do::Allow => !ready,
+                Do::Reply => !(on && self.choice_ready(&request.questions)),
+                _ => false,
+            };
             let (back, ink) = look.inks(theme);
             div()
                 .id(SharedString::from(format!("ask-{at}-{j}")))
@@ -1066,13 +1232,18 @@ impl Jihwi {
                             .child(request.kind),
                     ),
             )
-            .child(
-                div()
+            .child(match chooses {
+                true => {
+                    let wait = Some((at, request.wait.clone()));
+                    self.render_choice(&request.questions, on, wait, theme, cx)
+                }
+                false => div()
                     .text_size(px(14.0))
                     .line_height(px(21.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(request.title.clone()),
-            )
+                    .child(request.title.clone())
+                    .into_any_element(),
+            })
             .when(!request.detail.trim().is_empty(), |el| {
                 el.child(
                     div()

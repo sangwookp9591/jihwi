@@ -9,6 +9,7 @@ use std::{
     time::Instant,
 };
 
+use anyhow::Context as _;
 use gpui::{AnyWindowHandle, AppContext, HeadlessAppContext, WindowHandle, px, size};
 use jihwi_app::{
     command::{
@@ -27,10 +28,10 @@ use jihwi_core::{
     planner,
     routing::Rules,
     run::{Journal, Phase, Run},
-    session::{self, Agent, Ask, Choice, Provider, Update, Wants},
+    session::{self, Agent, Ask, Choice, Pick, Provider, Question, Update, Wants},
     transcript::{Usage, Vital},
     verify::Outcome,
-    workflow::{Fire, Library, Trigger, example},
+    workflow::{Fire, Library, Trigger, Workflow, example},
     worktree::Clash,
 };
 
@@ -440,7 +441,9 @@ fn ground(
     out: &std::path::Path,
     name: &str,
 ) -> anyhow::Result<()> {
-    let home = std::env::temp_dir().join(format!("jihwi-preview-ground-{}", std::process::id()));
+    let home = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("jihwi-preview-ground-{}", std::process::id()));
     let top = home.join("shop");
     std::fs::create_dir_all(top.join("src"))?;
     std::fs::write(
@@ -476,6 +479,9 @@ fn ground(
     let started = seats.clone();
     let mut kept = jihwi_core::settings::Settings::default();
     let check = "cargo test".to_owned();
+    // 켜면 따로 합쳐 본 곳에서는 통과하고 원래 폴더에서만 실패한다.
+    let apart = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (passes, real) = (apart.clone(), top.clone());
     kept.folder_checks.insert(top.display().to_string(), check);
     kept.save(&home.join("settings.json"))?;
     window.update(cx, |view, _, cx| {
@@ -486,7 +492,14 @@ fn ground(
             }),
             Arc::new(|_| Ok(())),
             Arc::new(|_| Ok(Vec::new())),
-            Arc::new(|_, _, _| {
+            Arc::new(move |_, cwd, _| {
+                let passes = passes.load(std::sync::atomic::Ordering::Relaxed);
+                if passes && cwd != real {
+                    return Ok(Outcome {
+                        code: Some(0),
+                        output: "test result: ok. 42 passed".into(),
+                    });
+                }
                 Ok(Outcome {
                     code: Some(101),
                     output: "test cart::total_after_coupon ... FAILED\n\ntest result: FAILED. 41 passed; 1 failed".into(),
@@ -553,6 +566,34 @@ fn ground(
     cx.run_until_parked();
     press(cx, Box::new(command::Approve))?;
     shot(cx, "ground-failed")?;
+    apart.store(true, std::sync::atomic::Ordering::Relaxed);
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    press(cx, Box::new(command::Approve))?;
+    for again in [true, false] {
+        for _ in 0..8 {
+            // 뒤늦게 시작한 세션도 쉬게 해야 그 폴더에 합칠 수 있다.
+            for (at, (_, sink)) in seats.lock().unwrap().iter().enumerate() {
+                let address = ["claude:coupon", "claude:pay"][at.min(1)].into();
+                sink(Update::Started {
+                    address,
+                    model: None,
+                });
+                sink(Update::Idle);
+            }
+            tick(cx)?;
+            cx.advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        // 처음 누르면 새로 나온 카드를 고르고, 다시 눌러야 합친다.
+        for _ in 0..if again { 2 } else { 0 } {
+            cx.capture_screenshot(any)?;
+            cx.advance_clock(std::time::Duration::from_secs(1));
+            press(cx, Box::new(command::Approve))?;
+        }
+    }
+    press(cx, Box::new(command::Inbox))?;
+    press(cx, Box::new(command::Inbox))?;
+    shot(cx, "ground-undo")?;
     // 지어낸 열쇠를 커밋한 세션이 올려도 되는지 묻는다.
     {
         let seats = seats.lock().unwrap();
@@ -574,6 +615,95 @@ fn ground(
     cx.run_until_parked();
     tick(cx)?;
     shot(cx, "ground-push")?;
+    {
+        let seats = seats.lock().unwrap();
+        let (cwd, sink) = &seats[0];
+        std::fs::write(cwd.join("src/pay.rs"), "// 실패 문구를 고침\n")?;
+        sink(Update::Settled("push".into()));
+        sink(Update::Idle);
+    }
+    cx.run_until_parked();
+    begin(cx, "장바구니를 새로 고쳐도 남아 있게 해줘")?;
+    press(cx, Box::new(Open))?;
+    let question = |text: &str, many, options: &[(&str, &str)]| Question {
+        id: text.into(),
+        text: text.into(),
+        options: options
+            .iter()
+            .map(|(label, about)| Pick {
+                label: (*label).into(),
+                about: (*about).into(),
+            })
+            .collect(),
+        many,
+        secret: false,
+    };
+    if let Some((_, sink)) = seats.lock().unwrap().last() {
+        sink(Update::Started {
+            address: "claude:keep".into(),
+            model: None,
+        });
+        sink(Update::Working);
+        sink(Update::Text(
+            "장바구니는 지금 메모리에만 있습니다. 어디에 둘지 정해 주시면 이어서 만들겠습니다."
+                .into(),
+        ));
+        sink(Update::Ask(Ask {
+            id: "where".into(),
+            title: "장바구니를 어디에 저장할까요?".into(),
+            detail: String::new(),
+            risk: None,
+            wants: Wants::Choose(vec![
+                question(
+                    "장바구니를 어디에 저장할까요?",
+                    false,
+                    &[
+                        (
+                            "브라우저",
+                            "서버를 고치지 않아도 되지만 다른 기기에서는 비어 있음",
+                        ),
+                        (
+                            "서버 DB",
+                            "로그인하면 어느 기기에서나 같지만 표를 새로 만들어야 함",
+                        ),
+                    ],
+                ),
+                question(
+                    "무엇을 함께 남길까요?",
+                    true,
+                    &[("쿠폰", ""), ("배송 요청 사항", ""), ("최근 본 상품", "")],
+                ),
+            ]),
+        }));
+    }
+    cx.run_until_parked();
+    shot(cx, "ground-ask")?;
+    press(cx, Box::new(MoveDown))?;
+    press(cx, Box::new(Open))?;
+    press(cx, Box::new(Open))?;
+    press(cx, Box::new(MoveDown))?;
+    press(cx, Box::new(Open))?;
+    shot(cx, "ground-ask-picked")?;
+    press(cx, Box::new(command::Inbox))?;
+    shot(cx, "ground-ask-inbox")?;
+    // 끝낸 세션이 합치지 않고 남긴 작업
+    if let Some((cwd, sink)) = seats.lock().unwrap().last() {
+        std::fs::write(cwd.join("src/keep.rs"), "pub fn keep() {}\n")?;
+        sink(Update::Settled("where".into()));
+        sink(Update::Idle);
+    }
+    cx.run_until_parked();
+    press(cx, Box::new(command::Dismiss))?;
+    press(cx, Box::new(Delete))?;
+    window.update(cx, |view, window, cx| view.type_text("삭제", window, cx))?;
+    cx.run_until_parked();
+    press(cx, Box::new(Open))?;
+    for _ in 0..6 {
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        tick(cx)?;
+    }
+    press(cx, Box::new(command::Inbox))?;
+    shot(cx, "ground-left")?;
     std::fs::remove_dir_all(&home).ok();
     Ok(())
 }
@@ -797,6 +927,166 @@ fn errands(file: &Path, home: &Path, shop: &Path) -> anyhow::Result<()> {
         "환불 문구 바꾸기",
     )?;
     library.teach("manager", "용어집은 docs/terms.md에 있다")?;
+    Ok(())
+}
+
+/// 라벨이 붙은 이슈를 맡아 고치고 PR을 만들지 묻는 데까지 찍는다. gh와 원격은 가짜다.
+fn issues(
+    cx: &mut HeadlessAppContext,
+    theme: Theme,
+    out: &std::path::Path,
+    name: &str,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("jihwi-preview-issues-{}", std::process::id()));
+    let top = home.join("shop");
+    std::fs::create_dir_all(top.join("src"))?;
+    std::fs::write(
+        top.join("src/cart.rs"),
+        "pub fn total() -> u32 {\n    0\n}\n",
+    )?;
+    let url = "https://github.com/acme/shop.git";
+    let far = format!("url.{}.insteadOf", home.join("far.git").display());
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["init", "-q", "--bare", "-b", "main", "../far.git"],
+        &["config", "user.name", "preview"],
+        &["config", "user.email", "preview@example.com"],
+        &["config", &far, url],
+        &["remote", "add", "origin", url],
+        &["add", "-A"],
+        &["commit", "-qm", "처음"],
+        &["push", "-q", "origin", "main"],
+    ] {
+        let mut git = std::process::Command::new("git");
+        let git = git.arg("-C").arg(&top).args(args).status()?;
+        anyhow::ensure!(git.success(), "git {args:?}");
+    }
+    let gh = home.join("gh");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/sh
+case "$1 $2" in
+"issue list") echo '[{"number":128,"title":"쿠폰을 쓰면 합계가 0원으로 보임","url":"https://github.com/acme/shop/issues/128","body":"쿠폰 코드를 넣으면 합계가 0원이 됩니다.","author":{"login":"buyer"}},{"number":131,"title":"주문 내역 날짜가 하루 늦음","url":"https://github.com/acme/shop/issues/131","body":"","author":{"login":"buyer"}}]';;
+"pr create") echo https://github.com/acme/shop/pull/140;;
+esac
+"#,
+    )?;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))?;
+    let library = Library::new(home.join("home"));
+    library.save(&Workflow::parse(
+        "issue-to-pr",
+        &format!(
+            r#"name = "GitHub 이슈 처리"
+about = "라벨이 붙은 이슈를 고친다."
+folder = "{}"
+enabled = true
+[[triggers]]
+kind = "issue"
+label = "jihwi"
+[[steps]]
+key = "fix"
+title = "고치고 테스트 더하기"
+task = "이슈를 고치고 같은 문제를 잡는 테스트를 더해"
+check = "cargo test"
+"#,
+            top.display()
+        ),
+    )?)?;
+    let window = show(cx, &sample(), theme)?;
+    let any = window.into();
+    let seats: Arc<Mutex<Vec<(PathBuf, Sink)>>> = Arc::default();
+    let started = seats.clone();
+    window.update(cx, |view, _, cx| {
+        view.replace_backend(
+            Box::new(move |spec, sink| {
+                started.lock().unwrap().push((spec.cwd.clone(), sink));
+                Ok(Box::new(Still))
+            }),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| Ok(Vec::new())),
+            Arc::new(|_, _, _| {
+                Ok(Outcome {
+                    code: Some(0),
+                    output: "test result: ok. 42 passed".into(),
+                })
+            }),
+        );
+        view.replace_gh(jihwi_core::github::Gh(gh.clone()));
+        view.set_models(models(), cx);
+        view.load_runs(&home.join("runs.sqlite"), home.join("grounds"));
+        view.load_flows(home.join("home"), None, cx);
+    })?;
+    let shot = |cx: &mut HeadlessAppContext, file: &str| {
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+        anyhow::Ok(())
+    };
+    let press = |cx: &mut HeadlessAppContext, action: Box<dyn gpui::Action>| {
+        cx.update_window(any, |_, window, cx| window.dispatch_action(action, cx))?;
+        cx.run_until_parked();
+        anyhow::Ok(())
+    };
+    let tick = |cx: &mut HeadlessAppContext| {
+        for _ in 0..4 {
+            window.update(cx, |view, _, cx| view.flow_tick(&jiff::Zoned::now(), cx))?;
+            cx.run_until_parked();
+            cx.advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        anyhow::Ok(())
+    };
+    tick(cx)?;
+    press(cx, Box::new(command::Flows))?;
+    shot(cx, "issue-flow")?;
+    press(cx, Box::new(command::MoveRight))?;
+    for _ in 0..5 {
+        press(cx, Box::new(MoveUp))?;
+    }
+    shot(cx, "issue-start")?;
+    press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(command::Flows))?;
+    press(cx, Box::new(command::NewWork))?;
+    for _ in 0..3 {
+        press(cx, Box::new(MoveDown))?;
+    }
+    shot(cx, "issue-new")?;
+    press(cx, Box::new(Open))?;
+    shot(cx, "issue-example")?;
+    for _ in 0..3 {
+        press(cx, Box::new(Dismiss))?;
+    }
+    {
+        let seats = seats.lock().unwrap();
+        let (cwd, sink) = seats.first().context("이슈를 맡지 않음")?;
+        std::fs::write(
+            cwd.join("src/cart.rs"),
+            "pub fn total(coupon: u32) -> u32 {\n    100 - coupon\n}\n",
+        )?;
+        sink(Update::Started {
+            address: "claude:issue".into(),
+            model: None,
+        });
+        sink(Update::Working);
+        sink(Update::Text(
+            "쿠폰을 뺀 합계를 보여 주게 고쳤습니다.".into(),
+        ));
+        sink(Update::Idle);
+    }
+    tick(cx)?;
+    press(cx, Box::new(command::Inbox))?;
+    tick(cx)?;
+    shot(cx, "issue-inbox")?;
+    press(cx, Box::new(command::Approve))?;
+    tick(cx)?;
+    shot(cx, "issue-confirm")?;
+    press(cx, Box::new(Open))?;
+    tick(cx)?;
+    shot(cx, "issue-done")?;
+    std::fs::remove_dir_all(&home).ok();
     Ok(())
 }
 
@@ -1124,6 +1414,7 @@ struct Still;
 impl Agent for Still {
     fn send(&self, _: &str) {}
     fn answer(&self, _: &str, _: bool) {}
+    fn reply(&self, _: &str, _: &[Vec<String>]) {}
     fn interrupt(&self) {}
     fn close(&self) {}
     fn closed(&self) -> bool {
@@ -1225,6 +1516,9 @@ fn main() -> anyhow::Result<()> {
         }
         if wants("ground") {
             ground(&mut cx, theme, &out, name)?;
+        }
+        if wants("issues") {
+            issues(&mut cx, theme, &out, name)?;
         }
         if wants("flows") {
             flows(&mut cx, theme, &out, name)?;

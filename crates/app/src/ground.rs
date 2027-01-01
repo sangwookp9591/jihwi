@@ -27,9 +27,13 @@ use crate::{
     inbox::Wait,
     progress::{Progress, RunCheck},
     theme::{Tone, tone},
+    undo::{clash_text, joining},
     view::{Jihwi, one_line},
     work::{Draft, DraftPanel, Mode},
 };
+
+/// 세션 목록을 다 읽었다고 볼 때까지의 시간(초)
+const SETTLED: u64 = 3;
 
 /// 두 worktree를 견주는 간격(초)
 const COMPARE: u64 = 10;
@@ -57,6 +61,7 @@ impl Site {
 
 /// 따로 만든 worktree에서 끝낸 작업
 pub(crate) struct Land {
+    /// 세션을 끝냈으면 비어 있다.
     pub address: String,
     pub home: Home,
     /// 바뀌는 양
@@ -71,11 +76,13 @@ pub(crate) struct Land {
 #[derive(Default)]
 pub(crate) struct Grounds {
     /// 쉬는 세션의 worktree. 합칠 것이 없거나 아직 모르면 비어 있다.
-    lands: HashMap<PathBuf, Option<Land>>,
+    pub lands: HashMap<PathBuf, Option<Land>>,
     /// 세션용 worktree와 그것이 갈라져 나온 폴더
     origins: HashMap<PathBuf, PathBuf>,
     /// 지금 합치는 worktree
-    landing: Option<PathBuf>,
+    pub landing: Option<PathBuf>,
+    /// 합친 결과를 확인하거나 되돌리는 중인 저장소
+    pub settling: Option<PathBuf>,
     /// worktree를 만드는 중인 새 작업
     making: HashSet<String>,
     /// 시작하지 못해 사람이 볼 때까지 멈춘 것
@@ -121,6 +128,7 @@ impl Jihwi {
     pub(crate) fn ground_tick(&mut self, cx: &mut Context<Self>) {
         self.start_later(cx);
         self.watch_lands(cx);
+        self.watch_landed(cx);
         self.watch_overlaps(cx);
         self.watch_sends(cx);
         self.grounds.ticks += 1;
@@ -511,7 +519,7 @@ impl Jihwi {
     }
 
     /// 세션이 쉬고 있고 앱이 확인할 것도 남지 않았는지
-    fn rested(&self, node: &Node) -> bool {
+    pub(crate) fn rested(&self, node: &Node) -> bool {
         let address = &node.address;
         let mut errands = self.errands().iter();
         let errand = errands.find(|e| e.owner.as_ref() == Some(address));
@@ -549,6 +557,15 @@ impl Jihwi {
             entry.0.clone_from(&node.address);
             entry.2 &= rest;
         }
+        // 켠 직후에는 세션 목록이 아직 비어 있을 수 있다.
+        if self.grounds.ticks >= SETTLED {
+            let entries = std::fs::read_dir(&sessions).into_iter().flatten();
+            for folder in entries.flatten().map(|e| e.path()) {
+                if folder.is_dir() && !seen.contains_key(&folder) {
+                    seen.insert(folder.clone(), (String::new(), folder, true));
+                }
+            }
+        }
         let landing = self.grounds.landing.clone();
         self.grounds.lands.retain(|folder, _| {
             seen.get(folder).is_some_and(|(_, _, rest)| *rest) || landing.as_ref() == Some(folder)
@@ -563,13 +580,23 @@ impl Jihwi {
             }
             self.grounds.lands.insert(folder.clone(), None);
             let (title, grounds) = (self.land_title(&address), grounds.clone());
+            let ended = address.is_empty();
             cx.spawn(async move |this, cx| {
                 let found = cx
                     .background_spawn(async move {
                         let (at, home) = worktree::home_of(&cwd, &grounds)?;
+                        if ended {
+                            // 원래 저장소가 없어졌으면 합칠 곳도 지울 곳도 없다.
+                            home.top.is_dir().then_some(())?;
+                            let stat = match home.left(&at, &title) {
+                                Ok(stat) => amount(&stat?),
+                                Err(e) => format!("변경을 읽지 못함. {e:#}"),
+                            };
+                            return Some((home, stat));
+                        }
                         home.branch.as_ref()?;
                         let stat = home.pending(&at, &title).ok()??;
-                        Some((home, stat))
+                        Some((home, amount(&stat)))
                     })
                     .await;
                 this.update(cx, |this, cx| {
@@ -581,7 +608,7 @@ impl Jihwi {
                         *land = Some(Land {
                             address,
                             home,
-                            stat: amount(&stat),
+                            stat,
                             clash: None,
                             why: None,
                             later: false,
@@ -599,6 +626,15 @@ impl Jihwi {
         let name = self.node(address).map(|n| one_line(&n.label));
         let name = name.unwrap_or_else(|| "세션의 작업".into());
         name.chars().take(60).collect()
+    }
+
+    /// 작업의 이름. 세션을 끝냈으면 시킨 일로 부른다.
+    pub(crate) fn land_name(&self, land: &Land) -> String {
+        let task = one_line(&land.home.task);
+        match self.node(&land.address) {
+            None if !task.is_empty() => task.chars().take(60).collect(),
+            _ => self.land_title(&land.address),
+        }
     }
 
     /// 합친 상태에서 돌릴 명령. 세션에 정한 것이 먼저다.
@@ -632,7 +668,11 @@ impl Jihwi {
             self.works.warning = Some(why.into());
             return;
         }
-        let (home, title) = (land.home.clone(), self.land_title(&land.address));
+        if self.settling(&land.home.top) {
+            self.works.warning = Some("앞에서 합친 결과를 확인하는 중. 끝난 뒤에 다시".into());
+            return;
+        }
+        let (home, title) = (land.home.clone(), self.land_name(land));
         let command = self.land_check(land);
         let check = checker(self.run.clone(), command.clone());
         let name = folder.file_name().unwrap_or_default();
@@ -642,11 +682,15 @@ impl Jihwi {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (at, name) = (folder.clone(), title.clone());
-            let landed = cx
-                .background_spawn(async move { home.land(&at, &name, &place, check) })
+            let (landed, joined) = cx
+                .background_spawn(async move {
+                    joining(&home.repo(), || home.land(&at, &name, &place, check))
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.grounds.landing = None;
+                let (name, command_too) = (title.clone(), command.clone());
+                this.keep_landed(joined, name, command_too, Some(folder.clone()));
                 this.landed(&folder, &title, command, landed);
                 cx.notify();
             })
@@ -705,22 +749,9 @@ impl Jihwi {
         let Some(land) = self.land_at(folder) else {
             return;
         };
-        let Some(clash) = &land.clash else {
+        let Some(text) = clash_text(land) else {
             return;
         };
-        let onto = land.home.branch.clone().unwrap_or_default();
-        let what = match &clash.why[..] {
-            "" => format!("{onto}에 합치다 충돌했습니다. {}", clash.reason()),
-            why => format!("{onto}에 합친 상태에서 완료 명령이 실패했습니다.\n{why}"),
-        };
-        let text = format!(
-            "이 작업의 결과를 {what}\n\n\
-             이 폴더에서 `git merge {}`를 실행해 그사이 들어온 변경을 합치고 고치세요. \
-             `git log`와 `git show`로 양쪽이 무엇을 왜 바꿨는지 확인하고 두 변경이 모두 살아 있게 하세요. \
-             한쪽을 버려야만 하면 무엇을 왜 버렸는지 답에 적으세요. 다 고치면 커밋하세요. \
-             다른 폴더나 브랜치는 건드리지 마세요. 합치는 것은 앱이 다시 합니다.",
-            clash.head
-        );
         let address = land.address.clone();
         // 고치고 나면 다시 묻는다.
         self.skip_land(folder);

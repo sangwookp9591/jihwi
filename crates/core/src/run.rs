@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     audit,
     budget::BudgetState,
+    github::Issue,
     ledger::{HandoffRecord, LEDGER_RETENTION_DAYS, Packet, RuleEntry, WorkEvent},
     plan::{Assigned, DEBATERS, Flow, Kind, Pattern, Plan, Step},
     review::{self, Verdict},
@@ -225,6 +226,10 @@ pub struct Origin {
     pub reply: Option<String>,
     /// 봇이 문제를 찾은 세션
     pub back: Option<String>,
+    /// 이 작업을 시작한 GitHub 이슈
+    pub issue: Option<Issue>,
+    /// 끝맺으며 만든 PR의 주소
+    pub pull: Option<String>,
 }
 
 /// 문제없이 끝난 결과를 누가 합치는지. 앞 버전이 쓴 `true`와 `false`도 읽는다.
@@ -456,7 +461,11 @@ impl Run {
     /// 지난 실행의 `from` 앞 결과를 그대로 쓰고 그 단계부터 다시 한다.
     pub fn again(&self, id: String, from: usize, repo: Option<Repo>) -> Self {
         let mut run = Self::new(id, self.plan.clone(), self.root.clone(), repo);
-        run.origin = self.origin.clone().map(|o| Origin { landed: None, ..o });
+        run.origin = self.origin.clone().map(|o| Origin {
+            landed: None,
+            pull: None,
+            ..o
+        });
         let mut redo = BTreeSet::from([from]);
         for (at, step) in self.plan.steps.iter().enumerate() {
             if !redo.is_disjoint(&step.after) {
@@ -477,6 +486,39 @@ impl Run {
     /// 파일을 바꾼 단계가 있는지
     pub fn changed(&self) -> bool {
         self.parts.iter().any(|p| p.changed)
+    }
+
+    /// PR로 답할 이슈. 저장소가 아니면 올릴 브랜치가 없다.
+    pub fn issue(&self) -> Option<&Issue> {
+        let origin = self.origin.as_ref().filter(|_| self.repo.is_some());
+        origin?.issue.as_ref()
+    }
+
+    /// PR의 브랜치, 제목, 본문. 본문에는 앱이 아는 것만 적고 세션이 한 말은 옮기지 않는다.
+    pub fn pull_text(&self) -> Option<(String, String, String)> {
+        let (issue, origin) = (self.issue()?, self.origin.as_ref()?);
+        let branch = format!("jihwi/issue-{}-{}", issue.number, origin.number);
+        let words: Vec<_> = issue.title.split_whitespace().collect();
+        let title = format!("{} (#{})", words.join(" "), issue.number);
+        let steps = self.plan.steps.iter().zip(&self.parts);
+        let steps = steps.filter(|(_, part)| part.changed).map(|(step, part)| {
+            let how = match part.phase {
+                Phase::Passed => {
+                    let command = step.check.as_deref().unwrap_or_default();
+                    format!("`{}` 통과", command.trim().replace('`', "'"))
+                }
+                _ => "명령으로 확인하지 않음".to_owned(),
+            };
+            format!("- {}: {how}", step.title)
+        });
+        let steps: Vec<_> = steps.collect();
+        let body = format!(
+            "Closes #{}\n\n바꾼 단계\n{}\n\nJihwi의 워크플로우 `{}`로 만들고 사람이 확인해 올렸습니다.",
+            issue.number,
+            steps.join("\n"),
+            origin.name.replace('`', "'"),
+        );
+        Some((branch, title, body))
     }
 
     /// 사람이 보지 않고 합쳐도 되는지
@@ -505,6 +547,9 @@ impl Run {
             }
         }
         why.dedup();
+        if self.issue().is_some() {
+            why.push("GitHub 이슈로 시작해 사람이 PR을 올려야 함".into());
+        }
         why
     }
 

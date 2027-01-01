@@ -7,6 +7,7 @@ pub mod cron;
 pub mod edit;
 pub mod errand;
 pub mod flowlog;
+pub mod github;
 pub mod graph;
 pub mod hook;
 pub mod host;
