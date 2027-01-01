@@ -100,6 +100,8 @@ pub struct Settings {
     pub qas: BTreeMap<String, qa::Plan>,
     /// 폴더마다 적어 둔 QA 안내. 실행 방법과 볼 주소다.
     pub qa_guides: BTreeMap<String, String>,
+    /// 통과한 QA가 안내에 더하자고 한 것. 폴더는 `qa_guides`와 같게 적는다.
+    pub qa_tips: BTreeMap<String, qa::Tip>,
     /// 봇이 맡은 세션들. 봇의 ID로 찾는다.
     pub groups: BTreeMap<String, keeper::Group>,
     /// 봇이 직접 하는 세션과 그 봇의 ID
@@ -139,6 +141,7 @@ impl Default for Settings {
             reviews: BTreeMap::new(),
             qas: BTreeMap::new(),
             qa_guides: BTreeMap::new(),
+            qa_tips: BTreeMap::new(),
             groups: BTreeMap::new(),
             hands: BTreeMap::new(),
             folder_checks: BTreeMap::new(),

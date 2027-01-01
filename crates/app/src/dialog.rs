@@ -151,7 +151,7 @@ impl Jihwi {
     pub(crate) fn in_dialog(&self) -> bool {
         matches!(
             self.works.mode,
-            Mode::Confirm(_) | Mode::Check { .. } | Mode::Guide(_)
+            Mode::Confirm(_) | Mode::Check { .. } | Mode::Guide(..)
         )
     }
 
@@ -279,7 +279,7 @@ impl Jihwi {
                 Some("완료를 확인할 명령".to_owned()),
                 vec![press("확인하기", Look::Main, true, theme, open)],
             ),
-            Mode::Guide(folder) => (
+            Mode::Guide(folder, _) => (
                 Role::Dialog,
                 "QA하는 쪽에 알려 줄 것".to_owned(),
                 vec![

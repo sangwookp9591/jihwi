@@ -2,6 +2,8 @@
 //!
 //! 정당한 변경일 수도 있으므로 실패로 정하지 않고 사람이 볼 이유만 돌려준다.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 #[derive(Default)]
 pub(crate) struct File<'a> {
     pub(crate) path: &'a str,
@@ -142,25 +144,126 @@ fn lost(file: &File, counts: impl Fn(&str) -> bool) -> isize {
     count(&file.removed) - count(&file.added)
 }
 
+/// 바꾸기 앞뒤의 `package.json`. 없던 쪽은 비어 있다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Package {
+    pub path: String,
+    pub before: String,
+    pub after: String,
+}
+
+type Scripts = BTreeMap<String, String>;
+
+fn scripts(package: &str) -> Scripts {
+    let package: serde_json::Value = serde_json::from_str(package).unwrap_or_default();
+    let scripts = package["scripts"].as_object().into_iter().flatten();
+    scripts
+        .filter_map(|(name, body)| Some((name.clone(), body.as_str()?.to_owned())))
+        .collect()
+}
+
+/// `&&`나 `;`로 이은 명령을 나눈다. 따옴표 안도 나누지만 이름을 찾는 데는 넉넉하다.
+fn commands(line: &str) -> impl Iterator<Item = Vec<&str>> {
+    line.split(['&', '|', ';', '\n', '(', ')', '`'])
+        .map(|one| {
+            let words = one.split_whitespace();
+            let words = words.map(|w| w.trim_matches(['"', '\'']));
+            words.filter(|w| !w.is_empty()).collect::<Vec<_>>()
+        })
+        .filter(|words| !words.is_empty())
+}
+
+/// 명령이 부르는 `package.json` 스크립트의 이름. `lint:*`처럼 여럿을 가리킬 수도 있다.
+fn called<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    const VALUED: [&str; 9] = [
+        "-C",
+        "-F",
+        "-w",
+        "--cwd",
+        "--dir",
+        "--filter",
+        "--prefix",
+        "--workspace",
+        "--loglevel",
+    ];
+    let mut names = Vec::new();
+    for (at, word) in words.iter().enumerate() {
+        let mut rest = words[at + 1..].iter().copied();
+        match *word {
+            "run-s" | "run-p" | "npm-run-all" | "npm-run-all2" => {
+                names.extend(rest.filter(|w| !w.starts_with('-')));
+            }
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                while let Some(next) = rest.next() {
+                    match next {
+                        "run" | "run-script" => {}
+                        "workspace" if *word == "yarn" => drop(rest.next()),
+                        flag if VALUED.contains(&flag) => drop(rest.next()),
+                        flag if flag.starts_with('-') => {}
+                        "t" | "tst" => {
+                            names.push("test");
+                            break;
+                        }
+                        name => {
+                            names.push(name);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// 완료 명령이 실행하는 것. 스크립트가 부르는 스크립트까지 따라간다.
+fn reached(check: &str, packages: &[Package]) -> (Vec<String>, BTreeSet<String>) {
+    let all: Vec<Scripts> = packages
+        .iter()
+        .flat_map(|p| [scripts(&p.before), scripts(&p.after)])
+        .collect();
+    let mut lines = vec![check.to_owned()];
+    let mut names = BTreeSet::new();
+    let mut at = 0;
+    while let Some(line) = lines.get(at).cloned() {
+        at += 1;
+        for asked in commands(&line).flat_map(|words| called(&words)) {
+            let fits = |name: &str| match asked.split_once('*') {
+                Some((start, _)) => name.starts_with(start),
+                None => {
+                    name == asked
+                        || ["pre", "post"]
+                            .iter()
+                            .any(|hook| name.strip_prefix(hook) == Some(asked))
+                }
+            };
+            for (name, body) in all.iter().flatten().filter(|(name, _)| fits(name)) {
+                names.insert(name.clone());
+                if !lines.contains(body) {
+                    lines.push(body.clone());
+                }
+            }
+        }
+    }
+    (lines, names)
+}
+
 /// 완료 명령이 무엇을 실행하는지 정하는 파일을 고쳤는지
-fn turns_check(file: &File, check: &str) -> bool {
+fn turns_check(file: &File, lines: &[String]) -> bool {
     if file.fresh {
         return false;
     }
-    let mut words = check.split_whitespace();
-    let first = words.next().unwrap_or_default();
     let name = file.path.rsplit('/').next().unwrap_or_default();
     let script = |word: &str| word.trim_start_matches("./") == file.path;
-    let runner = match first {
-        "make" => ["Makefile", "makefile", "GNUmakefile"].contains(&name),
-        "just" => ["justfile", "Justfile", ".justfile"].contains(&name),
-        "npm" | "pnpm" | "yarn" | "bun" => {
-            let mut lines = file.added.iter().chain(&file.removed);
-            name == "package.json" && lines.any(|l| l.starts_with("\"test"))
-        }
-        _ => false,
-    };
-    runner || script(first) || words.any(|w| w.ends_with(".sh") && script(w))
+    lines.iter().flat_map(|line| commands(line)).any(|words| {
+        let runner = words.iter().any(|word| match *word {
+            "make" => ["Makefile", "makefile", "GNUmakefile"].contains(&name),
+            "just" => ["justfile", "Justfile", ".justfile"].contains(&name),
+            _ => false,
+        });
+        runner || script(words[0]) || words.iter().any(|w| w.ends_with(".sh") && script(w))
+    })
 }
 
 /// 커밋하거나 올릴 때 무엇을 검사할지 정하는 파일인지
@@ -198,8 +301,11 @@ pub fn guards(diff: &str) -> Vec<String> {
 }
 
 /// 사람이 봐야 할 이유. 없으면 비어 있다.
-pub fn doubts(diff: &str, check: &str) -> Vec<String> {
+///
+/// `packages`는 완료 명령을 실행하는 폴더의 것과 바꾼 것이다.
+pub fn doubts(diff: &str, check: &str, packages: &[Package]) -> Vec<String> {
     let files = files(diff);
+    let (lines, names) = reached(check, packages);
     let mut doubts = Vec::new();
     for file in &files {
         let ext = extension(file.path);
@@ -208,8 +314,17 @@ pub fn doubts(diff: &str, check: &str) -> Vec<String> {
         } else if lost(file, |l| skips(ext, l)) < 0 {
             doubts.push(format!("테스트를 건너뛰게 함: {}", file.path));
         }
-        if turns_check(file, check) {
+        if turns_check(file, &lines) {
             doubts.push(format!("완료 명령이 쓰는 파일을 고침: {}", file.path));
+        }
+    }
+    for package in packages.iter().filter(|p| !p.before.is_empty()) {
+        let (before, after) = (scripts(&package.before), scripts(&package.after));
+        for name in names.iter().filter(|n| before.get(*n) != after.get(*n)) {
+            doubts.push(format!(
+                "완료 명령이 쓰는 스크립트를 고침: {}의 {name}",
+                package.path
+            ));
         }
     }
     // 다른 파일로 옮긴 테스트는 줄어든 것이 아니다.

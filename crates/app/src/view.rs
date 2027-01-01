@@ -3191,7 +3191,7 @@ impl Render for Jihwi {
         let show_cursor = self.accepts_text();
         let multiline = matches!(
             self.purpose(),
-            Purpose::Instruct | Purpose::Compose | Purpose::Bot
+            Purpose::Instruct | Purpose::Compose | Purpose::Bot | Purpose::Guide
         ) || self.flows_take_lines()
             || self.crew_takes_lines();
         self.input.update(cx, |input, _| {

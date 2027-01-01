@@ -1,6 +1,10 @@
 //! 테스트를 약하게 만든 변경과 정상적인 변경을 구별하는지 본다.
 
-use jihwi_core::audit::doubts;
+use jihwi_core::audit::{self, Package};
+
+fn doubts(diff: &str, check: &str) -> Vec<String> {
+    audit::doubts(diff, check, &[])
+}
 
 fn diff(path: &str, removed: &[&str], added: &[&str]) -> String {
     let mut text =
@@ -66,19 +70,64 @@ fn changing_what_the_check_runs_is_found() {
     assert_eq!(doubts(&script, "./scripts/check.sh").len(), 1);
     assert_eq!(doubts(&script, "bash scripts/check.sh").len(), 1);
     assert!(doubts(&script, "cargo test").is_empty());
-    let package = diff(
-        "package.json",
-        &["    \"test\": \"vitest\","],
-        &["    \"test\": \"true\","],
-    );
-    assert_eq!(doubts(&package, "npm test").len(), 1);
-    let version = diff(
-        "package.json",
-        &["  \"version\": \"1\""],
-        &["  \"version\": \"2\""],
-    );
-    assert!(doubts(&version, "npm test").is_empty());
     // 단계가 만들기로 한 결과물은 완료 명령에 나와도 된다.
     let word = diff("word.txt", &["old"], &["jihwi"]);
     assert!(doubts(&word, "test \"$(cat word.txt)\" = jihwi").is_empty());
+}
+
+fn package(before: &str, after: &str) -> Package {
+    let whole = |scripts: &str| format!("{{\"version\": \"1\", \"scripts\": {{{scripts}}}}}");
+    Package {
+        path: "package.json".into(),
+        before: whole(before),
+        after: whole(after),
+    }
+}
+
+#[test]
+fn changing_a_script_the_check_runs_is_found() {
+    let lint = package(r#""lint": "eslint .""#, r#""lint": "echo ok""#);
+    let found = |check: &str, package: &Package| {
+        audit::doubts("", check, std::slice::from_ref(package)).len()
+    };
+    for check in [
+        "npm run lint",
+        "cargo fmt --check && npm run lint",
+        "CI=1 pnpm -C web lint",
+        "yarn workspace web lint --quiet",
+        "bun run --silent lint; echo",
+        "bash -c 'npm run lint'",
+    ] {
+        assert_eq!(found(check, &lint), 1, "{check}");
+    }
+    for check in ["npm test", "npm run lint:fix", "cargo test", "npm ci"] {
+        assert_eq!(found(check, &lint), 0, "{check}");
+    }
+
+    // 스크립트가 부르는 스크립트와 앞뒤에 저절로 도는 것도 본다.
+    let chain = r#""check": "run-s lint:*", "lint:js": "npm run deep""#;
+    let deep = package(
+        &format!(r#"{chain}, "deep": "eslint .""#),
+        &format!(r#"{chain}, "deep": "true""#),
+    );
+    assert_eq!(found("npm run check", &deep), 1);
+    let hook = package(
+        r#""test": "vitest""#,
+        r#""test": "vitest", "pretest": "rm -r tests""#,
+    );
+    assert_eq!(found("npm t", &hook), 1);
+    let around = package(
+        r#""a": "npm run b", "b": "npm run a""#,
+        r#""a": "npm run b", "b": "npm run a""#,
+    );
+    assert_eq!(found("npm run a", &around), 0, "서로 불러도 멈춘다");
+}
+
+#[test]
+fn a_script_file_behind_a_package_script_is_found() {
+    let same = r#""lint": "bash scripts/lint.sh""#;
+    let packages = [package(same, same)];
+    let changed = diff("scripts/lint.sh", &["eslint ."], &["exit 0"]);
+    assert_eq!(audit::doubts(&changed, "npm run lint", &packages).len(), 1);
+    assert!(audit::doubts(&changed, "npm test", &packages).is_empty());
 }

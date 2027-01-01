@@ -49,6 +49,8 @@ pub(crate) enum Wait {
     Errand(i64),
     /// 봇과 그 봇이 기억하려는 글
     Memory(String, String),
+    /// 폴더와, 통과한 QA가 그 폴더의 안내에 더하자고 한 글
+    Tip(String, String),
     /// 밖에서 온 워크플로우 제안
     Offer(String),
     /// 따로 만든 worktree에서 끝낸 작업
@@ -72,6 +74,8 @@ enum Do {
     Settle(Status),
     Keep(memory::Status),
     Accept,
+    /// 고쳐서 받아들인다.
+    Edit,
     Again,
     /// 실패한 단계를 다시 한다.
     Redo,
@@ -167,7 +171,9 @@ impl Wait {
         match self {
             Self::Ask(..) | Self::Step(..) | Self::Undo(_) => InboxTab::Urgent,
             Self::Merge(_) | Self::Land(_) | Self::Later(_) => InboxTab::Merge,
-            Self::Care(_) | Self::Errand(_) | Self::Memory(..) | Self::Offer(_) => InboxTab::Bots,
+            Self::Care(_) | Self::Errand(_) | Self::Memory(..) | Self::Tip(..) | Self::Offer(_) => {
+                InboxTab::Bots
+            }
         }
     }
 }
@@ -223,6 +229,9 @@ impl Jihwi {
         waits.extend(offers.map(|(name, _)| Wait::Offer(name.clone())));
         let memories = self.approvals.memories.iter();
         waits.extend(memories.map(|(bot, m)| Wait::Memory(bot.clone(), m.text.clone())));
+        let tips = self.works.settings.qa_tips.iter();
+        let tips = tips.filter(|(_, tip)| !tip.lines.is_empty());
+        waits.extend(tips.map(|(key, tip)| Wait::Tip(key.clone(), tip.lines.join("\n"))));
         waits
     }
 
@@ -489,6 +498,20 @@ impl Jihwi {
                     ("기억하기", Do::Keep(memory::Status::Active)),
                 ];
             }
+            Wait::Tip(key, text) => {
+                let tip = self.works.settings.qa_tips.get(&key)?;
+                let name = key.rsplit('/').next().unwrap_or(&key);
+                made.who = name.to_owned();
+                made.place = format!("QA한 일: {}", tip.from);
+                made.kind = "QA 안내";
+                made.title = "통과한 확인 방법을 이 폴더의 다음 QA에도 쓸까요?".into();
+                made.detail = text;
+                made.acts = vec![
+                    ("저장하지 않기", Do::Drop),
+                    ("고쳐서 저장", Do::Edit),
+                    ("저장하기", Do::Accept),
+                ];
+            }
             Wait::Land(folder) => {
                 let land = self.land_at(&folder)?;
                 let onto = land.home.branch.as_deref().unwrap_or_default();
@@ -745,7 +768,7 @@ impl Jihwi {
     fn act_at(&self, request: &Request) -> usize {
         // 받아들이는 것을 고른 채로 열면 무심코 누른 ↩가 답이 된다.
         let first = match request.wait {
-            Wait::Memory(..) | Wait::Offer(_) => request.acts.len() - 1,
+            Wait::Memory(..) | Wait::Tip(..) | Wait::Offer(_) => request.acts.len() - 1,
             _ => {
                 let safe = request.find(&[Do::See]);
                 safe.or_else(|| request.find(&[Do::Recheck])).unwrap_or(0)
@@ -981,6 +1004,8 @@ impl Jihwi {
                 }
                 self.read_candidates();
             }
+            (Wait::Tip(key, _), Do::Edit) => return self.edit_tip(key, window, cx),
+            (Wait::Tip(key, _), Do::Accept | Do::Drop) => self.settle_tip(key, act == Do::Accept),
             (Wait::Offer(name), Do::Drop) => {
                 let dropped = self.flows.library();
                 if let Err(e) = dropped.and_then(|l| l.drop_proposal(name)) {
@@ -1045,7 +1070,7 @@ impl Jihwi {
                     self.show_session(&address, window, cx);
                 }
             }
-            Wait::Memory(..) | Wait::Undo(_) => {}
+            Wait::Memory(..) | Wait::Tip(..) | Wait::Undo(_) => {}
         }
         cx.notify();
     }
@@ -1300,7 +1325,7 @@ impl Jihwi {
             Wait::Ask(..) | Wait::Step(..) => theme.attention,
             Wait::Merge(_) | Wait::Land(_) => theme.message,
             Wait::Care(_) | Wait::Errand(_) => theme.attention,
-            Wait::Memory(..) | Wait::Offer(_) | Wait::Later(_) => theme.muted,
+            Wait::Memory(..) | Wait::Tip(..) | Wait::Offer(_) | Wait::Later(_) => theme.muted,
         };
         let acts = request.acts.iter().enumerate().map(|(j, (name, act))| {
             let (name, wait) = (*name, request.wait.clone());

@@ -4221,6 +4221,82 @@ async fn qa_runs_in_a_new_session_and_goes_back(cx: &mut TestAppContext) {
     assert!(gone, "앞의 QA 세션은 쌓아 두지 않는다");
 }
 
+impl App {
+    /// 저장소에서 QA를 켠 세션이 파일을 바꾸고, QA가 이 답을 한다.
+    fn qa_says(&mut self, repo: &Repo, key: usize, tester: usize, change: &str, answer: &str) {
+        std::fs::write(repo.top().join("fresh.txt"), change).unwrap();
+        self.event(key, Update::Working);
+        self.event(key, Update::Idle);
+        self.wait(100);
+        self.event(tester, Update::Text(answer.into()));
+        self.event(tester, Update::Idle);
+        self.wait(100);
+    }
+}
+
+#[gpui::test]
+async fn what_passed_in_qa_is_kept_after_a_person_agrees(cx: &mut TestAppContext) {
+    let repo = Repo::new("qa-tip");
+    let mut app = App::open(cx).await;
+    app.reviewers(Vec::new());
+    let key = app.begin_in(&repo, "claude:a");
+    app.right_click("session-claude:a");
+    app.click("menu-QA");
+    app.click("menu-자동");
+    app.keys("escape escape");
+    let place = repo.top().canonicalize().unwrap().display().to_string();
+    let tip = |line: &str| format!("해 봄\n[다음 QA에도 쓸 것]\n{line}\n[끝]\n");
+
+    let bad = tip("- 늘 볼 것: 틀림") + "문제 있음";
+    app.qa_says(&repo, key, 1, "one", &bad);
+    assert!(app.settings().qa_tips.is_empty(), "통과한 것만 묻는다");
+
+    let good = tip("- 실행: npm run dev") + "문제 없음";
+    app.qa_says(&repo, key, 2, "two", &good);
+    assert_eq!(app.label("claude:a"), "QA 통과");
+    assert!(
+        app.settings().qa_guides.is_empty(),
+        "묻기 전에는 쓰지 않는다"
+    );
+    app.keys("escape escape cmd-i");
+    app.wait(500);
+    app.click("ask-0-저장하기");
+    assert_eq!(app.settings().qa_guides[&place], "- 실행: npm run dev");
+    assert!(!app.sees("ask-0"));
+
+    // 다음 QA는 승인한 안내를 받고, 더한 줄은 앞의 것 뒤에 붙는다.
+    let good = tip("- 실행: npm run dev\n- 늘 볼 것: 담은 것이 남음") + "문제 없음";
+    app.qa_says(&repo, key, 3, "three", &good);
+    let spec = app.log.lock().unwrap().specs[3].clone();
+    assert!(
+        spec.prompt
+            .contains("사람이 승인한 안내\n- 실행: npm run dev")
+    );
+    app.wait(500);
+    app.click("ask-0-고쳐서 저장");
+    assert_eq!(app.purpose(), Purpose::Guide);
+    assert_eq!(
+        app.typed(),
+        "- 실행: npm run dev\n- 늘 볼 것: 담은 것이 남음"
+    );
+    app.keys("enter");
+    let guide = app.settings().qa_guides[&place].clone();
+    assert_eq!(guide, "- 실행: npm run dev\n- 늘 볼 것: 담은 것이 남음");
+    assert!(app.settings().qa_tips[&place].lines.is_empty());
+
+    let other = tip("- 늘 볼 것: 로고") + "문제 없음";
+    app.qa_says(&repo, key, 4, "four", &other);
+    app.keys("escape escape cmd-i");
+    app.wait(500);
+    app.click("ask-0-저장하지 않기");
+    app.qa_says(&repo, key, 5, "five", &other);
+    assert!(
+        !app.sees("ask-0"),
+        "저장하지 않기로 한 것은 다시 묻지 않는다"
+    );
+    assert_eq!(app.settings().qa_guides[&place], guide);
+}
+
 #[gpui::test]
 async fn qa_follows_a_clean_review(cx: &mut TestAppContext) {
     let repo = Repo::new("qa-order");

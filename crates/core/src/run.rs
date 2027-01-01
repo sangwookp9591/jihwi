@@ -1205,6 +1205,7 @@ impl Run {
             commit,
             diff,
             leaks,
+            packages,
         }) = sealed
         else {
             // 저장소가 아니면 무엇이 바뀌었는지 알 수 없다.
@@ -1227,7 +1228,7 @@ impl Run {
         self.parts[part].guards = audit::guards(&diff);
         let check = self.plan.steps[part].check.clone().unwrap_or_default();
         let mut doubts = leaks;
-        doubts.extend(audit::doubts(&diff, &check));
+        doubts.extend(audit::doubts(&diff, &check, &packages));
         doubts.retain(|d| !self.accepted.contains(d));
         if !doubts.is_empty() {
             return self.doubt(part, doubts);

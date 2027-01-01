@@ -573,8 +573,9 @@ impl Jihwi {
         list.extend(grants);
         if !draft {
             let folder = address.and_then(|a| self.folder_of(&a));
-            let key = folder.map(|f| qa::folder_key(&f)).unwrap_or_default();
-            let guide = self.works.settings.qa_guides.get(&key);
+            let guides = &self.works.settings.qa_guides;
+            let key = folder.map(|f| qa::folder_key(&f, guides));
+            let guide = key.and_then(|key| guides.get(&key));
             let guide = guide.map_or("없음".into(), |g| one_line(g));
             list.push(
                 Item::new("실행 방법과 볼 곳", Do::Guide)

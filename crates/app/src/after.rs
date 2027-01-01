@@ -416,13 +416,16 @@ impl Jihwi {
         let Judge::Model { by, role } = self.judge_of(address, &plan.by, true)? else {
             anyhow::bail!("열린 세션에는 QA를 맡길 수 없음");
         };
-        let guides = &self.works.settings.qa_guides;
-        let guide = guides.get(&qa::folder_key(&cwd)).cloned();
+        let settings = &self.works.settings;
+        let place = qa::folder_key(&cwd, &settings.qa_guides);
+        let guide = settings.qa_guides.get(&place).cloned();
+        let refused = settings.qa_tips.get(&place).map(|t| t.refused.clone());
         let task = self.task_of(address);
         let target = qa::Target {
             task: &task,
             diff,
             guide: guide.as_deref().unwrap_or_default(),
+            refused: &refused.unwrap_or_default(),
             role: &role,
         };
         let spec = Spec {
@@ -709,10 +712,16 @@ impl Jihwi {
             return false;
         };
         let testing = self.reviews.get(&address).is_some_and(|r| r.qa);
+        let mut tip = Vec::new();
         let verdict = match self.works.by_key(key) {
             Some(w) if w.record.state == State::Idle && !w.interrupted => {
                 let mut lines = w.record.lines.iter().rev();
                 let last = lines.find_map(|l| match l {
+                    Line::Agent(text) if testing => {
+                        let (text, found) = qa::take_tip(text);
+                        tip = found;
+                        Some(review::said(&text))
+                    }
                     Line::Agent(text) => Some(review::said(text)),
                     _ => None,
                 });
@@ -728,9 +737,27 @@ impl Jihwi {
                 work.rest();
             }
             self.compare_after_qa(&address, cx);
+            if verdict.as_ref().is_ok_and(|v| v.problems.is_empty()) {
+                self.offer_tip(&address, tip);
+            }
         }
         self.decided(&address, verdict, cx);
         true
+    }
+
+    /// 통과한 QA가 적은 확인 방법을 안내에 더할지 사람에게 묻는다.
+    fn offer_tip(&mut self, address: &str, lines: Vec<String>) {
+        let Some(folder) = self.folder_of(address).filter(|_| !lines.is_empty()) else {
+            return;
+        };
+        let from = self.node(address).map(|n| crate::view::one_line(&n.label));
+        let mut settings = self.works.settings.clone();
+        let key = qa::folder_key(&folder, &settings.qa_guides);
+        let guide = settings.qa_guides.get(&key).cloned().unwrap_or_default();
+        let tip = settings.qa_tips.entry(key).or_default();
+        if tip.offer(lines, &guide, &from.unwrap_or_default()) {
+            self.store(settings);
+        }
     }
 
     fn decided(&mut self, address: &str, verdict: Result<Verdict>, cx: &mut Context<Self>) {

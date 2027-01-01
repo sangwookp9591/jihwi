@@ -4,10 +4,17 @@
 
 ## 지금 상태
 
-- **코드:** `main`의 [`e9e4c03`](https://github.com/sangwookp9591/jihwi/commit/e9e4c03)까지 푸시되어 있다(직전 커밋 `c3248d2`).
+- **코드:** 아래의 일까지 모두 `main`에 푸시되어 있다.
 - **검사:** 로컬과 GitHub Actions(`테스트` 워크플로우 `53110623397`, macOS arm64, 3m55s) 모두 `cargo fmt --check`, clippy(`-D warnings`), 테스트 **490개**를 통과했다.
 - **설치된 앱:** `/Applications/Jihwi.app`은 `e9e4c03` 최신 릴리스 빌드로 빌드·서명·교체 설치되어 있으며, 백그라운드 실제 앱 창에서 주요 화면을 확인했다.
-- **이번에 한 일(`e9e4c03`, 까닭은 [DECISIONS.md](DECISIONS.md) 44~46번):** 아래 여섯 가지다.
+- **가장 최근에 푸시한 일(까닭은 [DECISIONS.md](DECISIONS.md) 47~48번):** 테스트 497개, 형식, clippy를 로컬에서 통과했다. 설치된 앱에는 들어 있지 않다.
+
+| 기능 | 확인한 것 | 확인하지 못한 것 |
+| --- | --- | --- |
+| 완료 명령이 부르는 `package.json` 스크립트를 고치면 `확인 필요` | 단위 테스트, 실제 git worktree를 쓴 테스트 | 실제 앱 창, 실제 CLI가 스크립트를 고친 경우 |
+| 통과한 QA의 확인 방법을 승인받아 안내에 더하기 | GPUI 테스트, 견본 그림, 실제 claude(sonnet, opus)가 정한 꼴로 답함 | 실제 앱 창, codex |
+
+- **푸시한 일(`e9e4c03`, 까닭은 [DECISIONS.md](DECISIONS.md) 44~46번):** 아래 여섯 가지다.
 
 | 기능 | 확인한 것 | 확인하지 못한 것 |
 | --- | --- | --- |
@@ -41,6 +48,8 @@
 2. **인앱 Diff & 외부 에디터 연동 심화:** Diff 뷰어에서 특정 파일·줄 번호로 에디터 바로 열기(`code -g`/`cursor -g`/`zed`), Diff 줄 단위 피드백을 세션 채팅 입력창으로 보내기, 설정에서 선호 외부 에디터·터미널 고정.
 3. **세션 지도 대형 환경 대응:** 세션이 많아질 때를 위한 폴더/프로젝트별 그룹 접기·필터링, `⌘+스크롤` 줌 또는 미니맵.
 4. **미검증 실전 항목 정리:** 아래 "남은 일 → 1. 아직 확인하지 못한 것" 항목(워크플로우 마우스 드래그 연결, `agy` MCP 도구 호출, 물리 한글 키보드 멀티라인 조합, 도는 세션이 있는 상태에서 Dock `종료` 확인 등).
+
+5. **`marshal-factory-v2`에서 더 가져올 것:** QA 화면 캡처를 확인 기록에 남기기, 합친 뒤 실패가 합치기 전부터 있던 것인지 구분하기, PR을 올린 뒤 CI 실패·리뷰·충돌을 세션에 돌려보내기(A의 1번을 마친 뒤).
 
 ### 앱을 바꾸는 방법
 
@@ -108,7 +117,7 @@
 | 미루기, 잠들지 않기 | `crates/app/src/snooze.rs`, `crates/core/src/awake.rs` |
 | 오른쪽 클릭 메뉴 | `crates/app/src/menu.rs` |
 | 끝나면 리뷰와 돌려보내기 | `crates/app/src/after.rs`. 변경 읽기는 `worktree.rs`의 `changes`, 글과 판정은 `core/src/review.rs` |
-| 끝나면 QA | 도구와 글은 `crates/core/src/qa.rs`, 띄우기와 판정은 `after.rs`. 실제 CLI로는 `cargo run -p jihwi-core --example qa` |
+| 끝나면 QA | 도구와 글은 `crates/core/src/qa.rs`, 띄우기와 판정은 `after.rs`. 실제 CLI로는 `cargo run -p jihwi-core --example qa`. 안내에 더할 것은 `qa::Tip`, 묻는 곳은 `inbox.rs`의 `Wait::Tip` |
 | 봇 화면, 세션 돌보기, 직접 일하기 | `crates/app/src/crew.rs`. 판단의 글과 답, 본보기는 `crates/core/src/keeper.rs`, 봇의 저장은 `workflow.rs`의 `Library` |
 | 봇이 맡은 일의 장부와 완료 판정 | 규칙과 글은 `crates/core/src/errand.rs`, 세션과 잇기는 `crates/app/src/errand.rs`. 실제 CLI로는 `cargo run -p jihwi-core --example errand` |
 | 승인 화면(`⌘I`) | `crates/app/src/inbox.rs`. 무엇이 사람을 기다리는지는 `waits` |
@@ -249,7 +258,7 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
   - 처음 실행에서 읽기 전용 agy 봇이 `git log`와 앞 결과 패킷을 읽지 못해 판정이 `사람`으로 끝났다. 읽기 명령 허용(`Ask::only_reads`)과 지시 원문 전달로 고쳤다.
 - 워크플로우와 진행 표시는 `f92f1c1`까지 `main`에 푸시했다. 그 앞의 일도 모두 `main`에 올렸다(`f608e57` 이후 실전 검증 중 고친 `provider/command.rs` 고아 프로세스 수정, 멀티라인 한글 IME 단위 테스트, 이 문서 갱신 포함).
 - **마지막에 더한 것(2026-12-30):** 워크플로우 직접 조립 고르기(`flow_make.rs`), 새 작업의 처리 방식·권한과 설정의 기본값(`manner.rs`), claude 자동 압축 설정, agy 파일 수정 요청 알아보기. 권한 단계는 세 CLI로 실제 확인했다.
-- **화면을 새로 그렸다(2026-12-30).** 배치는 [DESIGN.md](DESIGN.md)에 있다. 그림은 `preview <폴더> <graph|works|trust|flows|frames> [dark|light]`로 나눠 동시에 만들 수 있다. 릴리스 빌드의 CPU 프레임 시간은 중앙값 5.8~7.2ms다.
+- **화면을 새로 그렸다(2026-12-30).** 배치는 [DESIGN.md](DESIGN.md)에 있다. 그림은 `preview <폴더> <graph|works|trust|flows|guide|frames> [dark|light]`로 나눠 동시에 만들 수 있다. 릴리스 빌드의 CPU 프레임 시간은 중앙값 5.8~7.2ms다.
 - **T3 Code 설정에서 골라 넣은 것(2026-12-30):** 나중에 보기(`⌘⇧L`), 일하는 동안 잠들지 않기, 끊긴 세션 저절로 잇기, 사용량이 떨어지면 다른 모델, 새 워크트리에서 시작, 원격의 최신 커밋에서 시작, 다 쓴 워크트리 지우기. 모두 처음에는 꺼져 있다. CLI 새 버전 확인, 브랜치 이름 방식, 프로젝트별 기본값, PR 합치기 설정은 넣지 않았다.
 - **세션 메뉴와 끝나면 리뷰(2026-12-30):** 세션을 오른쪽 클릭하거나 `세션 설정`을 눌러 권한, 모델, 리뷰, 결과 넘기기, 나누기를 바꾼다. 리뷰 프롬프트는 `claude`(haiku)와 `codex`(gpt-6-luna)로 한 번씩 불러 심어 둔 버그를 찾는 것을 봤다. 앱 창에서 끝까지 돌려 보지는 않았다.
 - **끝나면 QA와 봇(2026-12-31):** 세션마다 QA와 도구를 정하고, `봇`(`⌘⇧B`) 화면에서 봇을 만들어 세션 묶음을 맡기거나 직접 시킨다. 앱이 판단해 세션을 더 띄우는 일은 봇의 `묻지 않고 시키기`로 정하며 처음에는 꺼져 있다. `qa` 예제로 확인한 것: claude(sonnet)가 `ego-browser`로 시험 페이지를 눌러 심어 둔 버그 2개를 찾았고, 봇의 판단도 한 번 맞았다. codex는 `명령까지 허용`에서 서버와 브라우저를 띄우지 못했다. 앱 창에서 끝까지 돌려 보지는 않았다. 앱을 끄면 돌던 QA와 세션을 돌보던 봇의 판단은 결과를 잃는다.

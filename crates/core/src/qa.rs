@@ -3,14 +3,92 @@
 //! 리뷰는 읽기만 하지만 QA는 앱을 띄우고 도구를 쓴다. 그래서 한 번 부르고 마는 대신
 //! 사람이 볼 수 있고 권한을 묻는 보통 세션으로 띄운다.
 
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    memory::looks_secret,
     review::{self, Reviewer},
     session::Grant,
+    worktree,
 };
+
+/// 통과한 QA가 다음에도 쓰자고 적는 부분의 처음과 끝
+const TIP_OPEN: &str = "[다음 QA에도 쓸 것]";
+const TIP_CLOSE: &str = "[끝]";
+/// 한 번에 더할 수 있는 줄과 그 길이
+const TIP_LINES: usize = 6;
+const TIP_LENGTH: usize = 300;
+/// 저장하지 않기로 한 줄을 기억하는 수
+const REFUSED: usize = 30;
+
+/// 통과한 QA에서 나온, 안내에 더할 것. 사람이 승인해야 안내에 들어간다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tip {
+    /// 승인을 기다리는 줄. 없으면 비어 있다.
+    pub lines: Vec<String>,
+    /// 어느 작업의 QA에서 나왔는지
+    pub from: String,
+    /// 사람이 저장하지 않기로 한 줄. 다시 묻지 않는다.
+    pub refused: Vec<String>,
+}
+
+impl Tip {
+    /// 안내에 이미 있거나, 저장하지 않기로 했거나, 비밀값처럼 보이는 줄은 묻지 않는다.
+    pub fn offer(&mut self, lines: Vec<String>, guide: &str, from: &str) -> bool {
+        let known = |line: &String| guide.lines().any(|l| bare(l) == bare(line));
+        let lines: Vec<String> = lines
+            .into_iter()
+            .filter(|l| !known(l) && !self.refused.contains(l) && !looks_secret(l))
+            .collect();
+        if lines.is_empty() {
+            return false;
+        }
+        self.lines = lines;
+        self.from = from.into();
+        true
+    }
+
+    pub fn refuse(&mut self) {
+        self.refused.append(&mut self.lines);
+        let extra = self.refused.len().saturating_sub(REFUSED);
+        self.refused.drain(..extra);
+    }
+
+    /// 사람이 적은 안내는 그대로 두고 뒤에 더한다.
+    pub fn added_to(&self, guide: &str) -> String {
+        let old = guide.trim_end();
+        let gap = if old.is_empty() { "" } else { "\n" };
+        format!("{old}{gap}{}", self.lines.join("\n"))
+    }
+}
+
+fn bare(line: &str) -> &str {
+    line.trim().trim_start_matches("- ").trim()
+}
+
+/// 답에서 다음에도 쓸 것을 떼어 낸다. 남은 글에서 판정을 읽는다.
+pub fn take_tip(answer: &str) -> (String, Vec<String>) {
+    let mark = |line: &str| line.trim().trim_matches(['*', '`', '#', ' ']).to_owned();
+    let lines: Vec<&str> = answer.lines().collect();
+    let Some(open) = lines.iter().rposition(|l| mark(l) == TIP_OPEN) else {
+        return (answer.into(), Vec::new());
+    };
+    let inside = |l: &&&str| l.trim().is_empty() || l.trim().starts_with("- ");
+    let count = lines[open + 1..].iter().take_while(inside).count();
+    let end = open + 1 + count;
+    let found = lines[open + 1..end].iter().map(|l| l.trim());
+    let found = found.filter(|l| !bare(l).is_empty() && l.chars().count() <= TIP_LENGTH);
+    let found = found.take(TIP_LINES).map(str::to_owned).collect();
+    let closed = lines.get(end).is_some_and(|l| mark(l) == TIP_CLOSE);
+    let rest = [&lines[..open], &lines[end + usize::from(closed)..]].concat();
+    (rest.join("\n"), found)
+}
 
 /// 확인에 쓸 도구. 하나도 고르지 않으면 맡은 쪽이 고른다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -134,6 +212,8 @@ pub struct Target<'a> {
     pub diff: &'a str,
     /// 사람이 적어 둔 실행 방법과 볼 곳
     pub guide: &'a str,
+    /// 사람이 안내에 넣지 않기로 한 것
+    pub refused: &'a [String],
     /// 봇의 역할과 기억
     pub role: &'a str,
 }
@@ -171,7 +251,7 @@ pub fn prompt(plan: &Plan, target: &Target) -> String {
     }
     for (name, body) in [
         ("당신의 역할", target.role),
-        ("사람이 적은 안내", target.guide),
+        ("사람이 승인한 안내", target.guide),
     ] {
         if !body.trim().is_empty() {
             text += &format!("\n{name}\n{}\n", body.trim());
@@ -179,11 +259,26 @@ pub fn prompt(plan: &Plan, target: &Target) -> String {
     }
     text += &format!("\n맡긴 일\n{}\n", target.task);
     text += &review::shown(target.diff);
-    text + "\n답\n\
+    text += "\n답\n\
         해 본 것과 본 결과를 짧게 적고, 해 보지 못한 것은 `확인하지 못함: `으로 시작하는 줄로 적으세요. \
         문제는 되풀이하는 방법, 기대한 것, 실제로 본 것을 적으세요.\n\
         마지막 줄에는 `문제 없음`, `문제 있음`, `확인 못 함` 가운데 하나만 적으세요. \
-        띄우지 못했거나 바뀐 동작을 하나도 해 보지 못했으면 `확인 못 함`입니다."
+        띄우지 못했거나 바뀐 동작을 하나도 해 보지 못했으면 `확인 못 함`입니다.\n";
+    text += &format!(
+        "\n문제가 없을 때만, 다음 QA도 그대로 쓸 수 있는 것이 있으면 마지막 줄 앞에 아래 꼴로 적으세요. 사람이 보고 저장할지 정합니다.\n\
+         {TIP_OPEN}\n\
+         - 실행: 직접 띄워 본 명령과 연 주소\n\
+         - 늘 볼 것: 누른 것과 그때 보여야 하는 것. 통과인지 실패인지 가를 수 있게\n\
+         {TIP_CLOSE}\n\
+         이번 변경에만 맞는 것, 해 보지 않은 것, 이미 안내에 있는 것, 비밀번호와 토큰은 적지 마세요. 한 줄에 하나씩 {TIP_LINES}줄까지이고, 없으면 이 부분을 빼세요.\n"
+    );
+    if !target.refused.is_empty() {
+        text += &format!(
+            "사람이 저장하지 않기로 한 것이니 다시 적지 마세요.\n{}\n",
+            target.refused.join("\n")
+        );
+    }
+    text
 }
 
 pub fn send_back(problems: &[String]) -> String {
@@ -193,10 +288,24 @@ pub fn send_back(problems: &[String]) -> String {
     )
 }
 
-/// 폴더마다 적어 둔 QA 안내를 찾는 열쇠
-pub fn folder_key(folder: &std::path::Path) -> String {
+/// 폴더마다 적어 둔 QA 안내를 찾는 열쇠.
+///
+/// worktree는 지우면 사라지므로 원래 저장소의 같은 폴더에 적는다. 전에 worktree에 적어 둔 것이 있으면 그것을 쓴다.
+pub fn folder_key(folder: &Path, guides: &BTreeMap<String, String>) -> String {
     let real: PathBuf = folder.canonicalize().unwrap_or_else(|_| folder.into());
-    real.display().to_string()
+    let own = real.display().to_string();
+    if guides.contains_key(&own) {
+        return own;
+    }
+    let home = || {
+        let root = worktree::root_of(&real)?;
+        let git = worktree::project_of(&root)?;
+        let top = git.parent().filter(|_| git.ends_with(".git"))?;
+        Some(top.join(real.strip_prefix(&root).ok()?))
+    };
+    // 빈 경로를 이으면 끝에 `/`가 붙으므로 조각으로 다시 모은다.
+    let home = home().map(|path| path.components().collect::<PathBuf>());
+    home.map_or(own, |path| path.display().to_string())
 }
 
 #[cfg(test)]
@@ -213,11 +322,47 @@ mod tests {
             task: "버튼 고치기",
             diff: "+a",
             guide: "localhost:3000",
+            refused: &["- 늘 볼 것: 로고".into()],
             role: "",
         };
         let text = prompt(&plan, &target);
         assert!(text.starts_with("QA: 버튼 고치기\n"));
         assert!(text.contains("ego-browser skill") && !text.contains("curl"));
         assert!(text.contains("localhost:3000") && !text.contains("당신의 역할"));
+        assert!(text.contains("늘 볼 것: 로고"));
+    }
+
+    #[test]
+    fn what_to_keep_is_taken_out_of_the_answer() {
+        let answer = "눌러 봄\n\n**[다음 QA에도 쓸 것]**\n- 실행: npm run dev\n\n- 늘 볼 것: 담은 것이 남음\n[끝]\n문제 없음";
+        let (rest, lines) = take_tip(answer);
+        assert_eq!(rest, "눌러 봄\n\n문제 없음");
+        assert_eq!(lines, ["- 실행: npm run dev", "- 늘 볼 것: 담은 것이 남음"]);
+        // 끝을 적지 않아도 판정을 삼키지 않는다.
+        let (rest, lines) = take_tip("[다음 QA에도 쓸 것]\n- 가\n문제 없음");
+        assert_eq!((rest.as_str(), lines.len()), ("문제 없음", 1));
+        assert_eq!(take_tip("문제 없음"), ("문제 없음".into(), vec![]));
+    }
+
+    #[test]
+    fn only_new_lines_are_offered() {
+        let lines = |list: &[&str]| list.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let mut tip = Tip::default();
+        let guide = "npm run dev\n";
+        assert!(!tip.offer(lines(&["- npm run dev"]), guide, "가"));
+        assert!(!tip.offer(
+            lines(&["- token: ghp_abcdefghijklmnopqrstuvwxyz0123456789"]),
+            guide,
+            "가"
+        ));
+        assert!(tip.offer(lines(&["- npm run dev", "- 장바구니"]), guide, "가"));
+        assert_eq!(tip.added_to(guide), "npm run dev\n- 장바구니");
+        assert_eq!(tip.added_to(""), "- 장바구니");
+        tip.refuse();
+        assert!(tip.lines.is_empty());
+        assert!(
+            !tip.offer(lines(&["- 장바구니"]), guide, "나"),
+            "다시 묻지 않는다"
+        );
     }
 }

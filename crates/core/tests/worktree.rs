@@ -752,3 +752,43 @@ fn diff_bundle_reads_repo_home_and_live_cwd_changes() {
     assert_eq!(live.total_added, 1);
     assert_eq!(live.total_removed, 1);
 }
+
+#[test]
+fn a_sealed_step_shows_the_package_before_and_after() {
+    let root = TempDir::new("package");
+    let (dir, _) = with_remote(&root.0);
+    let text = |lint: &str| format!("{{\"scripts\": {{\"lint\": \"{lint}\"}}}}");
+    fs::write(dir.join("package.json"), text("eslint .")).unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "package"]);
+    let repo = Repo::find(&dir).unwrap();
+    let folder = root.0.join("w/a");
+    let ground = repo.prepare(&folder, &[]).unwrap();
+    fs::write(ground.cwd.join("package.json"), text("true")).unwrap();
+    let hush = Hush::default();
+    let sealed = repo.seal(&folder, "단계", &[], None, &hush).unwrap();
+    let found = jihwi_core::audit::doubts(&sealed.diff, "npm run lint", &sealed.packages);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("package.json의 lint"), "{found:?}");
+}
+
+#[test]
+fn a_worktree_shares_the_qa_guide_of_its_project() {
+    let root = TempDir::new("guide-key");
+    let (dir, _) = with_remote(&root.0);
+    let repo = Repo::find(&dir).unwrap();
+    let folder = root.0.join("w/a");
+    repo.prepare(&folder, &[]).unwrap();
+    let mut guides = std::collections::BTreeMap::new();
+    let key = |folder: &Path, guides: &_| jihwi_core::qa::folder_key(folder, guides);
+    let home = key(&dir, &guides);
+    assert_eq!(home, dir.canonicalize().unwrap().display().to_string());
+    assert_eq!(key(&folder, &guides), home);
+    for place in [&dir, &folder] {
+        fs::create_dir_all(place.join("web")).unwrap();
+    }
+    assert_eq!(key(&folder.join("web"), &guides), format!("{home}/web"));
+    let own = folder.canonicalize().unwrap().display().to_string();
+    guides.insert(own.clone(), "앞에 적은 것".into());
+    assert_eq!(key(&folder, &guides), own);
+}

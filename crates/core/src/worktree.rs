@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    audit,
     diff::{self, DiffBundle},
     leak,
 };
@@ -47,6 +48,8 @@ pub struct Sealed {
     pub leaks: Vec<String>,
     pub commit: String,
     pub diff: String,
+    /// 완료 명령이 부를 수 있는 `package.json`
+    pub packages: Vec<audit::Package>,
 }
 
 /// 사용자의 폴더에 합치지 못한 까닭
@@ -1002,6 +1005,7 @@ impl Repo {
                 leaks,
                 commit: String::new(),
                 diff: String::new(),
+                packages: Vec::new(),
             });
         }
         let merging = ask(folder, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok();
@@ -1019,11 +1023,34 @@ impl Repo {
         }
         let commit = ask(folder, &["rev-parse", "HEAD"])?;
         let diff = ask(folder, &[&DIFF[..], &[start, &commit]].concat())?;
+        let packages = self.packages(folder, start, &commit, &diff);
         Ok(Sealed {
             leaks,
             commit,
             diff,
+            packages,
         })
+    }
+
+    /// 완료 명령을 실행하는 폴더의 `package.json`과 그사이 바뀐 것
+    fn packages(&self, folder: &Path, start: &str, end: &str, diff: &str) -> Vec<audit::Package> {
+        let own = self.prefix.join("package.json").display().to_string();
+        let mut paths = BTreeSet::from([own]);
+        let changed = audit::files(diff).into_iter().map(|f| f.path);
+        let changed = changed.filter(|p| p.rsplit('/').next() == Some("package.json"));
+        paths.extend(changed.map(str::to_owned));
+        let read = |commit: &str, path: &str| {
+            ask(folder, &["show", &format!("{commit}:{path}")]).unwrap_or_default()
+        };
+        paths
+            .into_iter()
+            .map(|path| audit::Package {
+                before: read(start, &path),
+                after: read(end, &path),
+                path,
+            })
+            .filter(|p| !p.before.is_empty() || !p.after.is_empty())
+            .collect()
     }
 
     /// 사용자의 폴더가 지금 가리키는 커밋

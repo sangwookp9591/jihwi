@@ -354,8 +354,8 @@ pub(crate) enum Mode {
     Inbox,
     /// 봇을 만들고 세션을 맡긴다.
     Crew,
-    /// 이 폴더의 QA에 알려 줄 것을 적는다.
-    Guide(String),
+    /// 이 폴더의 QA에 알려 줄 것을 적는다. QA가 더하자고 한 것을 고치는 중이면 `true`다.
+    Guide(String, bool),
     Check {
         address: String,
         cwd: PathBuf,
@@ -877,7 +877,7 @@ impl Jihwi {
             Mode::Flows => Purpose::Flows,
             Mode::Inbox => Purpose::Inbox,
             Mode::Crew => Purpose::Crew,
-            Mode::Guide(_) => Purpose::Guide,
+            Mode::Guide(..) => Purpose::Guide,
             Mode::Browse if self.detail != Detail::Open => Purpose::Find,
             Mode::Browse => self.purpose_in_chat(),
         }

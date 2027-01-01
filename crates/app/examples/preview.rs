@@ -1344,6 +1344,51 @@ fn flows(
     Ok(())
 }
 
+/// 통과한 QA가 안내에 더하자고 한 것
+fn guide(
+    cx: &mut HeadlessAppContext,
+    out: &Path,
+    (name, theme): (&str, Theme),
+) -> anyhow::Result<()> {
+    let home = Path::new("/tmp/jihwi-preview/guide").join(name);
+    std::fs::create_dir_all(&home)?;
+    let mut kept = jihwi_core::settings::Settings::default();
+    let place = "/work/shop".to_owned();
+    let old = "로그인은 시험 계정으로 되어 있습니다.";
+    kept.qa_guides.insert(place.clone(), old.into());
+    let tip = jihwi_core::qa::Tip {
+        lines: vec![
+            "- 실행: npm run dev, http://localhost:3000/cart".into(),
+            "- 늘 볼 것: 상품을 담고 새로고침해도 장바구니에 1개가 남아 있으면 통과".into(),
+            "- 늘 볼 것: 콘솔에 새 오류가 0개면 통과".into(),
+        ],
+        from: "쿠폰 할인 넣기".into(),
+        refused: Vec::new(),
+    };
+    kept.qa_tips.insert(place, tip);
+    kept.save(&home.join("settings.json"))?;
+    let window = show(cx, &sample(), theme)?;
+    window.update(cx, |view, _, _| {
+        view.load_settings(home.join("settings.json"))
+    })?;
+    let any = window.into();
+    let mut steps = |keys: &[fn() -> Box<dyn gpui::Action>], file: &str| -> anyhow::Result<()> {
+        for key in keys {
+            cx.update_window(any, |_, window, cx| window.dispatch_action(key(), cx))?;
+            cx.run_until_parked();
+        }
+        // 바뀐 목록에는 잠시 뒤부터 답할 수 있다.
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+        Ok(())
+    };
+    steps(&[|| Box::new(command::Inbox)], "guide-inbox")?;
+    let left: fn() -> Box<dyn gpui::Action> = || Box::new(command::MoveLeft);
+    steps(&[left, || Box::new(Open)], "guide-edit")
+}
+
 fn models() -> Vec<Choice> {
     let mut models = session::claude_models();
     for (provider, model) in [
@@ -1516,6 +1561,9 @@ fn main() -> anyhow::Result<()> {
         }
         if wants("ground") {
             ground(&mut cx, theme, &out, name)?;
+        }
+        if wants("guide") {
+            guide(&mut cx, &out, (name, theme))?;
         }
         if wants("issues") {
             issues(&mut cx, theme, &out, name)?;

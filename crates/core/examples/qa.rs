@@ -46,6 +46,7 @@ fn main() -> Result<()> {
                 task: &task,
                 diff: &diff,
                 guide: "",
+                refused: &[],
                 role: "",
             },
         ),
@@ -75,6 +76,8 @@ fn main() -> Result<()> {
         }
     }
     session.close();
+    let (answer, tip) = qa::take_tip(&answer);
+    println!("다음 QA에도 쓸 것: {tip:#?}");
     println!(
         "{answer}\n\n판정: {:?}",
         review::said(&answer).map(|v| v.problems.len())

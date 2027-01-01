@@ -2015,18 +2015,51 @@ impl Jihwi {
         let Some(folder) = address.and_then(|a| self.folder_of(&a)) else {
             return;
         };
-        let key = qa::folder_key(&folder);
-        let old = self.works.settings.qa_guides.get(&key).cloned();
-        self.works.mode = Mode::Guide(key);
-        self.type_text(&old.unwrap_or_default(), window, cx);
+        let guides = &self.works.settings.qa_guides;
+        let key = qa::folder_key(&folder, guides);
+        let old = guides.get(&key).cloned().unwrap_or_default();
+        self.works.mode = Mode::Guide(key, false);
+        self.type_text(&old, window, cx);
         cx.notify();
     }
 
+    /// QA가 더하자고 한 것을 안내에 넣은 채로 열어 고치게 한다.
+    pub(crate) fn edit_tip(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = &self.works.settings;
+        let Some(tip) = settings.qa_tips.get(key) else {
+            return;
+        };
+        let guide = settings.qa_guides.get(key).map_or("", String::as_str);
+        let text = tip.added_to(guide);
+        self.works.mode = Mode::Guide(key.to_owned(), true);
+        self.type_text(&text, window, cx);
+        cx.notify();
+    }
+
+    /// 더하자고 한 것을 안내에 넣거나 버린다.
+    pub(crate) fn settle_tip(&mut self, key: &str, keep: bool) {
+        let mut settings = self.works.settings.clone();
+        let Some(tip) = settings.qa_tips.get_mut(key) else {
+            return;
+        };
+        if keep {
+            let guide = settings.qa_guides.entry(key.to_owned()).or_default();
+            *guide = tip.added_to(guide);
+            tip.lines.clear();
+        } else {
+            tip.refuse();
+        }
+        self.store(settings);
+    }
+
     pub(crate) fn finish_guide(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Mode::Guide(key) = std::mem::take(&mut self.works.mode) else {
+        let Mode::Guide(key, tipped) = std::mem::take(&mut self.works.mode) else {
             return;
         };
         let mut settings = self.works.settings.clone();
+        if let Some(tip) = settings.qa_tips.get_mut(&key).filter(|_| tipped) {
+            tip.lines.clear();
+        }
         match text.is_empty() {
             true => drop(settings.qa_guides.remove(&key)),
             false => drop(settings.qa_guides.insert(key, text.to_owned())),
