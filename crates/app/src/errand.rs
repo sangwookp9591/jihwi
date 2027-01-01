@@ -4,7 +4,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -45,7 +45,9 @@ pub type RunsTask = Arc<dyn Fn(&str) -> Result<Runs> + Send + Sync>;
 /// 화면에 보여 줄 끝난 일의 수
 const SHOWN: usize = 100;
 /// 세션을 띄우기 전에 잠깐 쓰는 담당 이름
-const STARTING: &str = "new:start";
+const STARTING: &str = "new:start:";
+/// 폴더를 쓰는 다른 세션이 끝났는지 다시 볼 때까지(초)
+const BUSY: i64 = 5;
 /// 모델이 없어 시작하지 못한 일을 다시 볼 때까지(초)
 const HOLD: i64 = 60;
 
@@ -124,19 +126,20 @@ impl Jihwi {
     }
 
     /// 사람이 새 작업 화면에서 봇에게 맡겨 이미 띄운 세션을 장부에 적는다.
-    pub(crate) fn note_errand(&mut self, task: &Task, address: &str) {
+    pub(crate) fn note_errand(&mut self, task: &Task, address: &str, cwd: &Path) {
         let Some(id) = self.add_errand(task) else {
             return;
         };
         self.book(|j| j.claim_errand(id, address, now()));
-        self.settle_in(id, address, &task.folder);
+        self.settle_in(id, address, &task.folder, cwd);
     }
 
     /// 담당 세션에 완료 명령과 시작한 커밋을 적어 둔다.
-    fn settle_in(&mut self, id: i64, address: &str, folder: &std::path::Path) {
+    fn settle_in(&mut self, id: i64, address: &str, folder: &Path, cwd: &Path) {
+        let base = worktree::Repo::find(cwd).map(|r| r.base);
+        let ground = (cwd != folder).then_some(cwd);
+        self.book(|j| j.start_errand(id, base.as_deref(), ground));
         self.arm_check(address);
-        let base = worktree::Repo::find(folder).map(|r| r.base);
-        self.book(|j| j.start_errand(id, base.as_deref()));
     }
 
     /// 담당 세션의 완료 명령을 봇과 폴더에 정해 둔 것으로 맞춘다. 봇의 것이 먼저다.
@@ -144,7 +147,7 @@ impl Jihwi {
         let Some(errand) = self.errand_of(address) else {
             return;
         };
-        let folder = errand.folder.clone();
+        let (folder, place) = (errand.folder.clone(), errand.place().to_owned());
         let own = self.worker(&errand.bot).map(|b| b.check);
         let own = own.filter(|c| !c.trim().is_empty());
         let now = self.checks.get(address).map(|c| c.command.clone());
@@ -157,7 +160,7 @@ impl Jihwi {
             return;
         };
         if now.as_ref() != Some(&command) {
-            self.set_check(address, &command, folder);
+            self.set_check(address, &command, place);
         }
     }
 
@@ -382,7 +385,13 @@ impl Jihwi {
         }
         loop {
             let working = |w: &&crate::work::Work| w.record.working();
-            if self.works.list.iter().filter(working).count() >= self.effective_sessions() {
+            // worktree를 만드는 중이라 아직 세션이 없는 것도 센다.
+            let making = self.errands.list.iter().filter(|e| {
+                e.status == Status::Running
+                    && e.owner.as_ref().is_some_and(|o| o.starts_with(STARTING))
+            });
+            let used = self.works.list.iter().filter(working).count() + making.count();
+            if used >= self.effective_sessions() {
                 return;
             }
             let list = &self.errands.list;
@@ -426,7 +435,20 @@ impl Jihwi {
         }
         let bot = bot.context("맡은 봇이 지워짐")?;
         let by = self.assigned_to(&bot, Duty::T2Code)?;
-        let claimed = self.book(|j| j.claim_errand(errand.id, STARTING, second));
+        // 앞에서 따로 하던 폴더가 남아 있으면 거기서 이어 한다.
+        let place = Some(errand.place()).filter(|p| p.is_dir());
+        let place = place.unwrap_or(&errand.folder).to_owned();
+        let busy = self.busy_in(&place).map(|(_, name)| name);
+        if let Some(name) = &busy {
+            let repo = worktree::Repo::find(&place);
+            if place != errand.folder || repo.is_none_or(|r| r.dirty) {
+                let why = format!("‘{name}’ 세션이 끝나기를 기다림");
+                self.errands.held.insert(errand.id, (second + BUSY, why));
+                return Ok(());
+            }
+        }
+        let starting = format!("{STARTING}{}", errand.id);
+        let claimed = self.book(|j| j.claim_errand(errand.id, &starting, second));
         anyhow::ensure!(claimed == Some(true), "장부에 담당을 적지 못함");
         let before = match errand.note.as_str() {
             "" if errand.attempts > 0 => "알 수 없음",
@@ -436,23 +458,61 @@ impl Jihwi {
             provider: by.provider,
             model: Some(by.model),
             effort: by.effort,
-            cwd: errand.folder.clone(),
+            cwd: place,
             resume: None,
             prompt: keeper::job(&bot, &self.flows.memory(&bot.id), &errand.goal, before),
             read_only: false,
             grant: errand.grant,
             wide: self.works.settings.wide,
         };
+        if busy.is_none() {
+            self.open_errand(errand, spec, cx);
+            return Ok(());
+        }
+        let (errand, grounds) = (errand.clone(), self.runs.grounds());
+        cx.spawn(async move |this, cx| {
+            let (folder, hint) = (errand.folder.clone(), errand.title().to_owned());
+            let made = cx
+                .background_spawn(async move {
+                    worktree::create_session_worktree(&folder, "HEAD", "HEAD", &grounds, &hint)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match made {
+                    Ok(cwd) => this.open_errand(&errand, Spec { cwd, ..spec }, cx),
+                    Err(e) => {
+                        let why = format!("워크트리를 만들지 못함: {e:#}");
+                        this.book(|j| j.release_errand(errand.id, &starting, &why));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        Ok(())
+    }
+
+    /// 담당 이름을 적어 둔 일의 세션을 띄운다.
+    fn open_errand(&mut self, errand: &Errand, spec: Spec, cx: &mut Context<Self>) {
+        let starting = format!("{STARTING}{}", errand.id);
+        // worktree를 만드는 사이 사람이 그만두었을 수 있다.
+        if self
+            .errand_of(&starting)
+            .is_none_or(|e| e.status != Status::Running)
+        {
+            return;
+        }
+        let cwd = spec.cwd.clone();
         let Some((_, address)) = self.open_session(spec, false, cx) else {
             let why = self.works.warning.as_deref().unwrap_or_default().to_owned();
-            self.book(|j| j.release_errand(errand.id, STARTING, &why));
-            return Ok(());
+            self.book(|j| j.release_errand(errand.id, &starting, &why));
+            return;
         };
-        self.book(|j| j.move_errands(STARTING, &address));
-        self.set_hand(&address, &bot.id);
-        self.settle_in(errand.id, &address, &errand.folder);
+        self.book(|j| j.move_errands(&starting, &address));
+        self.set_hand(&address, &errand.bot);
+        self.settle_in(errand.id, &address, &errand.folder, &cwd);
         self.refresh(cx);
-        Ok(())
     }
 
     /// 세션이 끝났다고 했고 완료 명령, 리뷰, QA도 지났다. 다른 모델이 완료 기준을 확인한다.
@@ -500,7 +560,7 @@ impl Jihwi {
         let address = address.to_owned();
         let (ran, wanted) = (self.errands.ran.clone(), address.clone());
         cx.spawn(async move |this, cx| {
-            let (cwd, base) = (errand.folder.clone(), errand.base.clone());
+            let (cwd, base) = (errand.place().to_owned(), errand.base.clone());
             let verdict = cx
                 .background_spawn(async move {
                     match ran(&wanted) {

@@ -17,6 +17,8 @@ use jihwi_core::{
     planner::Request,
     routing::Duty,
     session::{Choice, Grant, Spec},
+    settings::Later,
+    worktree,
 };
 
 use crate::{
@@ -393,7 +395,14 @@ impl Jihwi {
             return;
         };
         let plan = &planned.plan;
+        let busy = self.busy_in(&planned.cwd).map(|(_, name)| name);
         if plan.pattern != Pattern::Alone {
+            // 저장소가 아니면 단계마다 나눌 폴더가 없어 원래 폴더에서 일한다.
+            if let Some(name) = busy.filter(|_| worktree::root_of(&planned.cwd).is_none()) {
+                let why = format!("‘{name}’ 세션이 이 폴더에서 일하는 중. 끝난 뒤에 시작하세요");
+                self.works.warning = Some(why.into());
+                return;
+            }
             self.begin_run(window, cx);
             return;
         }
@@ -413,11 +422,28 @@ impl Jihwi {
             grant: planned.draft.grant,
             wide: self.works.settings.wide,
         };
-        if self.launch(spec, false, window, cx).is_some()
-            && let (Some(check), Some(address)) = (check, self.selected.clone())
-        {
+        let repo = worktree::Repo::find(&cwd);
+        let apart = self.works.settings.apart || busy.is_some();
+        let task = Later {
+            id: jiff::Timestamp::now().as_nanosecond().to_string(),
+            goal: planned.draft.prompt.clone(),
+            spec,
+            auto: false,
+            review: None,
+            qa: None,
+            bot: None,
             // 계획에서 본 명령이므로 응답이 끝나면 바로 확인한다.
-            self.set_check(&address, &check, cwd);
+            check,
+        };
+        match repo {
+            Some(repo) if apart && (busy.is_none() || !repo.dirty) => {
+                self.run_apart(task, "HEAD".into(), window, cx);
+            }
+            // 바로 나누지 못하면 기다리게 두고, 승인 화면에서 바꿀 수 있게 한다.
+            _ if busy.is_some() => self.put_off(task, window, cx),
+            _ => {
+                self.run_task(task, &cwd, Some(window), cx);
+            }
         }
     }
 

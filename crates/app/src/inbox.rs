@@ -1,6 +1,9 @@
 //! 승인 화면. 세션, 봇, 워크플로우가 사람에게 물은 것을 한 목록에서 보고 그 자리에서 답한다.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AnyElement, Context, FontWeight, Role, ScrollHandle, SharedString, Window, div, prelude::*, px,
@@ -11,6 +14,7 @@ use jihwi_core::{
     memory,
     run::Phase,
     session::{Update, Wants},
+    worktree,
 };
 
 use crate::{
@@ -46,6 +50,10 @@ pub(crate) enum Wait {
     Memory(String, String),
     /// 밖에서 온 워크플로우 제안
     Offer(String),
+    /// 따로 만든 worktree에서 끝낸 작업
+    Land(PathBuf),
+    /// 앞 작업이 끝나기를 기다리는 새 작업. 답을 기다리는 것은 아니다.
+    Later(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +70,8 @@ enum Do {
     Again,
     Merge,
     Drop,
+    /// 기다리지 않고 시작
+    Now,
 }
 
 struct Request {
@@ -82,7 +92,7 @@ struct Request {
 
 impl Request {
     fn find(&self, wanted: &[Do]) -> Option<usize> {
-        self.acts.iter().position(|(_, act)| wanted.contains(act))
+        self.acts.iter().rposition(|(_, act)| wanted.contains(act))
     }
 
     fn yes(&self) -> Option<usize> {
@@ -92,6 +102,7 @@ impl Request {
             Do::Settle(Status::Done),
             Do::Keep(memory::Status::Active),
             Do::Accept,
+            Do::Now,
             Do::Merge,
         ])
     }
@@ -103,6 +114,7 @@ impl Request {
             Do::Settle(Status::Dropped),
             Do::Keep(memory::Status::Archived),
             Do::Again,
+            Do::Drop,
         ])
     }
 }
@@ -140,6 +152,7 @@ impl Jihwi {
                 waits.push(Wait::Merge(run.id.clone()));
             }
         }
+        waits.extend(self.waiting_lands().into_iter().map(Wait::Land));
         for placed in &self.layout.nodes {
             let address = &placed.node.address;
             let care = self.reviews.get(address).map(|r| &r.care);
@@ -155,6 +168,14 @@ impl Jihwi {
         let memories = self.approvals.memories.iter();
         waits.extend(memories.map(|(bot, m)| Wait::Memory(bot.clone(), m.text.clone())));
         waits
+    }
+
+    /// 승인 화면에 늘어놓을 것. 기다리는 새 작업이 맨 뒤에 온다.
+    fn lined(&self) -> Vec<Wait> {
+        let mut lined = self.waits();
+        let later = self.works.settings.later.iter();
+        lined.extend(later.map(|t| Wait::Later(t.id.clone())));
+        lined
     }
 
     /// 이 봇이 사람에게 물은 것의 수
@@ -173,6 +194,14 @@ impl Jihwi {
             Wait::Ask(address, _) => {
                 self.works.settings.hands.get(address).map(String::as_str) == Some(bot)
             }
+            Wait::Land(folder) => self.land_at(folder).is_some_and(|land| {
+                self.works
+                    .settings
+                    .hands
+                    .get(&land.address)
+                    .map(String::as_str)
+                    == Some(bot)
+            }),
             _ => false,
         };
         self.waits().iter().filter(|w| mine(w)).count()
@@ -194,9 +223,8 @@ impl Jihwi {
     }
 
     fn folder_name(&self, address: &str) -> String {
-        let folder = self.folder_of(address);
-        let folder = folder.as_ref().and_then(|f| f.file_name());
-        folder.map_or_else(String::new, |f| f.to_string_lossy().into_owned())
+        let name = self.node(address).and_then(|n| self.place_name(n));
+        name.unwrap_or_default()
     }
 
     fn request(&self, wait: Wait) -> Option<Request> {
@@ -365,6 +393,80 @@ impl Jihwi {
                     ("기억하기", Do::Keep(memory::Status::Active)),
                 ];
             }
+            Wait::Land(folder) => {
+                let land = self.land_at(&folder)?;
+                let onto = land.home.branch.as_deref().unwrap_or_default();
+                let top = land.home.top.file_name().unwrap_or_default();
+                made.shape = Icon::Merge;
+                made.who = self.session_name(&land.address);
+                made.place = format!("{} · {onto}", top.to_string_lossy());
+                made.kind = "작업 합치기";
+                let how = match self.land_check(land) {
+                    Some(command) => {
+                        format!("먼저 따로 합쳐서 `{command}` 명령을 실행하고, 통과하면 합칩니다.")
+                    }
+                    None => "정해 둔 완료 명령이 없어 충돌이 없는지만 확인하고 합칩니다.".into(),
+                };
+                if self.landing(&folder) {
+                    made.kind = "합치는 중";
+                    made.title = "따로 합쳐 보고 확인하는 중입니다".into();
+                    made.detail = how;
+                    made.acts = vec![("세션 보기", Do::See)];
+                } else if let Some(clash) = &land.clash {
+                    made.title = "합치지 못했습니다. 이 세션이 고치게 할까요?".into();
+                    made.detail = match &clash.why[..] {
+                        "" => clash.reason(),
+                        why => format!("{}\n\n{why}", clash.reason()),
+                    };
+                    made.acts = vec![
+                        ("나중에", Do::Pass),
+                        ("세션 보기", Do::See),
+                        ("다시 합치기", Do::Merge),
+                    ];
+                    // 밖에서 띄운 세션에는 보낼 수 없다.
+                    if self.record(&land.address).is_some() {
+                        made.acts.push(("고치게 하기", Do::Carry));
+                    }
+                } else {
+                    made.title = format!("따로 한 작업이 끝났습니다. {onto}에 합칠까요?");
+                    made.detail = match &land.why {
+                        Some(why) => format!("합치지 못했습니다. {why}\n\n{}", land.stat),
+                        None => format!("{}\n\n{how}", land.stat),
+                    };
+                    made.acts = vec![
+                        ("나중에", Do::Pass),
+                        ("세션 보기", Do::See),
+                        ("합치기", Do::Merge),
+                    ];
+                }
+            }
+            Wait::Later(id) => {
+                let task = self.later(&id)?;
+                let folder = &task.spec.cwd;
+                let name = folder.file_name().unwrap_or_default();
+                made.who = task.spec.provider.name().into();
+                made.place = name.to_string_lossy().into_owned();
+                made.kind = "차례를 기다림";
+                made.title = one_line(&task.goal);
+                let busy = self.busy_in(folder);
+                let stuck = self.grounds.stuck.contains(&id);
+                made.detail = match &busy {
+                    _ if !folder.is_dir() => "폴더가 없어 시작하지 못합니다.".into(),
+                    _ if stuck => "시작하지 못했습니다.".into(),
+                    Some((_, name)) => format!("‘{name}’ 세션이 끝나면 이 폴더에서 시작합니다."),
+                    None => "곧 시작합니다.".into(),
+                };
+                made.acts = vec![("취소", Do::Drop)];
+                if busy.is_some() {
+                    made.acts.push(("앞 작업 보기", Do::See));
+                }
+                if stuck {
+                    made.acts.push(("다시 시작", Do::Now));
+                } else if busy.is_some() && worktree::root_of(folder).is_some() {
+                    made.acts.push(("새 워크트리에서 지금 시작", Do::Now));
+                    made.detail += " 지금 시작하면 마지막 커밋에서 갈라지고, 커밋하지 않은 변경은 들어가지 않습니다.";
+                }
+            }
             Wait::Offer(name) => {
                 let (_, offer) = self.flows.offers.iter().find(|(n, _)| *n == name)?;
                 made.shape = Icon::Flow;
@@ -417,7 +519,7 @@ impl Jihwi {
     }
 
     fn requests(&self) -> Vec<Request> {
-        let waits = self.waits().into_iter();
+        let waits = self.lined().into_iter();
         waits.filter_map(|w| self.request(w)).collect()
     }
 
@@ -497,7 +599,7 @@ impl Jihwi {
         if !self.in_inbox() {
             return;
         }
-        let waits = self.waits();
+        let waits = self.lined();
         if self.approvals.shown.as_ref().map(|(list, _)| list) != Some(&waits) {
             self.approvals.shown = Some((waits, now));
         }
@@ -506,7 +608,7 @@ impl Jihwi {
     fn requests_read(&self, cx: &Context<Self>) -> bool {
         let now = cx.background_executor().now();
         let shown = self.approvals.shown.as_ref();
-        shown.is_some_and(|(list, at)| *list == self.waits() && now - *at >= READ_TIME)
+        shown.is_some_and(|(list, at)| *list == self.lined() && now - *at >= READ_TIME)
     }
 
     /// `↩`. 명령은 이 키로 허용하지 않는다.
@@ -611,6 +713,11 @@ impl Jihwi {
                     return;
                 }
             }
+            (Wait::Land(folder), Do::Merge) => self.land(folder, cx),
+            (Wait::Land(folder), Do::Carry) => self.send_clash(folder, cx),
+            (Wait::Land(folder), Do::Pass) => self.skip_land(folder),
+            (Wait::Later(id), Do::Drop) => self.drop_later(id, cx),
+            (Wait::Later(id), Do::Now) => self.press_later(id, window, cx),
             (Wait::Care(address), Do::Pass) => {
                 if let Some(review) = self.reviews.get_mut(address) {
                     review.care = Care::Rest;
@@ -678,6 +785,17 @@ impl Jihwi {
                     self.open_offer(at);
                 }
             }
+            Wait::Land(folder) => {
+                if let Some(address) = self.land_at(folder).map(|l| l.address.clone()) {
+                    self.show_session(&address, window, cx);
+                }
+            }
+            Wait::Later(id) => {
+                let folder = self.later(id).map(|t| t.spec.cwd.clone());
+                if let Some((address, _)) = folder.and_then(|f| self.busy_in(&f)) {
+                    self.show_session(&address, window, cx);
+                }
+            }
             Wait::Memory(..) => {}
         }
         cx.notify();
@@ -716,8 +834,12 @@ impl Jihwi {
         let muted = color(theme.muted);
         let list = self.requests();
         let picked = self.place_in(&list);
-        let count = list.len();
+        let count = self.waits().len();
+        let later = list.len() > count;
         let about = match count {
+            0 if later => {
+                "답할 것은 없습니다. 아래 작업은 차례가 되면 저절로 시작합니다.".to_owned()
+            }
             0 => "지금은 없습니다. 세션이나 봇이 물으면 여기에 모입니다.".to_owned(),
             _ => format!("{count}개가 답을 기다립니다. 여기서 바로 답할 수 있습니다."),
         };
@@ -765,12 +887,13 @@ impl Jihwi {
                                 .child("승인"),
                         )
                         .child(div().mt(px(2.0)).text_color(muted).child(about))
-                        .when(count == 0, |el| {
+                        .when(list.is_empty(), |el| {
                             let what = [
                                 "세션이 명령을 실행하거나 파일을 고쳐도 되는지 물을 때",
                                 "봇이 다음 지시나 워크플로우를 제안할 때, 일을 끝내지 못했을 때",
                                 "봇이 다음에도 쓸 것을 기억해도 되는지 물을 때",
-                                "나눈 작업의 단계를 확인하거나 결과를 합칠 때",
+                                "나눈 작업의 단계를 확인할 때",
+                                "따로 만든 워크트리에서 끝낸 작업을 합칠 때",
                             ];
                             let lines = what.into_iter();
                             el.child(
@@ -903,7 +1026,10 @@ impl Jihwi {
                     .child(
                         div()
                             .flex_none()
-                            .text_color(color(theme.attention))
+                            .text_color(color(match request.wait {
+                                Wait::Later(_) => theme.muted,
+                                _ => theme.attention,
+                            }))
                             .child(request.kind),
                     ),
             )

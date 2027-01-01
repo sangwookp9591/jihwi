@@ -144,6 +144,7 @@ pub struct Jihwi {
     pub(crate) map_facts: Vec<Fact>,
     pub(crate) map_bots: Vec<Fact>,
     pub(crate) errands: crate::errand::Errands,
+    pub(crate) grounds: crate::ground::Grounds,
     /// 앱을 켠 뒤로 응답이 끝난 세션
     pub(crate) answered: HashSet<String>,
     /// 밖에서 시작한 세션마다 마지막으로 본 답
@@ -286,6 +287,7 @@ impl Jihwi {
             map_facts: Vec::new(),
             map_bots: Vec::new(),
             errands: Default::default(),
+            grounds: Default::default(),
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
             notice: Some("세션을 찾는 중".into()),
@@ -1756,11 +1758,7 @@ impl Jihwi {
         let node = &placed.node;
         let (x, y) = self.on_screen(placed);
         let run = node.agent == "orca-run";
-        let folder = node
-            .cwd
-            .as_deref()
-            .and_then(|c| c.rsplit('/').next())
-            .unwrap_or("");
+        let folder = self.place_name(node).unwrap_or_default();
         let vital = self.vital(node);
         let progress = self.mark_of(node);
         let model = vital.model.as_deref().map(short_model).unwrap_or_default();
@@ -2288,7 +2286,7 @@ impl Jihwi {
                 }
                 Entry::Session(index) => {
                     let node = &self.layout.nodes[index].node;
-                    let folder = node.cwd.as_deref().and_then(|c| c.rsplit('/').next());
+                    let folder = self.place_name(node).unwrap_or_default();
                     let label = one_line(&node.label);
                     line.aria_label(SharedString::from(label.clone()))
                         .child(self.render_icon(&node.agent, 16.0, theme))
@@ -2298,7 +2296,7 @@ impl Jihwi {
                                 .flex_none()
                                 .text_size(px(12.0))
                                 .text_color(muted)
-                                .child(folder.unwrap_or_default().to_owned()),
+                                .child(folder),
                         )
                         .child(mark(self.mark_of(node), &node.state, self.glow, theme))
                         .into_any_element()
@@ -2891,6 +2889,7 @@ impl Render for Jihwi {
             .on_action(cx.listener(Self::pick_folder))
             .on_action(cx.listener(Self::pick_model_panel))
             .on_action(cx.listener(Self::pick_branch_panel))
+            .on_action(cx.listener(Self::pick_site_panel))
             .on_action(cx.listener(Self::pick_method_panel))
             .on_action(cx.listener(Self::show_more))
             .on_action(cx.listener(Self::pick_grant_panel))

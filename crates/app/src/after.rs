@@ -227,6 +227,7 @@ impl Jihwi {
     /// 세션이 다시 일을 시작했으면 앞의 리뷰는 옛 변경을 본 것이다.
     pub(crate) fn drop_review(&mut self, address: &str) {
         self.stir_errand(address);
+        self.stir_land(address);
         let Some(review) = self.reviews.get_mut(address) else {
             return;
         };

@@ -27,6 +27,7 @@ use jihwi_core::{
     run::{Origin, Phase, Run},
     session::Ask,
     workflow::{self, Bot, Drafted, Fire, Library, MAX_DEPTH, Trigger, Workflow},
+    worktree,
 };
 
 use crate::{
@@ -659,6 +660,7 @@ impl Jihwi {
 
     /// 1초마다 부른다. 바뀐 파일, 때가 된 일정, 스킬의 요청, 끝난 실행을 차례로 살핀다.
     pub fn flow_tick(&mut self, now: &Zoned, cx: &mut Context<Self>) {
+        self.ground_tick(cx);
         if self.flows.library.is_none() {
             return;
         }
@@ -789,7 +791,14 @@ impl Jihwi {
         }
         let hold = self.works.settings.hold;
         let free = |(_, fire): &(Option<i64>, Fire)| {
-            !self.flow_busy(&fire.workflow) && (!hold || fire.pressed || fire.trigger == BY_HAND)
+            let flow = self.flows.list.iter().find(|f| f.id == fire.workflow);
+            // 저장소가 아니면 나눌 폴더가 없으므로 앞 작업이 끝나기를 기다린다.
+            let taken = flow.is_some_and(|f| {
+                worktree::root_of(&f.folder).is_none() && self.busy_in(&f.folder).is_some()
+            });
+            !taken
+                && !self.flow_busy(&fire.workflow)
+                && (!hold || fire.pressed || fire.trigger == BY_HAND)
         };
         let Some(at) = self.flows.queue.iter().position(free) else {
             return;
@@ -1003,7 +1012,11 @@ impl Jihwi {
                 None
             } else if !r.changed() {
                 Some((r.id.clone(), End::Discard))
-            } else if origin.merge && r.clean() && r.repo.is_some() {
+            } else if origin.merge
+                && r.clean()
+                && let Some(repo) = &r.repo
+                && self.busy_in(&repo.top).is_none()
+            {
                 Some((r.id.clone(), End::Merge))
             } else {
                 None

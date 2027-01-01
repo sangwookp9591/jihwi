@@ -16,9 +16,7 @@ use gpui::{
 use jihwi_core::{
     budget::BudgetState,
     control::{self, Job},
-    errand::Task,
     graph::Node,
-    keeper,
     ledger::{self, HandoffSpec, Packet},
     metrics::{format_bytes, format_cpu},
     model::{Certainty, Fact, LinkKind},
@@ -31,7 +29,7 @@ use jihwi_core::{
     session::{
         self, Agent, Ask, Choice, Grant, Line, Provider, Record, Session, Spec, State, Update,
     },
-    settings::{Settings, WhenFull},
+    settings::{Later, Settings, WhenFull},
     transcript::{self, Usage},
     verify,
     worktree::{self, Branch},
@@ -41,12 +39,13 @@ use crate::{
     alert::Alert,
     command::{
         Approve, CleanUp, Connect, Delete, Deny, Dismiss, Finish, Interrupt, MoreOptions, NewWork,
-        NextAttention, Open, PickBranch, PickFolder, PickGrant, PickMethod, PickModel, PlanWork,
-        Quit, SwitchSession, ToggleChatWide, Verify,
+        NextAttention, Open, PickBranch, PickFolder, PickGrant, PickMethod, PickModel, PickSite,
+        PlanWork, Quit, SwitchSession, ToggleChatWide, Verify,
     },
     crew_map::is_group,
     flow_edit::Act,
     frame::{COLUMN, Icon, card, icon},
+    ground::Site,
     manner::method_name,
     menu::Page,
     plan::Planned,
@@ -204,6 +203,8 @@ pub(crate) enum DraftPanel {
     Branches,
     Methods,
     Grants,
+    /// 어디에서 언제 할지
+    Sites,
 }
 
 #[derive(Clone)]
@@ -218,8 +219,12 @@ pub(crate) struct Draft {
     /// 자주 바꾸지 않는 것까지 보일지
     pub more: bool,
     model_pick: usize,
-    /// true면 지정한 브랜치 기준 새 워크트리를 만들어 시작한다.
-    use_worktree: bool,
+    /// 사람이 고른 자리. 비어 있으면 겹치는지 보고 정한다.
+    pub site: Option<Site>,
+    /// git 저장소면 커밋하지 않은 변경이 있는지
+    pub repo: Option<bool>,
+    /// 시작하려다 자리를 물었는지
+    pub asked: bool,
     branches: Vec<Branch>,
     base_branch: Option<String>,
     branch_pick: usize,
@@ -239,14 +244,6 @@ pub(crate) struct Draft {
     reason: Option<String>,
     /// 앱이 고를 수 있는 모델이 없는지. 사람이 고르기 전에는 시작하지 않는다.
     unfit: bool,
-}
-
-/// 새 작업을 띄운 뒤 그 세션에 정할 것
-struct After {
-    review: Option<Reviewer>,
-    qa: Option<qa::Plan>,
-    bot: Option<String>,
-    goal: String,
 }
 
 impl Draft {
@@ -917,6 +914,14 @@ impl Jihwi {
         matches!(self.works.mode, Mode::Browse)
     }
 
+    /// 새 작업 화면에서 고른 폴더
+    pub fn draft_folder(&self) -> Option<PathBuf> {
+        match &self.works.mode {
+            Mode::Draft(draft) => draft.cwd().cloned(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn in_draft(&self) -> bool {
         matches!(self.works.mode, Mode::Draft(_))
     }
@@ -1193,7 +1198,12 @@ impl Jihwi {
                 Mode::Draft(d) if d.panel == DraftPanel::Models => {
                     "모델·프로바이더 검색 (예: claude, opus, codex, gemini)".into()
                 }
-                Mode::Draft(d) if matches!(d.panel, DraftPanel::Methods | DraftPanel::Grants) => {
+                Mode::Draft(d)
+                    if matches!(
+                        d.panel,
+                        DraftPanel::Methods | DraftPanel::Grants | DraftPanel::Sites
+                    ) =>
+                {
                     "아래에서 고르세요".into()
                 }
                 Mode::Draft(d) if d.panel == DraftPanel::Branches => {
@@ -1344,7 +1354,9 @@ impl Jihwi {
         let nodes = &self.layout.nodes;
         let selected = self.selected_index().map(|i| &nodes[i]);
         let mut known: Vec<PathBuf> = Vec::new();
+        // 다른 세션의 worktree에 새 작업을 얹지 않게 원래 폴더를 보인다.
         let mut push_dir = |path: PathBuf| {
+            let path = self.origin(&path);
             if !known.contains(&path) && path.is_dir() {
                 known.push(path);
             }
@@ -1373,7 +1385,9 @@ impl Jihwi {
             panel: DraftPanel::Folders,
             more: false,
             model_pick: 0,
-            use_worktree: self.works.settings.apart,
+            site: None,
+            repo: None,
+            asked: false,
             branches: Vec::new(),
             base_branch: None,
             branch_pick: 0,
@@ -1474,14 +1488,13 @@ impl Jihwi {
                 enter("선택"),
                 back,
             ],
-            DraftPanel::Methods | DraftPanel::Grants => {
+            DraftPanel::Methods | DraftPanel::Grants | DraftPanel::Sites => {
                 vec![arrows("↑↓", "이동"), enter("선택"), back]
             }
         }
     }
 
     pub(crate) fn load_draft_branches(&mut self, cx: &mut Context<Self>) {
-        let apart = self.works.settings.apart;
         let cwd = match &mut self.works.mode {
             Mode::Draft(draft) => {
                 let Some(cwd) = draft.cwd().cloned() else {
@@ -1493,7 +1506,8 @@ impl Jihwi {
                 draft.branches_for = Some(cwd.clone());
                 draft.branches.clear();
                 draft.base_branch = None;
-                draft.use_worktree = apart;
+                draft.site = None;
+                draft.repo = None;
                 draft.branch_pick = 0;
                 cwd
             }
@@ -1501,17 +1515,20 @@ impl Jihwi {
         };
         cx.spawn(async move |this, cx| {
             let target = cwd.clone();
-            let branches = cx
-                .background_spawn(async move { worktree::list_branches(&target) })
+            let (branches, repo) = cx
+                .background_spawn(async move {
+                    let repo = worktree::Repo::find(&target).map(|r| r.dirty);
+                    (worktree::list_branches(&target), repo)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if let Mode::Draft(draft) = &mut this.works.mode
                     && draft.branches_for.as_ref() == Some(&cwd)
                 {
                     if branches.is_empty() {
-                        draft.use_worktree = false;
                         draft.base_branch = None;
                     }
+                    draft.repo = repo;
                     draft.branches = branches;
                     cx.notify();
                 }
@@ -1790,7 +1807,7 @@ impl Jihwi {
     fn choose_draft_branch(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Mode::Draft(draft) = &mut self.works.mode {
             draft.base_branch = Some(name);
-            draft.use_worktree = true;
+            draft.site = Some(Site::Apart);
             draft.panel = DraftPanel::Folders;
         }
         self.clear_input(window, cx);
@@ -1814,7 +1831,7 @@ impl Jihwi {
                 }
                 DraftPanel::Models => draft.model_pick = 0,
                 DraftPanel::Branches => draft.branch_pick = 0,
-                DraftPanel::Methods | DraftPanel::Grants => {}
+                DraftPanel::Methods | DraftPanel::Grants | DraftPanel::Sites => {}
             }
         }
     }
@@ -1865,7 +1882,7 @@ impl Jihwi {
                     draft.branch_pick = draft.branch_pick.saturating_add_signed(down).min(last);
                 }
             }
-            DraftPanel::Methods | DraftPanel::Grants => self.step_manner(down),
+            DraftPanel::Methods | DraftPanel::Grants | DraftPanel::Sites => self.step_manner(down),
         }
     }
 
@@ -1894,12 +1911,15 @@ impl Jihwi {
         }
     }
 
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = match &self.works.mode {
             Mode::Draft(draft) => draft.panel,
             _ => return,
         };
-        if matches!(panel, DraftPanel::Methods | DraftPanel::Grants) {
+        if matches!(
+            panel,
+            DraftPanel::Methods | DraftPanel::Grants | DraftPanel::Sites
+        ) {
             self.choose_manner(window, cx);
             return;
         }
@@ -1943,20 +1963,36 @@ impl Jihwi {
             self.plan_work(&PlanWork, window, cx);
             return;
         }
-        let (mut spec, auto, use_worktree, base_ref, after) = {
-            let works = &mut self.works;
-            let Mode::Draft(draft) = &works.mode else {
-                return;
-            };
+        // 폴더를 다 살피기 전에 눌렀을 수 있고, 그사이 바뀌었을 수도 있다.
+        let folder = match &self.works.mode {
+            Mode::Draft(draft) => draft.cwd().cloned(),
+            _ => None,
+        };
+        let repo = folder.and_then(|f| worktree::Repo::find(&f));
+        if let Mode::Draft(draft) = &mut self.works.mode {
+            draft.repo = repo.map(|r| r.dirty);
             if draft.unfit {
-                works.warning = Some(UNFIT.into());
+                self.works.warning = Some(UNFIT.into());
                 return;
             }
-            let (Some(cwd), Some(model)) = (draft.cwd(), works.models.get(works.model)) else {
-                works.warning = Some("일할 폴더를 고르세요".into());
+            if draft.cwd().is_none() || self.works.models.is_empty() {
+                self.works.warning = Some("일할 폴더를 고르세요".into());
                 return;
-            };
-            let spec = Spec {
+            }
+        }
+        let Some(site) = self.settle_site(window, cx) else {
+            return;
+        };
+        let works = &self.works;
+        let Mode::Draft(draft) = &works.mode else {
+            return;
+        };
+        let (Some(cwd), Some(model)) = (draft.cwd(), works.models.get(works.model)) else {
+            return;
+        };
+        let task = Later {
+            id: jiff::Timestamp::now().as_nanosecond().to_string(),
+            spec: Spec {
                 provider: model.provider,
                 model: Some(model.model.clone()),
                 effort: model.efforts.get(works.effort).cloned(),
@@ -1966,106 +2002,27 @@ impl Jihwi {
                 read_only: false,
                 grant: draft.grant,
                 wide: works.settings.wide,
-            };
-            let auto = draft.reason.is_some() && works.settings.model.is_none();
-            let base_ref = draft
-                .base_branch
-                .clone()
-                .unwrap_or_else(|| "HEAD".to_owned());
-            // 브랜치를 다 읽기 전에 시작하면 저장소가 아닌 폴더일 수 있다.
-            let apart = draft.use_worktree
-                && (!draft.branches.is_empty() || worktree::Repo::find(cwd).is_some());
-            let after = After {
-                review: draft.review.clone(),
-                qa: draft.qa.clone(),
-                bot: draft.bot.clone(),
-                goal: draft.prompt.clone(),
-            };
-            (spec, auto, apart, base_ref, after)
+            },
+            goal: draft.prompt.clone(),
+            auto: draft.reason.is_some() && works.settings.model.is_none(),
+            review: draft.review.clone(),
+            qa: draft.qa.clone(),
+            bot: draft.bot.clone(),
+            check: None,
         };
-        let hint = spec.prompt.clone();
-        if let Some(bot) = after.bot.as_ref().and_then(|id| self.worker(id)) {
-            let memory = self.flows.memory(&bot.id);
-            spec.prompt = keeper::job(&bot, &memory, &hint, "");
-        }
-        let mut settings = self.works.settings.clone();
-        settings.remember_folder(&spec.cwd);
+        let from = draft.base_branch.clone();
+        let mut settings = works.settings.clone();
+        settings.remember_folder(&task.spec.cwd);
         self.keep(settings, cx);
-        if !use_worktree {
-            let key = self.launch(spec, auto, window, cx);
-            self.begin_after(key, after, cx);
-            return;
-        }
-        let grounds = self.runs.grounds();
-        let source_cwd = spec.cwd.clone();
-        let fresh = self.works.settings.fresh;
-        self.works.warning = Some(Alert::info(match fresh {
-            true => "원격의 최신 커밋을 받아 워크트리 만드는 중".to_owned(),
-            false => format!("{base_ref} 기준 워크트리 만드는 중"),
-        }));
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let (base, note) = match fresh {
-                        true => worktree::latest(&source_cwd, &base_ref),
-                        false => (base_ref, None),
-                    };
-                    worktree::create_session_worktree(&source_cwd, &base, &grounds, &hint)
-                        .map(|cwd| (cwd, note))
-                })
-                .await;
-            this.update_in(cx, |this, window, cx| {
-                this.works.calm();
-                match result {
-                    Ok((wt_cwd, note)) => {
-                        let mut wt_spec = spec;
-                        wt_spec.cwd = wt_cwd;
-                        let key = this.launch(wt_spec, auto, window, cx);
-                        this.begin_after(key, after, cx);
-                        if note.is_some() {
-                            this.works.warning = note.map(Alert::from);
-                        }
-                    }
-                    Err(e) => {
-                        this.works.warning =
-                            Some(Alert::failed(format!("워크트리를 만들지 못함: {e:#}")));
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn begin_after(&mut self, key: Option<usize>, after: After, cx: &mut Context<Self>) {
-        let address = key.and_then(|key| Some(self.works.by_key(key)?.record.address.clone()));
-        let Some(address) = address else {
-            return;
-        };
-        if after.review.is_some() {
-            self.set_review(&address, after.review, cx);
-        }
-        if after.qa.is_some() {
-            self.set_qa(&address, after.qa, cx);
-        }
-        if let Some(bot) = after.bot.and_then(|id| self.worker(&id)) {
-            self.set_hand(&address, &bot.id);
-            let spec = self.record(&address).map(|r| r.spec.clone());
-            let Some(spec) = spec else {
-                return;
-            };
-            let task = Task {
-                key: format!("hand:{}", jiff::Timestamp::now().as_nanosecond()),
-                bot: bot.id,
-                goal: after.goal,
-                done_when: bot.done_when,
-                folder: spec.cwd,
-                grant: spec.grant,
-                back: None,
-            };
-            self.note_errand(&task, &address);
+        match site {
+            Site::After => self.put_off(task, window, cx),
+            Site::Apart => {
+                self.run_apart(task, from.unwrap_or_else(|| "HEAD".into()), window, cx);
+            }
+            _ => {
+                let folder = task.spec.cwd.clone();
+                self.run_task(task, &folder, Some(window), cx);
+            }
         }
     }
 
@@ -3405,6 +3362,11 @@ impl Jihwi {
         let settings = &self.works.settings;
         let more = draft.more;
         let branches = draft.panel == DraftPanel::Branches || draft.base_branch.is_some();
+        let (site, busy) = self.site_of(draft);
+        let sites = draft.panel == DraftPanel::Sites || draft.site.is_some() || busy.is_some();
+        let placed = alone && (sites || has_git && (more || settings.apart || branches));
+        let clash = busy.is_some() && matches!(site, None | Some(Site::Here));
+        let site_note = self.site_note(draft);
         let methods = draft.panel == DraftPanel::Methods;
         let branch_label = draft
             .base_branch
@@ -3458,25 +3420,25 @@ impl Jihwi {
                             }))
                             .child(div().max_w(px(150.0)).truncate().child(folder_chip_label)),
                     )
+                    .when(placed, |el| {
+                        el.child(
+                            chip("draft-chip-worktree", draft.panel == DraftPanel::Sites)
+                                .debug_selector(|| "draft-chip-worktree".into())
+                                .aria_label("실행 위치 고르기")
+                                .when(clash, |el| el.text_color(attention))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_site_panel(&PickSite, window, cx);
+                                }))
+                                .child(format!(
+                                    "위치: {} ⌘⇧G",
+                                    site.map_or("시작할 때 고르기", Site::name)
+                                )),
+                        )
+                    })
                     .when(
-                        has_git && (more || draft.use_worktree || settings.apart || branches),
+                        has_git && (more || branches || site == Some(Site::Apart)),
                         |el| {
                             el.child(
-                                chip("draft-chip-worktree", draft.use_worktree)
-                                    .aria_label("실행 위치 전환")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Mode::Draft(draft) = &mut this.works.mode {
-                                            draft.use_worktree = !draft.use_worktree;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(if draft.use_worktree {
-                                        "새 워크트리"
-                                    } else {
-                                        "현재 폴더"
-                                    }),
-                            )
-                            .child(
                                 chip("draft-chip-branch", draft.panel == DraftPanel::Branches)
                                     .aria_label("기준 브랜치 선택")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -3601,6 +3563,16 @@ impl Jihwi {
                     .truncate()
                     .child(reason)
             }))
+            .children(site_note.map(|note| {
+                div()
+                    .debug_selector(|| "draft-site-note".into())
+                    .flex_none()
+                    .px(px(10.0))
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(if clash { attention } else { muted })
+                    .child(note)
+            }))
             .when(draft.unfit && alone, |el| {
                 el.child(
                     div()
@@ -3624,7 +3596,7 @@ impl Jihwi {
             .pt(px(4.0));
 
         match draft.panel {
-            DraftPanel::Methods | DraftPanel::Grants => {
+            DraftPanel::Methods | DraftPanel::Grants | DraftPanel::Sites => {
                 list = list.children(self.manner_rows(draft, theme, cx));
             }
             DraftPanel::Folders => {
@@ -3854,6 +3826,7 @@ impl Jihwi {
         }
 
         let choosing = match draft.panel {
+            DraftPanel::Sites => Some("실행 위치. 어디에서 언제 시작할지 고르세요"),
             DraftPanel::Grants => Some("권한. 어디까지 묻지 않고 하게 할지 고르세요"),
             DraftPanel::Methods => Some("처리 방식. 몇 세션이 어떻게 나눠 할지 고르세요"),
             _ => None,

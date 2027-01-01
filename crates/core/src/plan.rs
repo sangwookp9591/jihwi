@@ -531,7 +531,9 @@ impl Plan {
     /// 한 세션에 모두 맡길 때 마지막에 성공해야 하는 명령
     pub fn check(&self) -> Option<String> {
         let mut checks: Vec<&str> = Vec::new();
-        for check in self.steps.iter().filter_map(|s| s.check.as_deref()) {
+        // 명령 단계의 명령은 배포처럼 한 번만 해야 하는 일일 수 있다.
+        let proofs = self.steps.iter().filter(|s| s.flow.kind == Kind::Agent);
+        for check in proofs.filter_map(|s| s.check.as_deref()) {
             if !checks.contains(&check) {
                 checks.push(check);
             }

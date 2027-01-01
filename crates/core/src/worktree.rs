@@ -4,6 +4,7 @@
 //! 커밋만 남기므로 사용자의 브랜치 목록도 그대로다.
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -41,12 +42,35 @@ pub struct Sealed {
     pub diff: String,
 }
 
-/// 사용자의 폴더에 합치다 만난 충돌
+/// 사용자의 폴더에 합치지 못한 까닭
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Clash {
     /// 충돌했을 때 사용자의 커밋
     pub head: String,
     pub files: Vec<String>,
+    /// 충돌은 없지만 합친 상태에서 완료 명령이 실패했으면 그 결과
+    #[serde(default)]
+    pub why: String,
+}
+
+impl Clash {
+    /// 한 줄로 적은 까닭
+    pub fn reason(&self) -> String {
+        match self.why.is_empty() {
+            true => format!("충돌한 파일: {}", few(&self.files)),
+            false => "합친 상태에서 완료 명령이 실패함".into(),
+        }
+    }
+}
+
+/// 이름이 많으면 앞의 몇 개만 적는다.
+fn few(names: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let shown = names[..names.len().min(SHOWN)].join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} 외 {more}개"),
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<Output> {
@@ -142,8 +166,33 @@ pub fn link_env(source: &Path, worktree: &Path) {
         if dst.exists() || dst.symlink_metadata().is_ok() {
             continue;
         }
+        if name_str == "node_modules" && clone_folder(&entry.path(), &dst) {
+            continue;
+        }
         let _ = std::os::unix::fs::symlink(entry.path(), dst);
     }
+}
+
+/// 디스크를 더 쓰지 않는 복제본(APFS)을 만든다. 링크로 두면 한 세션의 설치가 다른 세션의 것을 바꾼다.
+///
+/// `.venv`는 안의 스크립트에 원래 경로가 적혀 있어 복제해도 나뉘지 않으므로 링크로 둔다.
+#[cfg(target_os = "macos")]
+fn clone_folder(from: &Path, to: &Path) -> bool {
+    let copied = Command::new("/bin/cp")
+        .args(["-c", "-R"])
+        .args([from, to])
+        .stdin(Stdio::null())
+        .output();
+    let ok = copied.is_ok_and(|o| o.status.success());
+    if !ok {
+        std::fs::remove_dir_all(to).ok();
+    }
+    ok
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn clone_folder(_from: &Path, _to: &Path) -> bool {
+    false
 }
 
 #[cfg(not(unix))]
@@ -255,7 +304,6 @@ pub fn latest(cwd: &Path, base_ref: &str) -> (String, Option<String>) {
     }
 }
 
-/// `base` 뒤의 커밋, 커밋하지 않은 변경, 새 파일을 모두 담은 변경. 사용자의 인덱스는 건드리지 않는다.
 /// 시작한 커밋 뒤로 저장소에 생긴 일. 앱이 git에 직접 묻는다.
 pub fn since(cwd: &Path, base: &str) -> Result<String> {
     let new = ask(cwd, &["rev-list", &format!("{base}..HEAD")])?;
@@ -274,40 +322,13 @@ pub fn since(cwd: &Path, base: &str) -> Result<String> {
     Ok(text)
 }
 
+/// `base` 뒤의 커밋, 커밋하지 않은 변경, 새 파일을 모두 담은 변경. 사용자의 인덱스는 건드리지 않는다.
 pub fn changes(cwd: &Path, base: Option<&str>) -> Result<String> {
     let repo = Repo::find(cwd).context("git 저장소가 아니라 변경을 읽지 못함")?;
     // 그사이 다른 브랜치로 옮겼으면 갈라진 곳부터 본다.
     let start = base.and_then(|b| ask(&repo.top, &["merge-base", b, "HEAD"]).ok());
     let start = start.unwrap_or_else(|| repo.base.clone());
-    let index = PathBuf::from(ask(&repo.top, &["rev-parse", "--git-path", "index"])?);
-    let mine = std::env::temp_dir().join(format!(
-        "jihwi-index-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    ));
-    let index = repo.top.join(index);
-    if index.exists() {
-        std::fs::copy(&index, &mine).context("git 인덱스를 읽지 못함")?;
-    }
-    let run = |args: &[&str]| -> Result<String> {
-        let output = Command::new("git")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env("GIT_INDEX_FILE", &mine)
-            .arg("-C")
-            .arg(&repo.top)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "git {}: {}",
-            args[0],
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    };
-    let diff = run(&["add", "-A"]).and_then(|_| {
+    with_all_staged(&repo.top, |run| {
         run(&[
             "diff",
             "--cached",
@@ -319,9 +340,99 @@ pub fn changes(cwd: &Path, base: Option<&str>) -> Result<String> {
             "--dst-prefix=b/",
             &start,
         ])
+    })
+}
+
+/// 지금 폴더의 파일을 모두 담은 임시 인덱스로 git을 부른다. 진짜 인덱스와 파일은 그대로다.
+fn with_all_staged<T>(
+    top: &Path,
+    work: impl FnOnce(&dyn Fn(&[&str]) -> Result<String>) -> Result<T>,
+) -> Result<T> {
+    let index = top.join(ask(top, &["rev-parse", "--git-path", "index"])?);
+    let mine = std::env::temp_dir().join(format!(
+        "jihwi-index-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    if index.exists() {
+        std::fs::copy(&index, &mine).context("git 인덱스를 읽지 못함")?;
+    }
+    let run = |args: &[&str]| -> Result<String> {
+        let output = Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_INDEX_FILE", &mine)
+            .arg("-C")
+            .arg(top)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "git {}: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let done = run(&["add", "-A"]).and_then(|_| {
+        for name in linked_env_names(top, top) {
+            run(&["rm", "--cached", "-q", "--ignore-unmatch", "--", &name])?;
+        }
+        work(&run)
     });
     std::fs::remove_file(&mine).ok();
-    diff
+    done
+}
+
+/// 이 폴더가 든 작업 폴더의 맨 위. git을 부르지 않으므로 화면에서 불러도 된다.
+pub fn root_of(folder: &Path) -> Option<PathBuf> {
+    let folder = folder.canonicalize().ok()?;
+    let root = folder.ancestors().find(|p| p.join(".git").exists());
+    root.map(Path::to_owned)
+}
+
+/// 두 폴더에서 고치면 서로의 파일을 덮어쓸 수 있는지. 같은 저장소라도 worktree가 다르면 아니다.
+pub fn same_ground(a: &Path, b: &Path) -> bool {
+    match (root_of(a), root_of(b)) {
+        (None, None) => {
+            let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+            real(a) == real(b)
+        }
+        (one, other) => one == other,
+    }
+}
+
+/// worktree들이 함께 쓰는 저장소
+pub fn project_of(root: &Path) -> Option<PathBuf> {
+    let git = root.join(".git");
+    if git.is_dir() {
+        return git.canonicalize().ok();
+    }
+    let text = std::fs::read_to_string(&git).ok()?;
+    let own = root.join(text.trim().strip_prefix("gitdir:")?.trim());
+    let common = std::fs::read_to_string(own.join("commondir")).ok()?;
+    own.join(common.trim()).canonicalize().ok()
+}
+
+/// 갈라진 뒤 두 worktree가 모두 고친 파일
+pub fn overlap(a: &Path, b: &Path) -> Result<Vec<String>> {
+    let head = ask(b, &["rev-parse", "HEAD"])?;
+    let split = ask(a, &["merge-base", "HEAD", &head])?;
+    let touched = |root: &Path| -> Result<BTreeSet<String>> {
+        let plain = ["-c", "core.quotePath=false"];
+        let changed = ask(
+            root,
+            &[&plain[..], &["diff", "--name-only", &split]].concat(),
+        )?;
+        let new = ["ls-files", "--others", "--exclude-standard"];
+        let new = ask(root, &[&plain[..], &new[..]].concat())?;
+        let names = changed.lines().chain(new.lines());
+        let linked = |n: &&str| !should_link_env_entry(n, true);
+        Ok(names.filter(linked).map(str::to_owned).collect())
+    };
+    let (a, b) = (touched(a)?, touched(b)?);
+    Ok(a.intersection(&b).cloned().collect())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -378,6 +489,7 @@ fn remove_merged(folder: &Path) -> Result<()> {
     if let Some(branch) = repo.branch.filter(|b| b.starts_with("jihwi/")) {
         git(main, &["branch", "-d", &branch])?;
     }
+    std::fs::remove_file(note_of(folder)).ok();
     Ok(())
 }
 
@@ -404,10 +516,127 @@ fn slugify(hint: &str) -> String {
     }
 }
 
+/// 세션용 worktree를 만든 곳. 결과를 여기로 합친다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Home {
+    pub top: PathBuf,
+    /// 세션이 일하는 폴더가 저장소의 어디인지
+    pub prefix: PathBuf,
+    /// 갈라져 나온 브랜치. 원격 브랜치나 커밋에서 시작했으면 없고, 앱이 합치지 않는다.
+    pub branch: Option<String>,
+    pub base: String,
+}
+
+/// worktree 옆에 두는 쪽지. 안에 두면 세션의 변경으로 보인다.
+fn note_of(folder: &Path) -> PathBuf {
+    folder.with_extension("json")
+}
+
+/// 앱이 세션용으로 만든 worktree이면 그 맨 위와 만든 곳
+pub fn home_of(cwd: &Path, grounds: &Path) -> Option<(PathBuf, Home)> {
+    let sessions = grounds.join("sessions");
+    let name = cwd.strip_prefix(&sessions).ok()?.components().next()?;
+    let folder = sessions.join(name);
+    let note = std::fs::read(note_of(&folder)).ok()?;
+    Some((folder, serde_json::from_slice(&note).ok()?))
+}
+
+/// worktree의 지금 내용을 담은 커밋. 세션의 브랜치와 파일은 바꾸지 않는다.
+fn snapshot(folder: &Path, title: &str) -> Result<String> {
+    let open = ask(folder, &["diff", "--name-only", "--diff-filter=U"])?;
+    ensure!(open.is_empty(), "충돌을 해결하지 않은 파일이 있음: {open}");
+    let head = ask(folder, &["rev-parse", "HEAD"])?;
+    let merging = ask(folder, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok();
+    let tree = with_all_staged(folder, |run| Ok(run(&["write-tree"])?.trim().to_owned()))?;
+    let same = ask(folder, &["rev-parse", "HEAD^{tree}"])? == tree;
+    if same && merging.is_none() {
+        return Ok(head);
+    }
+    let mut args = vec!["commit-tree", &tree, "-p", &head];
+    if let Some(other) = &merging {
+        args.extend(["-p", other]);
+    }
+    args.extend(["-m", title]);
+    ask(folder, &args)
+}
+
+impl Home {
+    fn repo(&self) -> Repo {
+        Repo {
+            top: self.top.clone(),
+            prefix: self.prefix.clone(),
+            base: self.base.clone(),
+            branch: self.branch.clone(),
+            dirty: false,
+        }
+    }
+
+    /// 합칠 것이 있으면 바뀌는 양
+    pub fn pending(&self, folder: &Path, title: &str) -> Result<Option<String>> {
+        let commit = snapshot(folder, title)?;
+        self.repo().summary(&[commit])
+    }
+
+    /// `place`에서 먼저 합쳐 보고 `check`를 통과해야 원래 폴더에 합친다.
+    ///
+    /// 통과하지 못했으면 원래 폴더도 세션의 브랜치도 그대로다.
+    pub fn land(
+        &self,
+        folder: &Path,
+        title: &str,
+        place: &Path,
+        check: impl FnOnce(&Path) -> Result<Option<String>>,
+    ) -> Result<Option<Clash>> {
+        let repo = self.repo();
+        let start = ask(folder, &["rev-parse", "HEAD"])?;
+        let commit = snapshot(folder, title)?;
+        // 그사이 세션이 커밋했으면 그 커밋을 지우지 않는다.
+        let keep = || match ask(folder, &["rev-parse", "HEAD"])? == start {
+            true => ask(folder, &["reset", "-q", &commit]).map(drop),
+            false => Ok(()),
+        };
+        let clear = || {
+            let path = place.to_string_lossy();
+            git(&self.top, &["worktree", "remove", "--force", &path]).ok();
+        };
+        clear();
+        if let Some(parent) = place.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let landed = (|| {
+            let (head, ready) = match repo.rehearse(std::slice::from_ref(&commit), place)? {
+                Ok(tried) => tried,
+                Err(clash) => {
+                    // 세션이 이어서 합칠 수 있게 하던 것을 그 브랜치에 남긴다.
+                    keep()?;
+                    return Ok(Some(clash));
+                }
+            };
+            link_env(&self.top, place);
+            if let Some(why) = check(&place.join(&self.prefix))? {
+                keep()?;
+                return Ok(Some(Clash {
+                    head,
+                    files: Vec::new(),
+                    why,
+                }));
+            }
+            repo.settle(&head, &ready, title)?;
+            keep()?;
+            Ok(None)
+        })();
+        clear();
+        landed
+    }
+}
+
 /// 지정한 브랜치/커밋(`base_ref`)을 기준으로 단일 세션용 git worktree를 만든다.
+///
+/// `onto`는 사람이 고른 브랜치다. 원격의 최신 커밋에서 시작해도 결과는 이 브랜치에 합친다.
 pub fn create_session_worktree(
     cwd: &Path,
     base_ref: &str,
+    onto: &str,
     grounds: &Path,
     hint: &str,
 ) -> Result<PathBuf> {
@@ -445,7 +674,23 @@ pub fn create_session_worktree(
         ],
     )?;
     link_env(&repo.top, &wt_dir);
-    let session_cwd = wt_dir.join(&repo.prefix);
+    let local = format!("refs/heads/{onto}");
+    let branch = match onto {
+        "HEAD" => repo.branch.clone(),
+        name if ask(&repo.top, &["rev-parse", "-q", "--verify", &local]).is_ok() => {
+            Some(name.to_owned())
+        }
+        _ => None,
+    };
+    let home = Home {
+        top: repo.top.clone(),
+        prefix: repo.prefix.clone(),
+        branch,
+        base: commit,
+    };
+    std::fs::write(note_of(&wt_dir), serde_json::to_vec(&home)?)?;
+    // 빈 경로를 붙이면 끝에 `/`가 남아 폴더 이름을 읽지 못한다.
+    let session_cwd: PathBuf = wt_dir.join(&repo.prefix).components().collect();
     if session_cwd.is_dir() {
         Ok(session_cwd)
     } else {
@@ -634,7 +879,39 @@ impl Repo {
     ///
     /// 커밋하지 않은 변경이 있는 폴더에서 충돌이 나면 git이 그 변경을 되살리지 못할 수 있다.
     /// 충돌했으면 그 내용을 돌려주고, 합쳤으면 None이다.
-    pub fn merge(&self, commits: &[String], message: &str, folder: &Path) -> Result<Option<Clash>> {
+    /// 그사이 사용자의 폴더에 다른 커밋이 들어왔으면 합친 상태에서 `check`도 통과해야 한다.
+    pub fn merge(
+        &self,
+        commits: &[String],
+        message: &str,
+        folder: &Path,
+        check: impl FnOnce(&Path) -> Result<Option<String>>,
+    ) -> Result<Option<Clash>> {
+        let (head, ready) = match self.rehearse(commits, folder)? {
+            Ok(tried) => tried,
+            Err(clash) => return Ok(Some(clash)),
+        };
+        // 시작한 곳 그대로면 단계마다 확인한 결과와 같다.
+        if head != self.base && ready != head {
+            link_env(&self.top, folder);
+            if let Some(why) = check(&folder.join(&self.prefix))? {
+                return Ok(Some(Clash {
+                    head,
+                    files: Vec::new(),
+                    why,
+                }));
+            }
+        }
+        self.settle(&head, &ready, message)?;
+        Ok(None)
+    }
+
+    /// `folder`에서 합쳐 본다. 합쳐지면 사용자의 지금 커밋과 합친 커밋을 돌려준다.
+    fn rehearse(
+        &self,
+        commits: &[String],
+        folder: &Path,
+    ) -> Result<Result<(String, String), Clash>> {
         let now = ask(&self.top, &["symbolic-ref", "--short", "-q", "HEAD"]).ok();
         ensure!(
             now == self.branch,
@@ -661,17 +938,27 @@ impl Repo {
                 if files.is_empty() {
                     return Err(error);
                 }
-                return Ok(Some(Clash {
+                return Ok(Err(Clash {
                     head,
                     files: files.lines().map(str::to_owned).collect(),
+                    why: String::new(),
                 }));
             }
         }
         let ready = ask(folder, &["rev-parse", "HEAD"])?;
+        Ok(Ok((head, ready)))
+    }
+
+    /// 합쳐 본 커밋을 사용자의 폴더로 가져온다.
+    fn settle(&self, head: &str, ready: &str, message: &str) -> Result<()> {
+        ensure!(
+            self.head()? == head,
+            "합쳐 보는 사이 원래 폴더에 새 커밋이 생김. 다시 합치세요"
+        );
         if ready != head {
-            ask(&self.top, &["merge", "--no-ff", "-m", message, &ready])?;
+            ask(&self.top, &["merge", "--no-ff", "-m", message, ready])?;
         }
-        Ok(None)
+        Ok(())
     }
 
     /// 작업에 쓴 worktree를 모두 지운다. 합치지 않은 변경은 사라진다.

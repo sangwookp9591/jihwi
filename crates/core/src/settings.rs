@@ -14,7 +14,7 @@ use crate::{
     plan::Pattern,
     qa,
     review::{Reviewer, Rule},
-    session::{Grant, Provider},
+    session::{Grant, Provider, Spec},
 };
 
 const MAX_RECENT_FOLDERS: usize = 20;
@@ -29,7 +29,22 @@ pub enum WhenFull {
     KeepGoing,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 같은 폴더에서 일하는 세션이 끝나면 시작할 새 작업
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Later {
+    pub id: String,
+    pub spec: Spec,
+    /// 봇의 역할과 기억을 붙이기 전의 할 일
+    pub goal: String,
+    pub auto: bool,
+    pub review: Option<Reviewer>,
+    pub qa: Option<qa::Plan>,
+    pub bot: Option<String>,
+    /// 계획에서 본 완료 명령
+    pub check: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// 비어 있으면 할 일과 남은 사용량을 보고 고른다.
@@ -80,6 +95,8 @@ pub struct Settings {
     pub folder_checks: BTreeMap<String, String>,
     /// 최근 작업에 사용한 폴더. 앞일수록 최근이다.
     pub recent_folders: Vec<String>,
+    /// 앞 작업이 끝나기를 기다리는 새 작업. 먼저 시킨 것이 앞이다.
+    pub later: Vec<Later>,
 }
 
 impl Default for Settings {
@@ -111,6 +128,7 @@ impl Default for Settings {
             hands: BTreeMap::new(),
             folder_checks: BTreeMap::new(),
             recent_folders: Vec::new(),
+            later: Vec::new(),
         }
     }
 }

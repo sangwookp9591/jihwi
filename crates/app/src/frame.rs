@@ -227,6 +227,7 @@ impl Jihwi {
                 .into_any_element();
         }
         let asks = self.waits().len();
+        let later = self.works.settings.later.len();
         let home = self.browsing() && self.detail != Detail::Open && self.palette.is_none();
         let menu: [(Icon, &'static str, &'static str, bool, Option<ActionOf>); 6] = [
             (
@@ -265,6 +266,10 @@ impl Jihwi {
                     Icon::Inbox => asks,
                     _ => 0,
                 };
+                let later = match shape {
+                    Icon::Inbox => later,
+                    _ => 0,
+                };
                 let count = (count > 0).then_some(count);
                 entry(label, shape, label, current, theme)
                     .on_click(cx.listener(move |this, _, window, cx| match action {
@@ -286,6 +291,7 @@ impl Jihwi {
                             .text_size(px(12.0))
                             .text_color(color(theme.muted))
                             .child(match key {
+                                _ if later > 0 => format!("차례 대기 {later}"),
                                 "" => String::new(),
                                 key => command::key_label(key),
                             }),
@@ -338,14 +344,13 @@ impl Jihwi {
                     continue;
                 }
             }
-            let folder = node.cwd.as_deref().and_then(|c| c.rsplit('/').next());
-            let folder = folder.filter(|f| !f.is_empty()).unwrap_or("폴더 없음");
+            let folder = self.place_name(node).unwrap_or_else(|| "폴더 없음".into());
             let held = self.aimed || self.detail == Detail::Open;
             let current = selected == Some(index) && held && !self.centered();
             let item = self.render_session(index, current, theme, cx);
-            match folders.iter_mut().find(|(name, _)| name == folder) {
+            match folders.iter_mut().find(|(name, _)| *name == folder) {
                 Some((_, items)) => items.push(item),
-                None => folders.push((folder.to_owned(), vec![item])),
+                None => folders.push((folder, vec![item])),
             }
         }
         let small = || {

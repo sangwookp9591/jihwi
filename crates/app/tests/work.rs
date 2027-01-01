@@ -91,10 +91,26 @@ fn external(address: &str, pid: u32) -> Fact {
         agent: address.split(':').next().unwrap().into(),
         label: format!("밖 {address}"),
         state: "busy".into(),
-        cwd: Some(std::env::temp_dir().display().to_string()),
+        // 새 작업의 폴더와 겹치지 않는 곳
+        cwd: Some(
+            std::env::temp_dir()
+                .join("jihwi-outside")
+                .display()
+                .to_string(),
+        ),
         pid: Some(pid),
         model: None,
     }
+}
+
+/// 이 폴더에 밖에서 띄워 둔 세션
+fn outside(folder: &std::path::Path, now: &str) -> Fact {
+    let mut fact = external("codex:ext", 77);
+    if let Fact::Node { cwd, state, .. } = &mut fact {
+        *cwd = Some(folder.display().to_string());
+        *state = now.into();
+    }
+    fact
 }
 
 impl App {
@@ -155,7 +171,10 @@ impl App {
             );
         });
         cx.run_until_parked();
-        Self { view, cx, log }
+        let mut app = Self { view, cx, log };
+        let folder = std::env::temp_dir().display().to_string();
+        app.edit_settings(|s| s.recent_folders = vec![folder]);
+        app
     }
 
     fn keys(&mut self, keys: &str) {
@@ -187,6 +206,10 @@ impl App {
         self.text(task);
         self.keys("enter");
         self.keys("enter");
+        // 밖의 세션이 같은 폴더에서 일하는 중이면 묻는다.
+        if self.purpose() == Purpose::Folder {
+            self.keys("down enter");
+        }
         let session = self.log.lock().unwrap().sinks.len() - 1;
         self.event(
             session,
@@ -1052,12 +1075,8 @@ impl Drop for Repo {
 impl App {
     /// 저장소에서 여러 세션의 작업을 시작한다.
     fn run_in(&mut self, repo: &Repo, pieces: Vec<Piece>) {
-        let mut fact = external("codex:ext", 77);
-        if let Fact::Node { cwd, .. } = &mut fact {
-            *cwd = Some(repo.top().display().to_string());
-        }
         self.load_runs(repo);
-        self.see(vec![fact]);
+        self.see(vec![outside(&repo.top(), "idle")]);
         self.split(pieces);
         self.keys("enter");
     }
@@ -1753,13 +1772,7 @@ async fn every_run_waits_for_a_person_after_a_restart(cx: &mut TestAppContext) {
 async fn a_folder_without_git_takes_one_run_at_a_time(cx: &mut TestAppContext) {
     let folder = std::env::temp_dir().join(format!("jihwi-plain-{}", std::process::id()));
     std::fs::create_dir_all(folder.join("안쪽")).unwrap();
-    let place = |cwd: std::path::PathBuf| {
-        let mut fact = external("codex:ext", 77);
-        if let Fact::Node { cwd: c, .. } = &mut fact {
-            *c = Some(cwd.display().to_string());
-        }
-        vec![fact]
-    };
+    let place = |cwd: std::path::PathBuf| vec![outside(&cwd, "idle")];
     let mut app = App::open(cx).await;
     app.see(place(folder.clone()));
     app.split(vec![piece("가", &[], "a"), piece("나", &[1], "b")]);
@@ -4610,6 +4623,9 @@ impl App {
         self.now();
         // 장부를 다시 읽은 다음 순번에 시작한다.
         self.now();
+        if self.started() == 0 {
+            return asked;
+        }
         assert_eq!(self.sessions(), 1);
         self.event(
             0,
@@ -6104,4 +6120,230 @@ async fn every_page_is_reached_from_every_other_page(cx: &mut TestAppContext) {
         assert_eq!(app.purpose(), Purpose::Settings, "{from} 뒤에 설정");
         app.keys("escape");
     }
+}
+
+const AT: &str = "2027-01-04T09:00:00";
+
+impl App {
+    /// 밖의 세션이 일하는 저장소에서 새 작업의 폴더를 고르는 데까지
+    fn crowd(&mut self, repo: &Repo) {
+        let folder = repo.top().display().to_string();
+        self.edit_settings(|s| s.recent_folders = vec![folder]);
+        self.load_runs(repo);
+        self.see(vec![outside(&repo.top(), "busy")]);
+        self.keys("cmd-n");
+        self.text("버튼 고치기");
+        self.keys("enter");
+    }
+
+    fn cwds(&self) -> Vec<std::path::PathBuf> {
+        let log = self.log.lock().unwrap();
+        log.specs.iter().map(|s| s.cwd.clone()).collect()
+    }
+
+    fn later(&self) -> usize {
+        self.view
+            .read_with(&self.cx, |v, _| v.settings().later.len())
+    }
+}
+
+#[gpui::test]
+async fn overlapping_new_work_starts_apart_and_lands_from_approvals(cx: &mut TestAppContext) {
+    let repo = Repo::new("crowd-apart");
+    let mut app = App::open(cx).await;
+    app.crowd(&repo);
+    assert!(app.sees("draft-site-note"), "시작하기 전에 알린다");
+    app.keys("enter");
+    let cwd = app.cwds().remove(0);
+    assert!(cwd.starts_with(repo.0.join("grounds/sessions")), "{cwd:?}");
+    let folder = repo.top().display().to_string();
+    app.edit_settings(|s| {
+        s.folder_checks.insert(folder, "make test".into());
+    });
+
+    app.work_and_answer(0, "a.txt");
+    app.tick(AT);
+    app.keys("escape cmd-i");
+    app.wait(500);
+    app.click("ask-0-합치기");
+    assert!(app.warning().contains("일하는 중"), "{}", app.warning());
+    assert!(!repo.top().join("a.txt").exists());
+
+    app.see(vec![outside(&repo.top(), "idle")]);
+    app.log.lock().unwrap().code = 1;
+    app.wait(500);
+    app.click("ask-0-합치기");
+    assert_eq!(app.log.lock().unwrap().checks, ["make test"]);
+    assert!(
+        !repo.top().join("a.txt").exists(),
+        "명령이 실패하면 합치지 않는다"
+    );
+    app.wait(500);
+    // 실패한 뒤에는 `고치게 하기`가 받아들이는 단추다.
+    app.keys("cmd-y");
+    let sent = app.calls().join("\n");
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    assert!(
+        sent.contains(&format!("git merge {}", head.trim())),
+        "{sent}"
+    );
+    app.tick(AT);
+    assert!(!app.sees("ask-0"), "고치는 동안에는 묻지 않는다");
+
+    app.log.lock().unwrap().code = 0;
+    app.event(0, Update::Working);
+    app.work_and_answer(0, "b.txt");
+    app.tick(AT);
+    app.wait(500);
+    app.click("ask-0-합치기");
+    for file in ["a.txt", "b.txt"] {
+        assert!(repo.top().join(file).exists(), "{file}: {}", app.warning());
+    }
+    app.tick(AT);
+    assert!(!app.sees("ask-0"), "합친 것은 다시 묻지 않는다");
+}
+
+#[gpui::test]
+async fn skipped_landing_comes_back_after_more_work(cx: &mut TestAppContext) {
+    let repo = Repo::new("land-skip");
+    let mut app = App::open(cx).await;
+    app.crowd(&repo);
+    app.keys("enter");
+    // 그 세션을 고른 채 새 작업을 열어도 원래 폴더가 먼저 나온다.
+    app.keys("cmd-n");
+    app.text("또 하나");
+    app.keys("enter");
+    let folder = app.view.read_with(&app.cx, |v, _| v.draft_folder());
+    assert_eq!(folder, Some(repo.top()));
+    app.keys("escape escape");
+    app.work_and_answer(0, "a.txt");
+    app.tick(AT);
+    app.keys("escape cmd-i");
+    app.wait(500);
+    app.click("ask-0-나중에");
+    app.tick(AT);
+    assert!(!app.sees("ask-0"));
+    app.event(0, Update::Working);
+    app.tick(AT);
+    app.work_and_answer(0, "b.txt");
+    app.tick(AT);
+    assert!(app.sees("ask-0-합치기"));
+}
+
+#[gpui::test]
+async fn uncommitted_changes_let_the_person_choose(cx: &mut TestAppContext) {
+    let repo = Repo::new("dirty");
+    std::fs::write(repo.top().join("mine.txt"), "고치는 중").unwrap();
+    let mut app = App::open(cx).await;
+    app.crowd(&repo);
+    app.keys("enter");
+    assert_eq!(app.started(), 0, "묻기 전에는 시작하지 않는다");
+    assert_eq!(app.purpose(), Purpose::Folder);
+    app.keys("enter");
+    assert_eq!((app.started(), app.later()), (0, 1));
+    assert_eq!(app.purpose(), Purpose::Inbox, "기다리는 것이 보인다");
+    assert!(app.sees("ask-0-새 워크트리에서 지금 시작"));
+    app.tick(AT);
+    assert_eq!(app.started(), 0);
+    app.see(vec![outside(&repo.top(), "idle")]);
+    app.tick(AT);
+    assert_eq!(app.cwds(), [repo.top()], "앞 작업이 끝나면 그 폴더에서");
+    assert_eq!(app.later(), 0);
+    app.tick(AT);
+    assert_eq!(app.started(), 1);
+}
+
+#[gpui::test]
+async fn waiting_work_can_start_apart_or_be_dropped(cx: &mut TestAppContext) {
+    let repo = Repo::new("waiting");
+    std::fs::write(repo.top().join("mine.txt"), "고치는 중").unwrap();
+    let mut app = App::open(cx).await;
+    app.crowd(&repo);
+    app.keys("enter enter");
+    app.wait(500);
+    app.click("ask-0-취소");
+    assert_eq!((app.started(), app.later()), (0, 0));
+    app.keys("escape");
+    app.crowd(&repo);
+    app.keys("enter enter");
+    app.wait(500);
+    app.click("ask-0-새 워크트리에서 지금 시작");
+    assert_eq!((app.started(), app.later()), (1, 0), "{}", app.warning());
+    assert!(app.cwds()[0].starts_with(repo.0.join("grounds")));
+    assert!(
+        !app.cwds()[0].join("mine.txt").exists() || {
+            std::fs::read_to_string(app.cwds()[0].join("mine.txt")).unwrap() == "내 것"
+        }
+    );
+}
+
+#[gpui::test]
+async fn the_person_can_still_choose_the_same_folder(cx: &mut TestAppContext) {
+    let repo = Repo::new("same");
+    let mut app = App::open(cx).await;
+    app.crowd(&repo);
+    app.click("draft-chip-worktree");
+    app.keys("down enter");
+    assert_eq!(app.started(), 0, "고르기만 하고 시작하지 않는다");
+    app.keys("enter");
+    assert_eq!(app.cwds(), [repo.top()]);
+}
+
+#[gpui::test]
+async fn a_folder_without_git_takes_turns(cx: &mut TestAppContext) {
+    let repo = Repo::new("no-git");
+    std::fs::remove_dir_all(repo.top().join(".git")).unwrap();
+    let mut app = App::open(cx).await;
+    app.crowd(&repo);
+    app.keys("enter enter");
+    assert_eq!((app.started(), app.later()), (0, 1));
+    assert!(!app.sees("ask-0-새 워크트리에서 지금 시작"));
+    app.see(vec![outside(&repo.top(), "idle")]);
+    app.tick(AT);
+    assert_eq!(app.cwds(), [repo.top()]);
+}
+
+#[gpui::test]
+async fn a_bot_works_apart_or_waits_for_the_folder(cx: &mut TestAppContext) {
+    let repo = Repo::new("bot-apart");
+    let mut app = App::open(cx).await;
+    app.see(vec![outside(&repo.top(), "busy")]);
+    std::fs::write(repo.top().join("mine.txt"), "고치는 중").unwrap();
+    app.give(&repo, vec![verdict(Mark::Pass)]);
+    assert_eq!(app.started(), 0, "커밋하지 않은 변경이 있으면 기다린다");
+    assert_eq!(app.errands()[0].status, Status::Ready);
+    repo.git(&["checkout", "-q", "mine.txt"]);
+    app.tick("2099-01-04T09:00:00");
+    let cwd = app.cwds().remove(0);
+    assert!(cwd.starts_with(repo.0.join("grounds/sessions")), "{cwd:?}");
+    let errand = app.errands().remove(0);
+    assert_eq!((errand.place(), &errand.folder), (&*cwd, &repo.top()));
+    assert_eq!(errand.owner.as_deref(), Some("new:0"));
+}
+
+#[gpui::test]
+async fn sessions_editing_the_same_file_are_told_once(cx: &mut TestAppContext) {
+    let repo = Repo::new("overlap");
+    let mut app = App::open(cx).await;
+    app.crowd(&repo);
+    app.keys("enter");
+    let started = Update::Started {
+        address: "claude:0".into(),
+        model: None,
+    };
+    app.event(0, started);
+    app.event(0, Update::Working);
+    for folder in [repo.top(), app.cwds().remove(0)] {
+        std::fs::write(folder.join("mine.txt"), "바꿈").unwrap();
+    }
+    let told = |app: &App| {
+        let lines = app.chat();
+        let text = |l: &&Line| matches!(l, Line::Tool(t) if t.contains("mine.txt"));
+        lines.iter().filter(text).count()
+    };
+    for _ in 0..25 {
+        app.tick(AT);
+    }
+    assert_eq!(told(&app), 1, "{:?}", app.chat());
+    assert!(app.warning().contains("같은 파일"), "{}", app.warning());
 }

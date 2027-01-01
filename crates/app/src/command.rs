@@ -35,6 +35,7 @@ commands! {
     PickFolder "cmd-o" "폴더·파일 열기" Jihwi::can_pick_path;
     PickModel "cmd-m" "모델 바꾸기" Jihwi::can_tune;
     PickBranch "cmd-g" "브랜치·워크트리" Jihwi::in_draft;
+    PickSite "cmd-shift-g" "실행 위치" Jihwi::in_draft;
     PickMethod "cmd-shift-m" "처리 방식" Jihwi::in_draft;
     MoreOptions "cmd-shift-o" "선택 항목 모두 보기" Jihwi::in_draft;
     PickGrant "cmd-shift-p" "세션 권한 바꾸기" Jihwi::can_tune;

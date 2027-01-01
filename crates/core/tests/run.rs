@@ -8,7 +8,7 @@ use std::{
 };
 
 use jihwi_core::{
-    plan::{Assigned, DEBATERS, Pattern, Piece, Plan},
+    plan::{Assigned, DEBATERS, Kind, Pattern, Piece, Plan},
     review::Verdict,
     routing::{Duty, Rules, Topic},
     run::{Action, Journal, MAX_ATTEMPTS, Phase, ROUNDS, Run},
@@ -290,7 +290,7 @@ fn steps_run_in_order_and_each_sees_the_one_before() {
     assert_eq!(results.len(), 1, "마지막 결과에 앞의 것이 들어 있다");
     let (repo, grounds) = (run.repo.unwrap(), folder.0.join("grounds"));
     assert!(repo.summary(&results).unwrap().unwrap().contains("2 files"));
-    let clash = repo.merge(&results, "합침", &grounds.join("merge"));
+    let clash = repo.merge(&results, "합침", &grounds.join("merge"), |_| Ok(None));
     assert_eq!(clash.unwrap(), None);
     assert!(top.join("a.txt").exists() && top.join("b.txt").exists());
     assert_eq!(git(&top, &["log", "-1", "--format=%s"]), "합침");
@@ -634,7 +634,7 @@ fn a_conflict_with_the_user_leaves_the_folder_alone() {
     let head = git(&top, &["rev-parse", "HEAD"]);
     let (results, repo) = (world.run.results(), world.run.repo.clone().unwrap());
     let grounds = folder.0.join("grounds");
-    let clash = repo.merge(&results, "합침", &grounds.join("merge"));
+    let clash = repo.merge(&results, "합침", &grounds.join("merge"), |_| Ok(None));
     let clash = clash.unwrap().unwrap();
     assert_eq!(
         (&clash.head, &clash.files[..]),
@@ -936,7 +936,9 @@ fn a_conflict_is_resolved_on_top_of_the_users_commit() {
     git(&top, &["commit", "-qm", "사용자"]);
     let place = folder.0.join("grounds/merge");
     let repo = world.run.repo.clone().unwrap();
-    let clash = repo.merge(&world.run.results(), "합침", &place).unwrap();
+    let clash = repo
+        .merge(&world.run.results(), "합침", &place, |_| Ok(None))
+        .unwrap();
 
     let rules = Rules::default();
     let models = [
@@ -966,7 +968,10 @@ fn a_conflict_is_resolved_on_top_of_the_users_commit() {
     let results = world.run.results();
     assert_eq!(results.len(), 1);
     assert!(repo.summary(&results).unwrap().unwrap().contains("2 files"));
-    assert_eq!(repo.merge(&results, "합침", &place).unwrap(), None);
+    assert_eq!(
+        repo.merge(&results, "합침", &place, |_| Ok(None)).unwrap(),
+        None
+    );
     let text = std::fs::read_to_string(top.join("base.txt")).unwrap();
     assert_eq!(text, "사용자와 에이전트\n");
     assert!(top.join("a.txt").exists() && top.join("theirs.txt").exists());
@@ -996,6 +1001,7 @@ fn resolving_falls_back_to_a_model_the_run_already_used() {
         world.run.clash = Some(Clash {
             head: git(&top, &["rev-parse", "HEAD"]),
             files: vec!["base.txt".into()],
+            why: String::new(),
         });
         assert!(world.run.resolve(&rules, &models, &HashMap::new()));
         let assigned = world.run.plan.steps[1].assigned.as_ref();
@@ -1263,4 +1269,36 @@ command = "git push"
             run.parts[0].phase
         );
     }
+}
+
+#[test]
+fn a_merge_is_checked_again_when_the_folder_moved_on() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut world = World::new(plan(vec![piece("a", &[], "true")]), &top, write);
+    world.go();
+    let run = world.run.clone();
+    drop(world);
+    let (repo, place) = (run.repo.clone().unwrap(), folder.0.join("grounds/merge"));
+    std::fs::write(top.join("theirs.txt"), "사용자").unwrap();
+    git(&top, &["add", "-A"]);
+    git(&top, &["commit", "-qm", "사용자"]);
+    let head = git(&top, &["rev-parse", "HEAD"]);
+    let failed = repo.merge(&run.results(), "합침", &place, |at| {
+        assert!(at.join("a.txt").exists() && at.join("theirs.txt").exists());
+        Ok(Some("시험 실패".into()))
+    });
+    let clash = failed.unwrap().unwrap();
+    assert_eq!((&clash.head, &clash.why[..]), (&head, "시험 실패"));
+    assert_eq!(git(&top, &["rev-parse", "HEAD"]), head);
+    let merged = repo.merge(&run.results(), "합침", &place, |_| Ok(None));
+    assert_eq!(merged.unwrap(), None);
+    assert!(top.join("a.txt").exists());
+}
+
+#[test]
+fn a_merge_never_repeats_a_command_step() {
+    let mut steps = plan(vec![piece("a", &[], "make test"), piece("b", &[1], "배포")]);
+    steps.steps[1].flow.kind = Kind::Command;
+    assert_eq!(steps.check().as_deref(), Some("make test"));
 }

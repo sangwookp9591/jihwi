@@ -4,7 +4,7 @@ use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, pre
 use jihwi_core::{plan::Pattern, session::Grant};
 
 use crate::{
-    command::{PickGrant, PickMethod},
+    command::{PickGrant, PickMethod, PickSite},
     theme::{Theme, color},
     view::{Jihwi, row},
     work::{Draft, DraftPanel, Mode, Work},
@@ -28,13 +28,6 @@ pub(crate) fn method_about(method: Option<Pattern>) -> &'static str {
     method.map_or("모델이 단계를 나누고 맞는 방식을 고릅니다", Pattern::about)
 }
 
-fn count(panel: DraftPanel) -> usize {
-    match panel {
-        DraftPanel::Methods => METHODS.len(),
-        _ => Grant::ALL.len(),
-    }
-}
-
 impl Jihwi {
     pub(crate) fn pick_method_panel(
         &mut self,
@@ -54,7 +47,32 @@ impl Jihwi {
         self.open_manner(DraftPanel::Grants, window, cx);
     }
 
+    pub(crate) fn pick_site_panel(
+        &mut self,
+        _: &PickSite,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_manner(DraftPanel::Sites, window, cx);
+    }
+
+    fn manner_count(&self, draft: &Draft) -> usize {
+        match draft.panel {
+            DraftPanel::Methods => METHODS.len(),
+            DraftPanel::Sites => self.sites(draft).len(),
+            _ => Grant::ALL.len(),
+        }
+    }
+
     fn open_manner(&mut self, panel: DraftPanel, window: &mut Window, cx: &mut Context<Self>) {
+        let site = match &self.works.mode {
+            Mode::Draft(draft) => {
+                let now = self.site_of(draft).0;
+                let mut sites = self.sites(draft).into_iter();
+                sites.position(|s| Some(s) == now)
+            }
+            _ => None,
+        };
         let Mode::Draft(draft) = &mut self.works.mode else {
             if panel == DraftPanel::Grants {
                 self.open_tune(0, window, cx);
@@ -65,8 +83,10 @@ impl Jihwi {
             draft.panel = DraftPanel::Folders;
         } else {
             draft.panel = panel;
+            draft.asked = false;
             let at = match panel {
                 DraftPanel::Methods => METHODS.iter().position(|m| *m == draft.method),
+                DraftPanel::Sites => site,
                 _ => Grant::ALL.iter().position(|g| *g == draft.grant),
             };
             draft.option_pick = at.unwrap_or(0);
@@ -76,21 +96,37 @@ impl Jihwi {
     }
 
     pub(crate) fn step_manner(&mut self, down: isize) {
+        let Mode::Draft(draft) = &self.works.mode else {
+            return;
+        };
+        let last = self.manner_count(draft) - 1;
         if let Mode::Draft(draft) = &mut self.works.mode {
-            let last = count(draft.panel) - 1;
             draft.option_pick = draft.option_pick.saturating_add_signed(down).min(last);
         }
     }
 
     pub(crate) fn choose_manner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let site = match &self.works.mode {
+            Mode::Draft(draft) => self.sites(draft).get(draft.option_pick).copied(),
+            _ => None,
+        };
+        let mut go = false;
         if let Mode::Draft(draft) = &mut self.works.mode {
             match draft.panel {
                 DraftPanel::Methods => draft.method = METHODS[draft.option_pick],
+                DraftPanel::Sites => {
+                    draft.site = site;
+                    go = std::mem::take(&mut draft.asked);
+                }
                 _ => draft.grant = Grant::ALL[draft.option_pick],
             }
             draft.panel = DraftPanel::Folders;
         }
         self.clear_input(window, cx);
+        // 시작하려다 물은 것이면 고른 대로 바로 시작한다.
+        if go {
+            self.start(window, cx);
+        }
         cx.notify();
     }
 
@@ -100,17 +136,31 @@ impl Jihwi {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let methods = draft.panel == DraftPanel::Methods;
-        (0..count(draft.panel))
+        let sites = self.sites(draft);
+        let site = self.site_of(draft).0;
+        (0..self.manner_count(draft))
             .map(|at| {
-                let (name, about, now, full) = if methods {
-                    let method = METHODS[at];
-                    let now = method == draft.method;
-                    (method_name(method), method_about(method), now, false)
-                } else {
-                    let grant = Grant::ALL[at];
-                    let full = grant == Grant::Full;
-                    (grant.name(), grant.about(), grant == draft.grant, full)
+                let (name, about, now, full) = match draft.panel {
+                    DraftPanel::Methods => {
+                        let method = METHODS[at];
+                        let now = method == draft.method;
+                        (
+                            method_name(method),
+                            method_about(method).to_owned(),
+                            now,
+                            false,
+                        )
+                    }
+                    DraftPanel::Sites => {
+                        let about = self.site_about(draft, sites[at]);
+                        (sites[at].name(), about, site == Some(sites[at]), false)
+                    }
+                    _ => {
+                        let grant = Grant::ALL[at];
+                        let full = grant == Grant::Full;
+                        let now = grant == draft.grant;
+                        (grant.name(), grant.about().to_owned(), now, full)
+                    }
                 };
                 row(theme, at == draft.option_pick)
                     .id(("draft-manner", at))
@@ -127,7 +177,7 @@ impl Jihwi {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(96.0))
+                            .w(px(112.0))
                             .when(now, |el| el.font_weight(FontWeight::MEDIUM))
                             .when(full, |el| el.text_color(color(theme.attention)))
                             .child(name),

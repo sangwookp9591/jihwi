@@ -182,3 +182,29 @@ fn old_memories_stay_and_broken_ones_are_not_overwritten() {
     assert!(library.remember("b", "기억: 새 사실", "일").is_err());
     assert_eq!(std::fs::read_to_string(bots.join("b.json")).unwrap(), "[");
 }
+
+#[test]
+fn an_old_ledger_learns_where_the_work_happens() {
+    let root = Folder::new("ground");
+    let id = root.journal().add_errand(&task("a"), 0).unwrap().unwrap();
+    let db = rusqlite::Connection::open(root.0.join("runs.sqlite")).unwrap();
+    db.execute("ALTER TABLE errands DROP COLUMN ground", [])
+        .unwrap();
+    drop(db);
+    let journal = root.journal();
+    let read = || journal.errand(id).unwrap().unwrap();
+    assert_eq!(read().place(), read().folder);
+    journal.start_errand(id, Some("one"), None).unwrap();
+    journal.start_errand(id, Some("two"), None).unwrap();
+    assert_eq!(
+        read().base.as_deref(),
+        Some("one"),
+        "처음 시작한 곳부터 본다"
+    );
+    let ground = std::path::Path::new("/tmp/따로");
+    journal.start_errand(id, Some("two"), Some(ground)).unwrap();
+    assert_eq!(
+        (read().place(), read().base.as_deref()),
+        (ground, Some("two"))
+    );
+}

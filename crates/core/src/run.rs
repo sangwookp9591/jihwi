@@ -576,6 +576,15 @@ impl Run {
             .collect()
     }
 
+    /// 합친 상태에서 돌릴 완료 명령
+    pub fn landing_check(&self) -> Option<String> {
+        // 충돌을 푼 단계의 명령에는 앞의 것이 모두 들어 있다.
+        match (self.parts.last(), self.plan.steps.last()) {
+            (Some(part), Some(step)) if part.onto.is_some() => step.check.clone(),
+            _ => self.plan.check(),
+        }
+    }
+
     /// 합치다 만난 충돌을 푸는 단계를 끝에 붙인다. 붙였으면 true
     ///
     /// 사용자의 커밋 위에서 시작해 이 작업의 결과를 합친다. 다른 단계처럼 완료 명령과 검토를
@@ -593,18 +602,22 @@ impl Run {
             return false;
         };
         let at = self.parts.len();
-        // 앞에서도 풀었으면 그때 모은 명령에 모두 들어 있다.
-        let check = match self.parts.last() {
-            Some(last) if last.onto.is_some() => self.plan.steps[at - 1].check.clone(),
-            _ => self.plan.check(),
-        };
+        let check = self.landing_check();
         let topics = self.plan.steps.iter().flat_map(|s| &s.topics);
+        let what = match &clash.why[..] {
+            "" => "이 작업의 결과를 사용자의 브랜치에 합치다 충돌했습니다.".to_owned(),
+            why => format!(
+                "이 작업의 결과는 사용자의 브랜치에 충돌 없이 합쳐지지만, 합친 상태에서 완료 명령이 실패합니다.\n{}\n\n",
+                clip(why, 2_000)
+            ),
+        };
         let step = Step {
             title: "충돌 풀기".into(),
-            task: "이 작업의 결과를 사용자의 브랜치에 합치다 충돌했습니다. 지금 폴더는 사용자의 최신 커밋에서 시작합니다. \
-                   `git log`와 `git show`로 양쪽이 무엇을 왜 바꿨는지 확인하고, 두 변경이 모두 살아 있게 합치세요. \
-                   한쪽을 버려야만 하면 무엇을 왜 버렸는지 답에 적으세요."
-                .into(),
+            task: format!(
+                "{what} 지금 폴더는 사용자의 최신 커밋에서 시작합니다. \
+                 `git log`와 `git show`로 양쪽이 무엇을 왜 바꿨는지 확인하고, 두 변경이 모두 살아 있게 합치세요. \
+                 한쪽을 버려야만 하면 무엇을 왜 버렸는지 답에 적으세요."
+            ),
             duty: Duty::T2Code,
             topics: topics.copied().collect(),
             after: self.ends().collect(),
@@ -1742,6 +1755,7 @@ impl Journal {
         )?;
         db.execute_batch(crate::flowlog::TABLES)?;
         db.execute_batch(crate::errand::TABLES)?;
+        crate::errand::upgrade(&db)?;
         Ok(Self { db })
     }
 

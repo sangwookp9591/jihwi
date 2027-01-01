@@ -364,16 +364,6 @@ fn title(task: &str) -> String {
     line.chars().take(60).collect()
 }
 
-/// 이름이 많으면 앞의 몇 개만 적는다.
-fn few(names: &[String]) -> String {
-    const SHOWN: usize = 3;
-    let shown = names[..names.len().min(SHOWN)].join(", ");
-    match names.len().saturating_sub(SHOWN) {
-        0 => shown,
-        more => format!("{shown} 외 {more}개"),
-    }
-}
-
 /// 사람이 그 작업을 봐야 하는지. 뒤로 갈수록 급하다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Need {
@@ -1344,16 +1334,19 @@ impl Jihwi {
         let mut detail = Vec::new();
         let run = self.run_now();
         if end == End::Resolve {
-            let files = run.and_then(|r| r.clash.as_ref()).map(|c| few(&c.files));
+            let clash = run.and_then(|r| r.clash.as_ref());
+            let why = clash.map(|c| c.reason()).unwrap_or_default();
+            let note = clash.map(|c| c.why.clone()).filter(|w| !w.is_empty());
             let name = run.map(|r| title(&r.plan.task)).unwrap_or_default();
             return Confirm {
                 title: format!("충돌 풀기: {name}"),
                 detail: vec![
-                    format!("충돌한 파일: {}", files.unwrap_or_default()),
+                    why,
                     "새 세션이 양쪽의 변경을 함께 살려 고칩니다. 구독 사용량이 듭니다.".into(),
                     "작업용 폴더에서만 고칩니다. 끝나면 합칠지 다시 묻습니다.".into(),
                 ],
                 end: run.map(|r| (r.id.clone(), end)),
+                note,
                 ..Confirm::default()
             };
         }
@@ -1477,6 +1470,14 @@ impl Jihwi {
             return;
         };
         let (repo, results) = (run.repo.clone(), run.results());
+        let busy = repo.as_ref().filter(|_| end == End::Merge);
+        if let Some((_, name)) = busy.and_then(|r| self.busy_in(&r.top)) {
+            let why = format!("‘{name}’ 세션이 합칠 폴더에서 일하는 중. 끝난 뒤에 다시");
+            self.works.warning = Some(why.into());
+            cx.notify();
+            return;
+        }
+        let check = crate::ground::checker(self.run.clone(), run.landing_check());
         let (id, name) = (run.id.clone(), title(&run.plan.task));
         let folder = self.runs.folder(&id);
         self.runs.busy = true;
@@ -1491,7 +1492,7 @@ impl Jihwi {
             {
                 let place = folder.join("merge");
                 let merged = cx
-                    .background_spawn(async move { repo.merge(&results, &name, &place) })
+                    .background_spawn(async move { repo.merge(&results, &name, &place, check) })
                     .await;
                 let stopped = this.update(cx, |this, cx| {
                     let reason = match merged {
@@ -1564,7 +1565,7 @@ impl Jihwi {
 
     /// 충돌을 적어 두고, 다른 화면을 열지 않았으면 풀 수 있는 화면을 보여준다.
     fn note_clash(&mut self, id: &str, clash: Clash) -> String {
-        let reason = format!("충돌해서 합치지 않음: {}", few(&clash.files));
+        let reason = format!("합치지 않음. {}", clash.reason());
         if let Some(live) = self.runs.get_mut(id) {
             live.run.clash = Some(clash);
             live.row = 0;
@@ -1733,7 +1734,7 @@ impl Jihwi {
                     let limit = self.works.settings.sessions.max(1);
                     format!("동시 세션 상한 {limit}개를 다 써서 자리를 기다림")
                 } else if let Some(clash) = &run.clash {
-                    format!("충돌한 파일: {}", few(&clash.files))
+                    clash.reason()
                 } else {
                     run.note.clone().unwrap_or_else(|| run.plan.reason.clone())
                 },

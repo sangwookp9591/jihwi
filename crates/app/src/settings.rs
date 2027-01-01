@@ -712,7 +712,7 @@ impl Jihwi {
                     "새 워크트리에서 시작".into(),
                     match settings.apart {
                         true => "git 저장소면 작업마다 폴더와 브랜치를 따로 만듦",
-                        false => "고른 폴더에서 바로 시작함",
+                        false => "다른 세션이 그 폴더에서 일할 때만 따로 만듦",
                     }
                     .into(),
                 ),

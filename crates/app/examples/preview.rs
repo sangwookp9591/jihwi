@@ -433,6 +433,130 @@ fn works(
     shot(cx, "cleanup")
 }
 
+/// 같은 폴더에서 일하는 세션이 있을 때의 새 작업, 차례 기다리기, 합치기를 찍는다.
+fn ground(
+    cx: &mut HeadlessAppContext,
+    theme: Theme,
+    out: &std::path::Path,
+    name: &str,
+) -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("jihwi-preview-ground-{}", std::process::id()));
+    let top = home.join("shop");
+    std::fs::create_dir_all(top.join("src"))?;
+    std::fs::write(
+        top.join("src/cart.rs"),
+        "pub fn total() -> u32 {\n    0\n}\n",
+    )?;
+    let git = |args: &[&str]| -> anyhow::Result<()> {
+        let who = [
+            "-c",
+            "user.name=preview",
+            "-c",
+            "user.email=preview@example.com",
+        ];
+        let mut git = std::process::Command::new("git");
+        let git = git.arg("-C").arg(&top).args(who).args(args).status()?;
+        anyhow::ensure!(git.success(), "git {args:?}");
+        Ok(())
+    };
+    git(&["init", "-q", "-b", "main"])?;
+    git(&["add", "-A"])?;
+    git(&["commit", "-qm", "처음"])?;
+    let lead = |state: &str| {
+        let mut fact = node("lead", "claude", "결제 모듈 이전 총괄", state, "shop");
+        if let Fact::Node { cwd, .. } = &mut fact {
+            *cwd = Some(top.display().to_string());
+        }
+        vec![fact]
+    };
+    let window = show(cx, &lead("busy"), theme)?;
+    let any = window.into();
+    type Started = Vec<(PathBuf, Sink)>;
+    let seats: Arc<Mutex<Started>> = Arc::default();
+    let started = seats.clone();
+    let mut kept = jihwi_core::settings::Settings::default();
+    let check = "cargo test".to_owned();
+    kept.folder_checks.insert(top.display().to_string(), check);
+    kept.save(&home.join("settings.json"))?;
+    window.update(cx, |view, _, cx| {
+        view.replace_backend(
+            Box::new(move |spec, sink| {
+                started.lock().unwrap().push((spec.cwd.clone(), sink));
+                Ok(Box::new(Still))
+            }),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| Ok(Vec::new())),
+            Arc::new(|_, _, _| {
+                Ok(Outcome {
+                    code: Some(101),
+                    output: "test cart::total_after_coupon ... FAILED\n\ntest result: FAILED. 41 passed; 1 failed".into(),
+                })
+            }),
+        );
+        view.load_settings(home.join("settings.json"));
+        view.load_runs(&home.join("runs.sqlite"), home.join("grounds"));
+        view.set_models(models(), cx);
+    })?;
+    let shot = |cx: &mut HeadlessAppContext, file: &str| {
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-{file}.png")))?;
+        anyhow::Ok(())
+    };
+    let press = |cx: &mut HeadlessAppContext, action: Box<dyn gpui::Action>| {
+        cx.update_window(any, |_, window, cx| window.dispatch_action(action, cx))?;
+        cx.run_until_parked();
+        anyhow::Ok(())
+    };
+    let tick = |cx: &mut HeadlessAppContext| {
+        window.update(cx, |view, _, cx| view.flow_tick(&jiff::Zoned::now(), cx))?;
+        cx.run_until_parked();
+        anyhow::Ok(())
+    };
+    let begin = |cx: &mut HeadlessAppContext, text: &str| {
+        press(cx, Box::new(NewWork))?;
+        window.update(cx, |view, window, cx| view.type_text(text, window, cx))?;
+        press(cx, Box::new(Open))
+    };
+    begin(cx, "장바구니 합계에 쿠폰 할인을 넣어줘")?;
+    shot(cx, "ground-apart")?;
+    press(cx, Box::new(Open))?;
+    {
+        let seats = seats.lock().unwrap();
+        let (cwd, sink) = &seats[0];
+        std::fs::write(
+            cwd.join("src/cart.rs"),
+            "pub fn total(coupon: u32) -> u32 {\n    100 - coupon\n}\n",
+        )?;
+        sink(Update::Started {
+            address: "claude:coupon".into(),
+            model: None,
+        });
+        sink(Update::Working);
+        sink(Update::Text("쿠폰 할인을 합계에 넣었습니다.".into()));
+        sink(Update::Idle);
+    }
+    cx.run_until_parked();
+    std::fs::write(top.join("src/pay.rs"), "// 고치는 중\n")?;
+    begin(cx, "결제 실패 문구를 고쳐줘")?;
+    press(cx, Box::new(Open))?;
+    shot(cx, "ground-choose")?;
+    press(cx, Box::new(Open))?;
+    tick(cx)?;
+    shot(cx, "ground-inbox")?;
+    window.update(cx, |view, _, cx| view.set_facts(lead("waiting"), cx))?;
+    git(&["add", "-A"])?;
+    git(&["commit", "-qm", "결제"])?;
+    window.update(cx, |view, _, cx| view.set_facts(Vec::new(), cx))?;
+    press(cx, Box::new(command::Inbox))?;
+    press(cx, Box::new(command::Inbox))?;
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    press(cx, Box::new(command::Approve))?;
+    shot(cx, "ground-failed")?;
+    std::fs::remove_dir_all(&home).ok();
+    Ok(())
+}
+
 /// 테스트를 지운 단계, 확인 기록, 서로 기다리는 세션을 찍는다.
 fn trust(
     cx: &mut HeadlessAppContext,
@@ -574,6 +698,7 @@ fn trust(
             files: ["src/refund.rs", "src/api.rs", "docs/api.md", "README.md"]
                 .map(Into::into)
                 .into(),
+            why: String::new(),
         });
         Journal::open(&file)?.save(run)?;
     }
@@ -1074,6 +1199,9 @@ fn main() -> anyhow::Result<()> {
         }
         if wants("trust") {
             trust(&mut cx, theme, &out, name)?;
+        }
+        if wants("ground") {
+            ground(&mut cx, theme, &out, name)?;
         }
         if wants("flows") {
             flows(&mut cx, theme, &out, name)?;

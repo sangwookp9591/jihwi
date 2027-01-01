@@ -6,8 +6,8 @@ use std::{
 };
 
 use jihwi_core::worktree::{
-    Repo, Swept, changes, create_session_worktree, fetch, latest, list_branches, same_project,
-    sweep,
+    Repo, Swept, changes, create_session_worktree, fetch, home_of, latest, list_branches, overlap,
+    project_of, same_ground, same_project, sweep,
 };
 
 struct TempDir(PathBuf);
@@ -80,12 +80,16 @@ fn links_only_ignored_env_and_deps_and_keeps_originals_on_remove() {
                 .file_type()
                 .is_symlink()
         );
-        assert!(
-            fs::symlink_metadata(wt_dir.join("node_modules"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(wt_dir.join("node_modules/pkg/index.js").exists());
+        #[cfg(target_os = "macos")]
+        {
+            fs::write(wt_dir.join("node_modules/pkg/index.js"), "바꿈").unwrap();
+            let first = fs::read_to_string(repo_dir.join("node_modules/pkg/index.js")).unwrap();
+            assert_eq!(
+                first, "module.exports = 1;\n",
+                "원래 폴더의 의존성은 그대로다"
+            );
+        }
         // .env.public은 gitignore 대상이 아니며 이미 추적된 파일이다.
         assert!(
             !fs::symlink_metadata(wt_dir.join(".env.public"))
@@ -175,6 +179,7 @@ fn lists_local_and_remote_branches_and_creates_session_worktree() {
     let wt_cwd = create_session_worktree(
         &repo_dir,
         "origin/feature/remote-one",
+        "origin/feature/remote-one",
         &grounds,
         "Fix Remote Login!",
     )
@@ -252,7 +257,7 @@ fn sweep_removes_only_merged_and_unused() {
     let temp = TempDir::new("sweep");
     let (a, _) = cloned(&temp);
     let grounds = temp.0.join("grounds");
-    let make = |hint: &str| create_session_worktree(&a, "HEAD", &grounds, hint).unwrap();
+    let make = |hint: &str| create_session_worktree(&a, "HEAD", "HEAD", &grounds, hint).unwrap();
     let (done, busy, dirty, ahead) = (make("done"), make("busy"), make("dirty"), make("ahead"));
     let merged = make("merged");
     fs::write(dirty.join("new"), "x").unwrap();
@@ -339,4 +344,128 @@ fn the_app_counts_commits_itself() {
     git(&["push", "-q", "origin", "HEAD:main"]);
     assert!(since().ends_with("커밋: 1개. 원격 추적 브랜치에 있음"));
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// 저장소와 그 저장소에서 갈라진 세션용 worktree
+fn session(root: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+    let (repo, grounds) = (root.0.join("repo"), root.0.join("grounds"));
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let mine = create_session_worktree(&repo, "HEAD", "HEAD", &grounds, "work").unwrap();
+    (repo, grounds, mine)
+}
+
+fn read(path: PathBuf) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn a_session_lands_only_after_the_check_passes_on_the_merged_tree() {
+    let root = TempDir::new("land");
+    let (repo, grounds, mine) = session(&root);
+    let (folder, home) = home_of(&mine, &grounds).unwrap();
+    assert_eq!(home.branch.as_deref(), Some("main"));
+    assert_eq!(home.pending(&folder, "일").unwrap(), None);
+    // 커밋한 것과 커밋하지 않은 것이 함께 합쳐진다.
+    fs::write(mine.join("one.txt"), "1\n").unwrap();
+    git(&mine, &["add", "."]);
+    git(&mine, &["commit", "-qm", "one"]);
+    fs::write(mine.join("two.txt"), "2\n").unwrap();
+    let pending = home.pending(&folder, "일").unwrap().unwrap();
+    assert!(pending.contains("2 files"), "{pending}");
+    assert!(
+        changes(&mine, None).unwrap().contains("two.txt"),
+        "세션의 변경은 그대로 있다"
+    );
+    // 그사이 원래 폴더에 다른 커밋이 들어왔다.
+    fs::write(repo.join("other.txt"), "x\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "other"]);
+
+    let place = grounds.join("landing");
+    let failed = home.land(&folder, "일", &place, |at| {
+        assert!(at.join("other.txt").exists() && at.join("two.txt").exists());
+        assert!(at.join("node_modules/pkg").exists());
+        Ok(Some("시험 실패".into()))
+    });
+    let failed = failed.unwrap().unwrap();
+    assert_eq!((&failed.why[..], failed.files.len()), ("시험 실패", 0));
+    assert!(!repo.join("one.txt").exists() && !place.exists());
+
+    let done = home.land(&folder, "일", &place, |_| Ok(None)).unwrap();
+    assert_eq!(done, None);
+    assert_eq!(read(repo.join("two.txt")), "2\n");
+    assert!(!Repo::find(&mine).unwrap().dirty);
+    assert_eq!(home.pending(&folder, "일").unwrap(), None);
+    assert_eq!(sweep(&grounds, &[]).removed, 1);
+    assert_eq!(fs::read_dir(grounds.join("sessions")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_clash_leaves_the_folder_alone_and_the_session_can_merge() {
+    let root = TempDir::new("land-clash");
+    let (repo, grounds, mine) = session(&root);
+    let (folder, home) = home_of(&mine, &grounds).unwrap();
+    fs::write(mine.join("app.txt"), "세션\n").unwrap();
+    fs::write(repo.join("app.txt"), "사람\n").unwrap();
+    git(&repo, &["commit", "-qam", "mine"]);
+    let place = grounds.join("landing");
+    let landed = home.land(&folder, "일", &place, |_| {
+        panic!("합치지 못하면 실행하지 않는다")
+    });
+    let clash = landed.unwrap().expect("충돌해야 한다");
+    assert_eq!(clash.files, ["app.txt"]);
+    assert_eq!(read(repo.join("app.txt")), "사람\n");
+    assert_eq!(read(mine.join("app.txt")), "세션\n");
+    assert!(
+        !Repo::find(&mine).unwrap().dirty,
+        "바로 git merge를 할 수 있다"
+    );
+    // 세션이 합치는 중이면 풀기 전에는 합치지 않는다.
+    let mut merge = Command::new("git");
+    merge
+        .arg("-C")
+        .arg(&mine)
+        .args(["merge", "-q", &clash.head]);
+    assert!(!merge.status().unwrap().success());
+    assert!(home.pending(&folder, "일").is_err());
+    fs::write(mine.join("app.txt"), "사람과 세션\n").unwrap();
+    git(&mine, &["add", "."]);
+    let done = home.land(&folder, "일", &place, |_| Ok(None)).unwrap();
+    assert_eq!(done, None);
+    assert_eq!(read(repo.join("app.txt")), "사람과 세션\n");
+}
+
+#[test]
+fn another_branch_is_never_merged_into() {
+    let root = TempDir::new("land-branch");
+    let (repo, grounds, mine) = session(&root);
+    let (folder, home) = home_of(&mine, &grounds).unwrap();
+    fs::write(mine.join("one.txt"), "1\n").unwrap();
+    git(&repo, &["checkout", "-qb", "next"]);
+    let place = grounds.join("landing");
+    let landed = home.land(&folder, "일", &place, |_| Ok(None));
+    assert!(landed.unwrap_err().to_string().contains("main"));
+    assert!(!repo.join("one.txt").exists());
+}
+
+#[test]
+fn worktrees_are_apart_but_report_the_same_edited_files() {
+    let root = TempDir::new("ground");
+    let (repo, grounds, one) = session(&root);
+    let two = create_session_worktree(&repo, "HEAD", "HEAD", &grounds, "two").unwrap();
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    assert!(same_ground(&repo, &repo.join("sub")));
+    assert!(!same_ground(&repo, &one) && !same_ground(&one, &two));
+    assert!(!same_ground(&repo, &root.0) && same_ground(&root.0, &root.0));
+    let project = project_of(&repo).unwrap();
+    assert_eq!(project_of(&one).as_ref(), Some(&project));
+    assert_eq!(project_of(&two).as_ref(), Some(&project));
+
+    fs::write(one.join("app.txt"), "하나\n").unwrap();
+    fs::write(one.join("only.txt"), "").unwrap();
+    assert!(overlap(&one, &two).unwrap().is_empty());
+    fs::write(two.join("app.txt"), "둘\n").unwrap();
+    git(&two, &["commit", "-qam", "two"]);
+    assert_eq!(overlap(&one, &two).unwrap(), ["app.txt"]);
 }

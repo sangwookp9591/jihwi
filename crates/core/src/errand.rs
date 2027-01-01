@@ -47,8 +47,18 @@ pub(crate) const TABLES: &str = "
         result TEXT NOT NULL DEFAULT '',
         told INTEGER NOT NULL DEFAULT 0,
         made INTEGER NOT NULL,
-        ended INTEGER
+        ended INTEGER,
+        ground TEXT
     );";
+
+/// 앞 버전이 만든 장부에 없는 열을 더한다.
+pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
+    let query = "SELECT count(*) FROM pragma_table_info('errands') WHERE name = 'ground'";
+    if db.query_row(query, [], |row| row.get::<_, i64>(0))? == 0 {
+        db.execute("ALTER TABLE errands ADD COLUMN ground TEXT", [])?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -108,6 +118,8 @@ pub struct Errand {
     pub folder: PathBuf,
     pub grant: Grant,
     pub back: Option<String>,
+    /// 다른 세션과 겹쳐 따로 만든 worktree에서 하면 그 폴더
+    pub ground: Option<PathBuf>,
     /// 시작할 때의 커밋
     pub base: Option<String>,
     pub status: Status,
@@ -127,6 +139,11 @@ impl Errand {
     pub fn title(&self) -> &str {
         self.goal.trim().lines().next().unwrap_or_default()
     }
+
+    /// 실제로 일하는 폴더
+    pub fn place(&self) -> &Path {
+        self.ground.as_deref().unwrap_or(&self.folder)
+    }
 }
 
 /// 요즘 한 일의 수
@@ -143,6 +160,7 @@ fn read(row: &Row) -> rusqlite::Result<Errand> {
     let permit: String = row.get("permit")?;
     let status: String = row.get("status")?;
     let folder: String = row.get("folder")?;
+    let ground: Option<String> = row.get("ground")?;
     Ok(Errand {
         id: row.get("id")?,
         key: row.get("key")?,
@@ -153,6 +171,7 @@ fn read(row: &Row) -> rusqlite::Result<Errand> {
         // 읽지 못한 권한은 가장 좁게 본다.
         grant: serde_json::from_str(&permit).unwrap_or_default(),
         back: row.get("back")?,
+        ground: ground.map(PathBuf::from),
         base: row.get("base")?,
         status: Status::from(&status),
         owner: row.get("owner")?,
@@ -219,11 +238,14 @@ impl Journal {
         )? == 1)
     }
 
-    pub fn start_errand(&self, id: i64, base: Option<&str>) -> Result<()> {
-        // 다시 할 때도 처음 시작한 곳부터의 변경을 본다.
+    /// `ground`는 원래 폴더가 아닌 곳에서 할 때만 준다.
+    pub fn start_errand(&self, id: i64, base: Option<&str>, ground: Option<&Path>) -> Result<()> {
+        // 같은 곳에서 다시 할 때는 처음 시작한 커밋부터의 변경을 본다.
         self.db.execute(
-            "UPDATE errands SET base = coalesce(base, ?2) WHERE id = ?1",
-            params![id, base],
+            "UPDATE errands SET ground = ?3,
+                 base = CASE WHEN ground IS ?3 THEN coalesce(base, ?2) ELSE ?2 END
+             WHERE id = ?1",
+            params![id, base, ground.map(Path::to_string_lossy)],
         )?;
         Ok(())
     }
