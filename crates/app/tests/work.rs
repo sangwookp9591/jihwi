@@ -7791,3 +7791,49 @@ async fn builds_are_cleared_from_the_resource_window(cx: &mut TestAppContext) {
     app.keys("tab");
     assert!(app.cx.debug_bounds("build-clear-0").is_none());
 }
+
+#[gpui::test]
+async fn the_days_before_clearing_are_typed_or_stepped(cx: &mut TestAppContext) {
+    let repo = Repo::new("tidy-days");
+    let mut app = App::open(cx).await;
+    app.keep_tidy(&repo, true);
+    app.edit_settings(|s| s.groups.get_mut("manager").unwrap().tidy = 0);
+    let days = |app: &App| {
+        app.view
+            .read_with(&app.cx, |v, _| v.settings().groups["manager"].tidy)
+    };
+    let cleared = app.builds(vec![built(std::path::Path::new("/w/old"), 12)]);
+    app.click("봇");
+    app.keys("enter");
+    app.click("bot-tab-설정");
+    app.row(9);
+    app.keys("right");
+    assert_eq!(days(&app), 3, "켜면 3일부터");
+    app.keys("right right left");
+    assert_eq!(days(&app), 4, "하루씩 바뀐다");
+
+    app.click("bot-안 쓰는 빌드 결과 지우기");
+    app.keys("cmd-a");
+    app.text("천");
+    app.keys("enter");
+    assert!(app.warning().contains("숫자로"), "{}", app.warning());
+    assert_eq!(days(&app), 4);
+    app.keys("cmd-a");
+    app.text("10일");
+    app.keys("enter");
+    assert_eq!(days(&app), 10);
+
+    // 바꾼 직후에는 지우지 않는다.
+    app.tick_now();
+    app.tick_now();
+    assert!(cleared.lock().unwrap().is_empty());
+    let later = jiff::Zoned::now() + jiff::Span::new().minutes(2);
+    app.view
+        .update(&mut app.cx, |view, cx| view.flow_tick(&later, cx));
+    app.cx.run_until_parked();
+    assert_eq!(cleared.lock().unwrap().len(), 1);
+
+    app.click("bot-안 쓰는 빌드 결과 지우기");
+    app.keys("cmd-a backspace enter");
+    assert_eq!(days(&app), 0, "비우면 맡기지 않는다");
+}

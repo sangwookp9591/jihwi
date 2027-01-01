@@ -32,7 +32,7 @@ use jihwi_core::{
 use crate::{
     after::Care,
     alert::Alert,
-    builds::{days_name, turn_days},
+    builds::{days_name, read_days, turn_days},
     command::{Bot as AskAll, Crew as OpenCrew, Dismiss, Open},
     crew_map::is_group,
     desk::Leaf,
@@ -66,6 +66,8 @@ enum Want {
     Check,
     Duty,
     When,
+    /// 며칠 안 쓴 빌드 결과를 지울지
+    Tidy,
 }
 
 /// 성격을 처음 적을 때 채워 두는 글
@@ -151,6 +153,7 @@ impl Want {
             Self::Check => Row::Check,
             Self::Duty => Row::Duty,
             Self::When => Row::When,
+            Self::Tidy => Row::Tidy,
         })
     }
 }
@@ -1218,10 +1221,8 @@ impl Jihwi {
                 self.keep(settings, cx);
             }
             Row::Tidy => {
-                let mut settings = self.works.settings.clone();
-                let group = settings.groups.entry(bot.id).or_default();
-                group.tidy = turn_days(group.tidy, by);
-                self.keep(settings, cx);
+                let days = self.tidy_days(&bot.id);
+                self.set_tidy(&bot.id, turn_days(days, by), cx);
             }
             Row::On => {
                 let missing = match &bot {
@@ -1355,6 +1356,17 @@ impl Jihwi {
                 bot.duty = text.to_owned();
                 bot.on &= !text.is_empty();
             }),
+            Want::Tidy => {
+                let Some(days) = read_days(text) else {
+                    self.works.warning = Some("1에서 365까지 숫자로 적으세요".into());
+                    cx.notify();
+                    self.crew.refused = true;
+                    return false;
+                };
+                if days != self.tidy_days(&bot.id) {
+                    self.set_tidy(&bot.id, days, cx);
+                }
+            }
             Want::When if text.is_empty() => self.change_bot(|bot| {
                 bot.cron = None;
                 bot.on = false;
@@ -1464,6 +1476,14 @@ impl Jihwi {
                 let same = cron::from_words(&words).as_ref() == Some(&cron);
                 self.type_text(if same { &words } else { &cron }, window, cx);
             }
+            Row::Tidy => {
+                self.crew.want = Want::Tidy;
+                let days = match self.tidy_days(&bot.id) {
+                    0 => turn_days(0, 1),
+                    days => days,
+                };
+                self.type_text(&days.to_string(), window, cx);
+            }
             Row::Group | Row::Folder | Row::Handle => {
                 let at = window.viewport_size();
                 let at = gpui::point(at.width * 0.5, at.height * 0.3);
@@ -1474,7 +1494,7 @@ impl Jihwi {
                 };
                 self.open_menu(at, page, cx);
             }
-            Row::Auto | Row::Tidy | Row::On | Row::Model | Row::Effort | Row::Grant => {
+            Row::Auto | Row::On | Row::Model | Row::Effort | Row::Grant => {
                 self.turn_row(row, 1, cx)
             }
             Row::Remove => self.ask_remove_bot(window, cx),
@@ -1548,6 +1568,7 @@ impl Jihwi {
                 format!("예: {guess}. 종료 코드 0이면 통과. 비우면 지웁니다")
             }
             (Some(_), Want::Duty) => "정해 둔 때마다 할 일".into(),
+            (Some(_), Want::Tidy) => "며칠 안 쓰면 지울지 숫자로. 비우면 맡기지 않습니다".into(),
             (Some(_), Want::When) => "예: 매일 9:00, 매주 월 9:00. 비우면 지웁니다".into(),
             (Some(_), _) if self.crew.leaf == Leaf::Memory => "이 봇이 늘 알아야 할 것".into(),
             (Some(_), Want::Role) => "무엇을 보고 어떻게 할지".into(),
@@ -1864,7 +1885,7 @@ impl Jihwi {
                 Row::Tidy => (
                     "안 쓰는 빌드 결과 지우기",
                     match (group.tidy, group.auto) {
-                        (0, _) => "맡기면 오래 안 쓴 Cargo 빌드 폴더를 6시간마다 찾습니다.".to_owned(),
+                        (0, _) => "며칠 안 쓰면 지울지 정하면 Cargo 빌드 폴더를 6시간마다 찾습니다.".to_owned(),
                         (_, auto) => format!(
                             "{}를 6시간마다 찾아 {}. 빌드하거나 세션이 일하는 프로젝트는 건드리지 않습니다.",
                             match group.folders.is_empty() {

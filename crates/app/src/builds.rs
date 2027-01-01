@@ -35,8 +35,12 @@ const STALE: i64 = 60;
 const DAY: i64 = 86_400;
 /// 봇은 이보다 작은 것을 건드리지 않는다.
 const FLOOR: u64 = 100 * 1024 * 1024;
-/// 안 쓴 날 수로 고를 수 있는 값. 0이면 맡기지 않는다.
-const DAYS: [u32; 5] = [0, 1, 3, 7, 14];
+/// 처음 켰을 때의 날 수
+const DAYS: u32 = 3;
+/// 가장 길게 정할 수 있는 날 수
+const MOST: u32 = 365;
+/// 날 수를 바꾼 뒤 봇이 지우기까지(초). 바꾸다 지나친 값으로 지우지 않는다.
+const SETTLE: i64 = 60;
 
 pub(crate) struct Builds {
     find: FindBuilds,
@@ -50,6 +54,8 @@ pub(crate) struct Builds {
     armed: Vec<PathBuf>,
     /// 사람이 이번에는 두자고 한 봇과 그때
     passed: HashMap<String, i64>,
+    /// 날 수를 마지막으로 바꾼 때
+    turned: Option<i64>,
 }
 
 impl Default for Builds {
@@ -64,6 +70,7 @@ impl Default for Builds {
             looked: None,
             armed: Vec::new(),
             passed: HashMap::new(),
+            turned: None,
         }
     }
 }
@@ -99,8 +106,20 @@ fn listed(list: &[Build]) -> String {
 }
 
 pub(crate) fn turn_days(days: u32, by: isize) -> u32 {
-    let at = DAYS.iter().position(|d| *d >= days).unwrap_or(0) as isize;
-    DAYS[(at + by).rem_euclid(DAYS.len() as isize) as usize]
+    match (days, by) {
+        (0, 1..) => DAYS,
+        _ => days.saturating_add_signed(by as i32).min(MOST),
+    }
+}
+
+/// 적은 글에서 날 수를 읽는다. 비우면 맡기지 않는다.
+pub(crate) fn read_days(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let number = text.strip_suffix('일').unwrap_or(text).trim();
+    match number {
+        "" => text.is_empty().then_some(0),
+        number => number.parse().ok().filter(|days| *days <= MOST),
+    }
 }
 
 pub(crate) fn days_name(days: u32) -> String {
@@ -238,8 +257,23 @@ impl Jihwi {
         group.is_some_and(|g| g.auto) && !self.works.settings.hold
     }
 
+    pub(crate) fn tidy_days(&self, bot: &str) -> u32 {
+        let group = self.works.settings.groups.get(bot);
+        group.map_or(0, |g| g.tidy)
+    }
+
+    /// 이 봇이 며칠 안 쓴 것을 지울지 정한다.
+    pub(crate) fn set_tidy(&mut self, bot: &str, days: u32, cx: &mut Context<Self>) {
+        let mut settings = self.works.settings.clone();
+        settings.groups.entry(bot.to_owned()).or_default().tidy = days;
+        self.builds.turned = Some(now());
+        self.builds.passed.remove(bot);
+        self.keep(settings, cx);
+    }
+
     fn tidy(&mut self, second: i64, cx: &mut Context<Self>) {
-        if self.builds.list.is_empty() {
+        let fresh = self.builds.turned.is_some_and(|at| second - at < SETTLE);
+        if fresh || self.builds.list.is_empty() {
             return;
         }
         let bots: Vec<String> = self.works.settings.groups.keys().cloned().collect();
