@@ -249,21 +249,74 @@ fn reached(check: &str, packages: &[Package]) -> (Vec<String>, BTreeSet<String>)
     (lines, names)
 }
 
+fn split_unquoted(line: &str, separator: impl Fn(char) -> bool) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    line.split(move |ch| match quote {
+        Some(open) if ch == open => {
+            quote = None;
+            false
+        }
+        Some(_) => false,
+        None if matches!(ch, '"' | '\'') => {
+            quote = Some(ch);
+            false
+        }
+        None => separator(ch),
+    })
+}
+
+fn normalize_word(word: &str) -> &str {
+    word.trim_matches(['"', '\'']).trim_start_matches("./")
+}
+
+fn quoted_parts(mut word: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let start = word.find(['"', '\''])?;
+        let (quote, rest) = word[start..].split_at(1);
+        let (inner, remaining) = rest.split_once(quote)?;
+        word = remaining;
+        Some(inner)
+    })
+}
+
+/// 낱말은 경로와 비교하고, 따옴표 안은 다시 명령으로 본다.
+fn command_mentions(line: &str, matches_file: &impl Fn(&str) -> bool) -> bool {
+    split_unquoted(line, |ch| "&|;\n()`".contains(ch)).any(|command| {
+        let mut words = split_unquoted(command, char::is_whitespace).filter(|w| !w.is_empty());
+        let Some(first) = words.next() else {
+            return false;
+        };
+        let program = normalize_word(first);
+        if matches!(
+            program,
+            "cat" | "grep" | "ls" | "echo" | "head" | "tail" | "wc" | "test" | "printf"
+        ) {
+            return false;
+        }
+        std::iter::once(first).chain(words).any(|word| {
+            matches_file(normalize_word(word))
+                || quoted_parts(word).any(|inner| command_mentions(inner, matches_file))
+        })
+    })
+}
+
 /// 완료 명령이 무엇을 실행하는지 정하는 파일을 고쳤는지
 fn turns_check(file: &File, lines: &[String]) -> bool {
     if file.fresh {
         return false;
     }
     let name = file.path.rsplit('/').next().unwrap_or_default();
-    let script = |word: &str| word.trim_start_matches("./") == file.path;
-    lines.iter().flat_map(|line| commands(line)).any(|words| {
-        let runner = words.iter().any(|word| match *word {
-            "make" => ["Makefile", "makefile", "GNUmakefile"].contains(&name),
-            "just" => ["justfile", "Justfile", ".justfile"].contains(&name),
-            _ => false,
-        });
-        runner || script(words[0]) || words.iter().any(|w| w.ends_with(".sh") && script(w))
-    })
+    let matches_file = |word: &str| {
+        word == file.path
+            || match word {
+                "make" => ["Makefile", "makefile", "GNUmakefile"].contains(&name),
+                "just" => ["justfile", "Justfile", ".justfile"].contains(&name),
+                _ => false,
+            }
+    };
+    lines
+        .iter()
+        .any(|line| command_mentions(line, &matches_file))
 }
 
 /// 커밋하거나 올릴 때 무엇을 검사할지 정하는 파일인지
