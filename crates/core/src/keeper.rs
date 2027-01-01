@@ -33,6 +33,8 @@ pub struct Group {
     pub sessions: BTreeSet<String>,
     /// 묻지 않고 지시하고 세션을 띄울지
     pub auto: bool,
+    /// 이만큼(일) 안 쓴 빌드 결과를 치운다. 0이면 맡지 않는다.
+    pub tidy: u32,
 }
 
 impl Group {

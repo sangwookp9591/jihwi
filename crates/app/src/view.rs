@@ -37,7 +37,7 @@ use crate::{
     flows::{Flows, Gone},
     frame::{Icon, SIDE, icon},
     input::TextInput,
-    processes::Diagnosis,
+    processes::{Diagnosis, ProcessSort},
     progress::{Check, Progress, RunCheck, default_run, short_model, usage_text},
     run::Runs,
     theme::{Theme, Tone, color, state_label, tone},
@@ -155,6 +155,7 @@ pub struct Jihwi {
     pub(crate) map_facts: Vec<Fact>,
     pub(crate) map_bots: Vec<Fact>,
     pub(crate) errands: crate::errand::Errands,
+    pub(crate) builds: crate::builds::Builds,
     pub(crate) grounds: crate::ground::Grounds,
     /// 앱을 켠 뒤로 응답이 끝난 세션
     pub(crate) answered: HashSet<String>,
@@ -317,6 +318,7 @@ impl Jihwi {
             map_facts: Vec::new(),
             map_bots: Vec::new(),
             errands: Default::default(),
+            builds: Default::default(),
             grounds: Default::default(),
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
@@ -2092,7 +2094,15 @@ impl Jihwi {
         .collect::<Vec<_>>()
         .join(", ");
         let talks = talk.is_some();
-        let line = talk.unwrap_or_else(|| facts.join("  "));
+        let line = match talks {
+            true => String::new(),
+            false => facts.join("  "),
+        };
+        // 횟수가 잘리지 않게, 소통이 있으면 상태를 줄여 적고 모자라면 상태를 자른다.
+        let brief = match status.rsplit_once(", ") {
+            Some((_, last)) if talks => last.to_owned(),
+            _ => status.clone(),
+        };
         let label = one_line(&node.label);
         let dim = if self.matches(placed) { 1.0 } else { 0.3 };
         let id = SharedString::from(format!("node-{}", node.address));
@@ -2243,10 +2253,14 @@ impl Jihwi {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .flex_none()
+                                    .map(|el| match talks {
+                                        true => el.min_w_0().truncate(),
+                                        false => el.flex_none(),
+                                    })
                                     .text_color(color(status_ink))
-                                    .child(status),
+                                    .child(brief),
                             )
+                            .children(talk.map(|text| div().flex_none().child(text)))
                             .children(proc_metrics.filter(|m| m.run_time > 0 && !talks).map(|m| {
                                 div()
                                     .flex_none()
@@ -2790,7 +2804,19 @@ impl Jihwi {
             }
             Purpose::Processes => {
                 let sort: Option<ActionOf> = Some(|| Box::new(NextAttention));
-                let mut hints = vec![arrows("↑↓", "이동"), ("tab".into(), "CPU/메모리 순", sort)];
+                if self.builds_open() {
+                    return vec![
+                        arrows("↑↓", "이동"),
+                        ("tab".into(), "CPU 순", sort),
+                        enter("지우기"),
+                        ("esc".into(), "닫기", Some(|| Box::new(Dismiss))),
+                    ];
+                }
+                let next = match self.process_sort() {
+                    Some(ProcessSort::Cpu) => "메모리 순",
+                    _ => "빌드 결과",
+                };
+                let mut hints = vec![arrows("↑↓", "이동"), ("tab".into(), next, sort)];
                 if self.selected_process_has_session() {
                     hints.push(enter("세션으로"));
                 }

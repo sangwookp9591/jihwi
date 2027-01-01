@@ -216,6 +216,16 @@ fn show(
                 view.vitals.insert(address.into(), vital);
             }
             view.talks = talks();
+            // 일하다가 끝나야 `응답 끝남`이 된다.
+            let mut before = facts.to_vec();
+            for fact in &mut before {
+                if let Fact::Node { address, state, .. } = fact
+                    && address == "w3"
+                {
+                    *state = "busy".into();
+                }
+            }
+            view.set_facts(before, cx);
             view.set_facts(facts.to_vec(), cx);
             let budget = |name: &str, state, note: &str| BudgetLine {
                 name: name.into(),
@@ -1539,6 +1549,79 @@ fn bots(
     Ok(())
 }
 
+/// PC 화면의 빌드 결과, 봇에게 맡기는 설정, 봇이 지우기 전에 묻는 카드
+fn builds(
+    cx: &mut HeadlessAppContext,
+    out: &Path,
+    (name, theme): (&str, Theme),
+) -> anyhow::Result<()> {
+    let home = Path::new("/tmp/jihwi-preview/builds").join(name);
+    std::fs::create_dir_all(&home)?;
+    let library = Library::new(home.clone());
+    let [(bot, _), ..] = jihwi_core::keeper::templates();
+    library.save_bot(&bot)?;
+    let mut kept = jihwi_core::settings::Settings::default();
+    let group = kept.groups.entry(bot.id.clone()).or_default();
+    group.tidy = 3;
+    kept.save(&home.join("settings.json"))?;
+    let now = jiff::Timestamp::now().as_second();
+    let build = |path: &str, mega: u64, hours: i64, building| {
+        let user = std::env::home_dir().unwrap_or_default();
+        let project = user.join(path);
+        jihwi_core::builds::Build {
+            folder: project.join("target"),
+            project,
+            bytes: mega * 1024 * 1024,
+            used_at: now - hours * 3600,
+            building,
+        }
+    };
+    let list = vec![
+        build("Projects/shop/server", 15_300, 24 * 9, false),
+        build("Projects/notes", 7_680, 24 * 4, false),
+        build("work/long-folder-name/apps/admin-console", 6_900, 5, false),
+        build("Projects/jihwi", 3_900, 0, true),
+    ];
+    let window = show(cx, &sample(), theme)?;
+    window.update(cx, |view, _, cx| {
+        view.load_settings(home.join("settings.json"));
+        view.replace_builds(
+            std::sync::Arc::new(move |_| list.clone()),
+            std::sync::Arc::new(|b| Ok(b.bytes)),
+        );
+        view.load_flows(home, None, cx);
+        view.flow_tick(&jiff::Zoned::now(), cx);
+    })?;
+    let any = window.into();
+    type Key = fn() -> Box<dyn gpui::Action>;
+    let tab: Key = || Box::new(command::NextAttention);
+    let down: Key = || Box::new(MoveDown);
+    let mut setup: Vec<Key> = vec![
+        || Box::new(command::Dismiss),
+        || Box::new(command::Crew),
+        || Box::new(Open),
+        tab,
+        tab,
+        tab,
+    ];
+    setup.extend([down; 9]);
+    let scenes: [(&[Key], &str); 3] = [
+        (&[|| Box::new(command::Inbox)], "ask"),
+        (&[|| Box::new(Open)], "list"),
+        (&setup, "setup"),
+    ];
+    for (keys, file) in scenes {
+        for key in keys {
+            cx.update_window(any, |_, window, cx| window.dispatch_action(key(), cx))?;
+            cx.advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-builds-{file}.png")))?;
+    }
+    Ok(())
+}
+
 fn guide(
     cx: &mut HeadlessAppContext,
     out: &Path,
@@ -1775,6 +1858,9 @@ fn main() -> anyhow::Result<()> {
         }
         if wants("bots") {
             bots(&mut cx, &out, (name, theme))?;
+        }
+        if wants("builds") {
+            builds(&mut cx, &out, (name, theme))?;
         }
         if wants("issues") {
             issues(&mut cx, theme, &out, name)?;

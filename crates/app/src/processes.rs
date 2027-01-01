@@ -36,13 +36,16 @@ const HIGH_PROC_MEM: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) enum ProcessSort {
     Cpu,
     Memory,
+    /// 프로세스가 아니라 디스크를 차지하는 빌드 결과
+    Builds,
 }
 
 impl ProcessSort {
     fn toggled(self) -> Self {
         match self {
             Self::Cpu => Self::Memory,
-            Self::Memory => Self::Cpu,
+            Self::Memory => Self::Builds,
+            Self::Builds => Self::Cpu,
         }
     }
 
@@ -50,6 +53,7 @@ impl ProcessSort {
         match self {
             Self::Cpu => "CPU 순",
             Self::Memory => "메모리 순",
+            Self::Builds => "빌드 결과",
         }
     }
 }
@@ -238,7 +242,8 @@ impl Jihwi {
     }
 
     pub(crate) fn filtered_processes(&self) -> Vec<&ProcessEntry> {
-        let Some(sort) = self.process_sort() else {
+        let sort = self.process_sort();
+        let Some(sort) = sort.filter(|s| *s != ProcessSort::Builds) else {
             return Vec::new();
         };
         let query = self.input_query();
@@ -280,6 +285,7 @@ impl Jihwi {
                     .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent))
                     .then_with(|| a.pid.cmp(&b.pid))
             }),
+            ProcessSort::Builds => {}
         }
         list.truncate(SHOWN);
         list
@@ -303,7 +309,11 @@ impl Jihwi {
     }
 
     pub(crate) fn step_processes(&mut self, by: isize) {
-        let len = self.filtered_processes().len();
+        let len = match self.process_sort() {
+            Some(ProcessSort::Builds) => self.shown_builds().len(),
+            _ => self.filtered_processes().len(),
+        };
+        self.disarm_builds();
         if len == 0 {
             return;
         }
@@ -314,18 +324,60 @@ impl Jihwi {
     }
 
     pub(crate) fn toggle_process_sort(&mut self, cx: &mut Context<Self>) {
-        if let Mode::Processes { row, sort } = &mut self.works.mode {
-            *sort = sort.toggled();
-            *row = 0;
-            self.runs.scroll.scroll_to_item(0);
-            cx.notify();
+        if let Some(sort) = self.process_sort() {
+            self.show_resource(sort.toggled(), cx);
         }
     }
 
+    fn show_resource(&mut self, sort: ProcessSort, cx: &mut Context<Self>) {
+        if sort == ProcessSort::Builds {
+            self.open_builds(cx);
+        } else {
+            self.works.mode = Mode::Processes { row: 0, sort };
+        }
+        self.runs.scroll.scroll_to_item(0);
+        cx.notify();
+    }
+
+    /// CPU 순, 메모리 순, 빌드 결과를 오가는 단추
+    pub(crate) fn render_resource_tabs(
+        &self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let now = self.process_sort();
+        let tabs = [ProcessSort::Cpu, ProcessSort::Memory, ProcessSort::Builds];
+        let tabs = tabs.map(|sort| {
+            let (label, on) = (sort.label(), now == Some(sort));
+            div()
+                .id(label)
+                .debug_selector(move || format!("resource-{label}"))
+                .role(Role::Tab)
+                .aria_label(label)
+                .aria_selected(on)
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .map(|el| match on {
+                    true => el.bg(color(theme.selection)),
+                    false => el
+                        .text_color(color(theme.muted))
+                        .hover(|el| el.bg(color(theme.selection))),
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.show_resource(sort, cx)))
+                .child(label)
+        });
+        div().flex_none().flex().gap(px(2.0)).children(tabs)
+    }
+
     pub(crate) fn pick_process(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Mode::Processes { row, .. } = self.works.mode else {
+        let Mode::Processes { row, sort } = self.works.mode else {
             return;
         };
+        if sort == ProcessSort::Builds {
+            return self.press_build(row, cx);
+        }
         let target = self
             .filtered_processes()
             .get(row)
@@ -343,10 +395,13 @@ impl Jihwi {
         &self,
         theme: Theme,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    ) -> Option<gpui::AnyElement> {
         let Mode::Processes { row: at, sort } = self.works.mode else {
             return None;
         };
+        if sort == ProcessSort::Builds {
+            return Some(self.render_builds(at, theme, cx));
+        }
         let list = self.filtered_processes();
         let active_row = at.min(list.len().saturating_sub(1));
         let host = self.metrics.host;
@@ -509,20 +564,7 @@ impl Jihwi {
                                     _ => "원인 요약",
                                 }),
                         )
-                        .child(
-                            div()
-                                .id("process-sort")
-                                .flex_none()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(color(theme.selection))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_process_sort(cx);
-                                }))
-                                .child(sort.label()),
-                        ),
+                        .child(self.render_resource_tabs(theme, cx)),
                 )
                 .children(match &self.diagnosis {
                     Diagnosis::Idle => None,
@@ -610,7 +652,8 @@ impl Jihwi {
                             .flex_col()
                             .children(rows),
                     )
-                }),
+                })
+                .into_any_element(),
         )
     }
 }

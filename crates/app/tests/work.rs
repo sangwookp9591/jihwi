@@ -14,6 +14,7 @@ use jihwi_app::{
     work::{Purpose, Sink},
 };
 use jihwi_core::{
+    builds::Build,
     control::Job,
     errand::{self, Errand, Item, Mark, Status, Task},
     github::Gh,
@@ -4638,9 +4639,9 @@ async fn bots_are_made_changed_and_removed_in_the_app(cx: &mut TestAppContext) {
     app.keys("cmd-a");
     app.text("화면 봇");
     app.keys("enter");
-    app.row(15);
+    app.row(16);
     app.click("bot-직접 일할 때의 권한");
-    app.row(13);
+    app.row(14);
     app.click("bot-모델");
     let bot = app.library(&repo).bots().0.remove(0);
     assert_eq!((bot.name.as_str(), bot.grant), ("화면 봇", Grant::Edits));
@@ -5213,18 +5214,18 @@ async fn a_scheduled_errand_runs_once_and_never_piles_up(cx: &mut TestAppContext
     app.edit_settings(|s| s.recent_folders = vec![repo.top().display().to_string()]);
     app.click("봇");
     app.click("template-3");
-    app.row(12);
+    app.row(13);
     app.click("bot-저절로 시작");
     assert!(app.warning().contains("먼저 정하세요"), "{}", app.warning());
-    app.row(9);
+    app.row(10);
     app.click("bot-매번 할 일");
     app.keys("cmd-a");
     app.text("어제 바뀐 것 정리");
     app.keys("enter");
-    app.row(10);
+    app.row(11);
     app.click("bot-일할 폴더");
     app.keys("enter");
-    app.row(11);
+    app.row(12);
     app.click("bot-시작할 때");
     app.keys("cmd-a");
     app.text("아무 때나");
@@ -5233,7 +5234,7 @@ async fn a_scheduled_errand_runs_once_and_never_piles_up(cx: &mut TestAppContext
     app.keys("cmd-a");
     app.text("매일 9:00");
     app.keys("enter");
-    app.row(12);
+    app.row(13);
     app.click("bot-저절로 시작");
     let bot = app.library(&repo).bots().0.remove(0);
     assert!(bot.on, "{}", app.warning());
@@ -5319,7 +5320,7 @@ async fn a_bot_is_edited_in_its_own_row(cx: &mut TestAppContext) {
     set.cron = Some("0 9 * * *".into());
     app.library(&repo).save_bot(&set).unwrap();
     app.now();
-    app.row(11);
+    app.row(12);
     app.click("bot-시작할 때");
     assert_eq!(app.typed(), "매일 오전 9:00");
     app.keys("enter");
@@ -7653,4 +7654,140 @@ read_only = true
     let calls = app.calls().join("\n");
     assert!(calls.contains("이름이 어색하지만"), "{calls}");
     assert!(calls.contains("더 짧게"), "{calls}");
+}
+
+/// 지우라고 받은 빌드 폴더
+type Cleared = Arc<Mutex<Vec<std::path::PathBuf>>>;
+
+const GB: u64 = 1024 * 1024 * 1024;
+
+/// `days`일 전에 마지막으로 쓴 3GB짜리 빌드 결과
+fn built(folder: &std::path::Path, days: i64) -> Build {
+    Build {
+        folder: folder.join("target"),
+        project: folder.to_owned(),
+        bytes: 3 * GB,
+        used_at: jiff::Timestamp::now().as_second() - days * 86_400 - 60,
+        building: false,
+    }
+}
+
+impl App {
+    /// 디스크를 훑지 않고 이 목록을 찾은 것으로 친다.
+    fn builds(&mut self, list: Vec<Build>) -> Cleared {
+        let cleared = Cleared::default();
+        let log = cleared.clone();
+        self.view.update(&mut self.cx, |v, _| {
+            v.replace_builds(
+                Arc::new(move |_| list.clone()),
+                Arc::new(move |b| {
+                    log.lock().unwrap().push(b.folder.clone());
+                    Ok(b.bytes)
+                }),
+            )
+        });
+        cleared
+    }
+
+    fn tick_now(&mut self) {
+        let now = jiff::Zoned::now();
+        self.view
+            .update(&mut self.cx, |view, cx| view.flow_tick(&now, cx));
+        self.cx.run_until_parked();
+    }
+
+    fn keep_tidy(&mut self, repo: &Repo, auto: bool) {
+        self.load_flows(repo, &[]);
+        let [(bot, _), ..] = keeper::templates();
+        self.library(repo).save_bot(&bot).unwrap();
+        self.edit_settings(|s| {
+            let group = s.groups.entry("manager".into()).or_default();
+            (group.auto, group.tidy) = (auto, 3);
+        });
+    }
+}
+
+#[gpui::test]
+async fn a_bot_clears_builds_nobody_used_for_days(cx: &mut TestAppContext) {
+    let repo = Repo::new("tidy-auto");
+    let mut app = App::open(cx).await;
+    app.keep_tidy(&repo, true);
+    let place = |name: &str| std::path::Path::new("/w").join(name);
+    let (old, held) = (built(&place("old"), 5), built(&place("held"), 5));
+    let mut building = built(&place("building"), 5);
+    building.building = true;
+    let mut small = built(&place("small"), 5);
+    small.bytes = 1024;
+    let cleared = app.builds(vec![
+        old.clone(),
+        held,
+        built(&place("new"), 1),
+        building,
+        small,
+    ]);
+    app.see(vec![outside(&place("held/src"), "busy")]);
+
+    app.edit_settings(|s| s.hold = true);
+    app.tick_now();
+    app.tick_now();
+    assert!(
+        cleared.lock().unwrap().is_empty(),
+        "멈춰 두면 지우지 않는다"
+    );
+    app.edit_settings(|s| s.hold = false);
+    app.tick_now();
+    app.tick_now();
+    assert_eq!(*cleared.lock().unwrap(), [old.folder], "한 번만 지운다");
+    assert_eq!(app.deeds(), ["일을 끝냄"]);
+    assert!(app.warning().contains("3.0GB"), "{}", app.warning());
+}
+
+#[gpui::test]
+async fn a_bot_asks_before_clearing_builds(cx: &mut TestAppContext) {
+    let repo = Repo::new("tidy-ask");
+    let mut app = App::open(cx).await;
+    app.keep_tidy(&repo, false);
+    let old = built(std::path::Path::new("/w/old"), 5);
+    let cleared = app.builds(vec![old.clone()]);
+    let waiting = |app: &App| app.view.read_with(&app.cx, |v, _| v.waiting());
+    app.tick_now();
+    assert_eq!(waiting(&app), 1);
+    app.keys("cmd-i");
+    app.wait(500);
+    app.keys("cmd-shift-y");
+    assert_eq!(waiting(&app), 0, "이번에는 두면 하루 동안 묻지 않는다");
+    assert!(cleared.lock().unwrap().is_empty());
+
+    // 맡은 폴더를 정하면 그 안의 것만 묻는다.
+    let other = Repo::new("tidy-ask-2");
+    app.keep_tidy(&other, false);
+    app.edit_settings(|s| {
+        let group = s.groups.get_mut("manager").unwrap();
+        group.folders.insert("/elsewhere".into());
+    });
+    app.tick_now();
+    assert_eq!(waiting(&app), 0);
+}
+
+#[gpui::test]
+async fn builds_are_cleared_from_the_resource_window(cx: &mut TestAppContext) {
+    let mut app = App::open(cx).await;
+    let (a, b) = (
+        built(std::path::Path::new("/w/a"), 0),
+        built(std::path::Path::new("/w/b"), 2),
+    );
+    let cleared = app.builds(vec![a, b.clone()]);
+    app.keys("cmd-u");
+    app.click("resource-빌드 결과");
+    app.keys("down enter");
+    assert!(
+        cleared.lock().unwrap().is_empty(),
+        "한 번으로는 지우지 않는다"
+    );
+    app.keys("up down enter");
+    assert!(cleared.lock().unwrap().is_empty(), "줄을 옮기면 처음부터다");
+    app.keys("enter");
+    assert_eq!(*cleared.lock().unwrap(), [b.folder]);
+    app.keys("tab");
+    assert!(app.cx.debug_bounds("build-clear-0").is_none());
 }

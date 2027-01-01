@@ -218,7 +218,7 @@ impl Jihwi {
     // 누가 어디에서 일하는지
 
     /// 지금 파일을 고칠 수 있는 세션의 주소, 이름, 폴더. 밖에서 띄운 것도 센다.
-    fn writers(&self) -> Vec<(String, String, PathBuf)> {
+    pub(crate) fn writers(&self) -> Vec<(String, String, PathBuf)> {
         let own = self.works.list.iter().filter(|w| {
             let record = &w.record;
             !record.spec.read_only && (record.working() || self.held_up(&record.address))

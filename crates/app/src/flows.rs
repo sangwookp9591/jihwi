@@ -704,6 +704,7 @@ impl Jihwi {
         self.watch_issues(cx);
         self.watch_pulls(cx);
         self.errand_tick(now, cx);
+        self.build_tick(now.timestamp().as_second(), cx);
         self.read_candidates();
         self.sync_bots(cx);
         if let Ok(library) = self.flows.library() {

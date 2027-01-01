@@ -1253,6 +1253,7 @@ impl Jihwi {
             Purpose::Crew => self.crew_placeholder(),
             Purpose::Guide => "예: npm run dev, http://localhost:3000/cart. 비우면 지웁니다".into(),
             Purpose::Object => "예: 더 짧게. 비우면 검토가 한 말만 보냅니다".into(),
+            Purpose::Processes if self.builds_open() => "폴더 이름으로 찾기".into(),
             Purpose::Processes => "프로세스 이름이나 PID로 찾기".into(),
             Purpose::Bot => "세션 전체에 대해 묻기. @를 치면 그 세션에 바로 보냅니다".into(),
             Purpose::Run if self.doubtful_row().is_some() => {

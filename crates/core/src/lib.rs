@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod awake;
 pub mod budget;
+pub mod builds;
 pub mod connect;
 pub mod control;
 pub mod cron;

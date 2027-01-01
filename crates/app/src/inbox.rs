@@ -55,6 +55,8 @@ pub(crate) enum Wait {
     Memory(String, String),
     /// 폴더와, 통과한 QA가 그 폴더의 안내에 더하자고 한 글
     Tip(String, String),
+    /// 안 쓰는 빌드 결과를 지우자고 한 봇
+    Tidy(String),
     /// 밖에서 온 워크플로우 제안
     Offer(String),
     /// 따로 만든 worktree에서 끝낸 작업
@@ -188,9 +190,12 @@ impl Wait {
             Self::Merge(_) | Self::Pull(_) | Self::Dropped(_) | Self::Land(_) | Self::Later(_) => {
                 InboxTab::Merge
             }
-            Self::Care(_) | Self::Errand(_) | Self::Memory(..) | Self::Tip(..) | Self::Offer(_) => {
-                InboxTab::Bots
-            }
+            Self::Care(_)
+            | Self::Errand(_)
+            | Self::Memory(..)
+            | Self::Tip(..)
+            | Self::Tidy(_)
+            | Self::Offer(_) => InboxTab::Bots,
         }
     }
 }
@@ -260,6 +265,7 @@ impl Jihwi {
         let tips = self.works.settings.qa_tips.iter();
         let tips = tips.filter(|(_, tip)| !tip.lines.is_empty());
         waits.extend(tips.map(|(key, tip)| Wait::Tip(key.clone(), tip.lines.join("\n"))));
+        waits.extend(self.waiting_tidies().into_iter().map(Wait::Tidy));
         waits
     }
 
@@ -283,7 +289,7 @@ impl Jihwi {
                 .list
                 .iter()
                 .any(|e| e.id == *id && e.bot == bot),
-            Wait::Memory(by, _) => by == bot,
+            Wait::Memory(by, _) | Wait::Tidy(by) => by == bot,
             Wait::Ask(address, _) => {
                 self.works.settings.hands.get(address).map(String::as_str) == Some(bot)
             }
@@ -595,6 +601,18 @@ impl Jihwi {
                     ("저장하지 않기", Do::Drop),
                     ("고쳐서 저장", Do::Edit),
                     ("저장하기", Do::Accept),
+                ];
+            }
+            Wait::Tidy(bot) => {
+                (made.title, made.detail) = self.tidy_text(&bot)?;
+                made.who = self.bot_name(&bot);
+                made.place = "이 컴퓨터".into();
+                made.kind = "디스크 정리";
+                made.bot = Some(bot);
+                made.acts = vec![
+                    ("목록 보기", Do::See),
+                    ("이번에는 두기", Do::Pass),
+                    ("지우기", Do::Carry),
                 ];
             }
             Wait::Land(folder) => {
@@ -1109,6 +1127,9 @@ impl Jihwi {
                 }
                 self.read_candidates();
             }
+            (Wait::Tidy(bot), Do::Carry | Do::Pass) => {
+                self.answer_tidy(bot, act == Do::Carry, cx);
+            }
             (Wait::Tip(key, _), Do::Edit) => return self.edit_tip(key, window, cx),
             (Wait::Tip(key, _), Do::Accept | Do::Drop) => self.settle_tip(key, act == Do::Accept),
             (Wait::Offer(name), Do::Drop) => {
@@ -1159,6 +1180,10 @@ impl Jihwi {
                 }
             }
             Wait::Errand(id) => self.see_errand(*id, window, cx),
+            Wait::Tidy(_) => {
+                self.clear_input(window, cx);
+                self.open_builds(cx);
+            }
             Wait::Offer(name) => {
                 self.works.mode = Mode::Browse;
                 self.open_flows(&crate::command::Flows, window, cx);
@@ -1437,7 +1462,8 @@ impl Jihwi {
             Wait::Pull(_) | Wait::Dropped(_) => theme.attention,
             Wait::Merge(_) | Wait::Land(_) => theme.message,
             Wait::Care(_) | Wait::Errand(_) => theme.attention,
-            Wait::Memory(..) | Wait::Tip(..) | Wait::Offer(_) | Wait::Later(_) => theme.muted,
+            Wait::Memory(..) | Wait::Tip(..) | Wait::Tidy(_) => theme.muted,
+            Wait::Offer(_) | Wait::Later(_) => theme.muted,
         };
         let acts = request.acts.iter().enumerate().map(|(j, (name, act))| {
             let (name, wait) = (*name, request.wait.clone());

@@ -78,6 +78,7 @@ fn main() -> Result<()> {
                     // 공백이 든 경로를 못 다루는 도구가 많아 홈 폴더에 둔다.
                     let grounds = home.join(".jihwi/worktrees");
                     view.load_runs(&folder.join("runs.sqlite"), grounds);
+                    view.use_builds(home.join(".jihwi/trash"));
                     view.load_flows(home.join(".jihwi"), Some(jihwi_core::hook::PORT), cx);
                     match hosted {
                         Ok(()) => view.load_sessions(cx),

@@ -722,6 +722,7 @@ impl Jihwi {
                 Purpose::Instruct => Some(("채팅", theme.message)),
                 Purpose::Bot => Some(("전체에 묻기", theme.message)),
                 Purpose::Flows => Some(("워크플로우 수정", theme.find)),
+                Purpose::Processes if self.builds_open() => Some(("폴더 찾기", theme.muted)),
                 Purpose::Processes => Some(("프로세스 찾기", theme.muted)),
                 Purpose::Connect => Some(("연결 대상 찾기", theme.message)),
                 Purpose::EditStep => Some(("단계 수정", theme.accent)),

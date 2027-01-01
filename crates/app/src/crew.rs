@@ -32,6 +32,7 @@ use jihwi_core::{
 use crate::{
     after::Care,
     alert::Alert,
+    builds::{days_name, turn_days},
     command::{Bot as AskAll, Crew as OpenCrew, Dismiss, Open},
     crew_map::is_group,
     desk::Leaf,
@@ -106,6 +107,7 @@ enum Row {
     Group,
     Handle,
     Auto,
+    Tidy,
     Duty,
     Folder,
     When,
@@ -116,7 +118,7 @@ enum Row {
     Remove,
 }
 
-const ROWS: [Row; 17] = [
+const ROWS: [Row; 18] = [
     Row::Name,
     Row::Avatar,
     Row::Soul,
@@ -126,6 +128,7 @@ const ROWS: [Row; 17] = [
     Row::Group,
     Row::Handle,
     Row::Auto,
+    Row::Tidy,
     Row::Duty,
     Row::Folder,
     Row::When,
@@ -159,6 +162,7 @@ impl Row {
             Self::Name => "누구인지",
             Self::Role => "하는 일",
             Self::Group => "세션 돌보기",
+            Self::Tidy => "컴퓨터 돌보기",
             Self::Duty => "정해 둔 일",
             Self::Model => "직접 일할 때",
             _ => return None,
@@ -1213,6 +1217,12 @@ impl Jihwi {
                 group.auto = !group.auto;
                 self.keep(settings, cx);
             }
+            Row::Tidy => {
+                let mut settings = self.works.settings.clone();
+                let group = settings.groups.entry(bot.id).or_default();
+                group.tidy = turn_days(group.tidy, by);
+                self.keep(settings, cx);
+            }
             Row::On => {
                 let missing = match &bot {
                     _ if bot.on => None,
@@ -1464,7 +1474,7 @@ impl Jihwi {
                 };
                 self.open_menu(at, page, cx);
             }
-            Row::Auto | Row::On | Row::Model | Row::Effort | Row::Grant => {
+            Row::Auto | Row::Tidy | Row::On | Row::Model | Row::Effort | Row::Grant => {
                 self.turn_row(row, 1, cx)
             }
             Row::Remove => self.ask_remove_bot(window, cx),
@@ -1851,6 +1861,24 @@ impl Jihwi {
                     },
                     String::new(),
                 ),
+                Row::Tidy => (
+                    "안 쓰는 빌드 결과 지우기",
+                    match (group.tidy, group.auto) {
+                        (0, _) => "맡기면 오래 안 쓴 Cargo 빌드 폴더를 6시간마다 찾습니다.".to_owned(),
+                        (_, auto) => format!(
+                            "{}를 6시간마다 찾아 {}. 빌드하거나 세션이 일하는 프로젝트는 건드리지 않습니다.",
+                            match group.folders.is_empty() {
+                                true => "세션과 작업이 있던 곳의 Cargo 빌드 폴더",
+                                false => "맡은 폴더 안의 Cargo 빌드 폴더",
+                            },
+                            match auto {
+                                true => "묻지 않고 지웁니다",
+                                false => "승인 화면에서 묻습니다",
+                            }
+                        ),
+                    },
+                    days_name(group.tidy),
+                ),
                 Row::Model => (
                     "모델",
                     "자동이면 할 일과 남은 사용량을 보고 고릅니다.".into(),
@@ -1920,7 +1948,7 @@ impl Jihwi {
                     "지우기".into(),
                 ),
             };
-            let turns = matches!(row, Row::Model | Row::Effort | Row::Grant);
+            let turns = matches!(row, Row::Tidy | Row::Model | Row::Effort | Row::Grant);
             let step = |sign: &'static str, label: &'static str, by: isize| {
                 div()
                     .id((sign, i))
