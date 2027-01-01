@@ -236,9 +236,9 @@ impl Jihwi {
                 "완료 기준 확인 중".into()
             }
             Status::Running if errand.attempts > 1 => {
-                format!("하는 중, {}번째 시도", errand.attempts)
+                format!("작업 중, {}번째 시도", errand.attempts)
             }
-            Status::Running => "하는 중".into(),
+            Status::Running => "작업 중".into(),
             Status::Done => "끝냄".into(),
             Status::Person if self.errands.judging.contains_key(&errand.id) => {
                 "다시 확인 중".into()

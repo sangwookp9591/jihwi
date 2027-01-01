@@ -139,11 +139,45 @@ impl Request {
     }
 }
 
+/// 승인 화면의 긴급도 분류 탭
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum InboxTab {
+    #[default]
+    All,
+    Urgent,
+    Merge,
+    Bots,
+}
+
+impl InboxTab {
+    pub const ALL: [Self; 4] = [Self::All, Self::Urgent, Self::Merge, Self::Bots];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "전체",
+            Self::Urgent => "긴급",
+            Self::Merge => "합치기 · PR",
+            Self::Bots => "봇 · 제안",
+        }
+    }
+}
+
+impl Wait {
+    pub(crate) fn bucket(&self) -> InboxTab {
+        match self {
+            Self::Ask(..) | Self::Step(..) | Self::Undo(_) => InboxTab::Urgent,
+            Self::Merge(_) | Self::Land(_) | Self::Later(_) => InboxTab::Merge,
+            Self::Care(_) | Self::Errand(_) | Self::Memory(..) | Self::Offer(_) => InboxTab::Bots,
+        }
+    }
+}
+
 /// 승인 화면에서 보고 있는 자리
 #[derive(Default)]
 pub(crate) struct Approvals {
     /// 고른 요청. 사라지면 같은 자리의 다음 것을 고른다.
     pub picked: Option<Wait>,
+    pub tab: InboxTab,
     at: usize,
     act: Option<usize>,
     /// 지금 목록과 그것이 보이기 시작한 때
@@ -428,9 +462,7 @@ impl Jihwi {
                 made.title = one_line(errand.title());
                 made.detail = note;
                 let owner = errand.owner.as_deref().and_then(|a| self.node(a));
-                let mut acts = errand_acts(owner.is_some());
-                // 단추는 오른쪽 끝이 받아들이는 것이므로 그만두는 것을 앞에 둔다.
-                acts.rotate_right(1);
+                let acts = errand_acts(owner.is_some());
                 made.acts = acts
                     .into_iter()
                     .map(|(name, act)| {
@@ -648,9 +680,36 @@ impl Jihwi {
         cx.notify();
     }
 
-    fn requests(&self) -> Vec<Request> {
+    fn all_requests(&self) -> Vec<Request> {
         let waits = self.lined().into_iter();
         waits.filter_map(|w| self.request(w)).collect()
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        let tab = self.approvals.tab;
+        self.all_requests()
+            .into_iter()
+            .filter(|r| tab == InboxTab::All || r.wait.bucket() == tab)
+            .collect()
+    }
+
+    pub(crate) fn set_inbox_tab(
+        &mut self,
+        tab: InboxTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.approvals.tab == tab {
+            return;
+        }
+        self.approvals.tab = tab;
+        self.approvals.at = 0;
+        self.approvals.act = None;
+        self.approvals.shown = None;
+        let next = self.requests();
+        self.approvals.picked = next.first().map(|r| r.wait.clone());
+        self.clear_input(window, cx);
+        cx.notify();
     }
 
     fn place_in(&self, list: &[Request]) -> usize {
@@ -753,15 +812,17 @@ impl Jihwi {
         crate::crew::follow(&self.approvals.scroll, &self.approvals.rows, at);
     }
 
-    /// 목록이 바뀐 때를 적는다. 화면을 그릴 때마다 부른다.
-    pub(crate) fn note_requests(&mut self, now: Instant) {
+    /// 목록이 바뀐 때를 적는다. 화면을 그릴 때마다 부르며, 새로 잠금 시각을 적었으면 true다.
+    pub(crate) fn note_requests(&mut self, now: Instant) -> bool {
         if !self.in_inbox() {
-            return;
+            return false;
         }
         let waits = self.lined();
         if self.approvals.shown.as_ref().map(|(list, _)| list) != Some(&waits) {
             self.approvals.shown = Some((waits, now));
+            return true;
         }
+        false
     }
 
     fn requests_read(&self, cx: &Context<Self>) -> bool {
@@ -1020,10 +1081,11 @@ impl Jihwi {
             return None;
         }
         let muted = color(theme.muted);
+        let all = self.all_requests();
         let list = self.requests();
         let picked = self.place_in(&list);
         let count = self.waits().len();
-        let later = list.len() > count;
+        let later = all.len() > count;
         let about = match count {
             0 if later => {
                 "답할 것은 없습니다. 아래 작업은 차례가 되면 저절로 시작합니다.".to_owned()
@@ -1031,13 +1093,70 @@ impl Jihwi {
             0 => "지금은 없습니다. 세션이나 봇이 물으면 여기에 모입니다.".to_owned(),
             _ => format!("{count}개가 답을 기다립니다. 여기서 바로 답할 수 있습니다."),
         };
+        let tabs = (!all.is_empty()).then(|| {
+            let buttons = InboxTab::ALL.into_iter().map(|tab| {
+                let n = match tab {
+                    InboxTab::All => all.len(),
+                    _ => all.iter().filter(|r| r.wait.bucket() == tab).count(),
+                };
+                let active = self.approvals.tab == tab;
+                let urgent_badge = tab == InboxTab::Urgent && n > 0;
+                div()
+                    .id(SharedString::from(format!("inbox-tab-{}", tab.label())))
+                    .debug_selector(move || format!("inbox-tab-{}", tab.label()))
+                    .role(Role::Tab)
+                    .aria_label(SharedString::from(format!("{} {n}개", tab.label())))
+                    .aria_selected(active)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(color(if active { theme.line } else { theme.border }))
+                    .when(active, |el| {
+                        el.bg(color(theme.selection))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(theme.text))
+                    })
+                    .when(!active, |el| el.text_color(muted))
+                    .cursor_pointer()
+                    .hover(|el| el.bg(color(theme.selection)).text_color(color(theme.text)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_inbox_tab(tab, window, cx);
+                    }))
+                    .child(tab.label())
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .rounded_full()
+                            .text_size(px(11.5))
+                            .when(urgent_badge, |el| {
+                                el.bg(color(theme.attention))
+                                    .text_color(color(theme.panel))
+                                    .font_weight(FontWeight::MEDIUM)
+                            })
+                            .when(!urgent_badge, |el| el.text_color(muted))
+                            .child(n.to_string()),
+                    )
+            });
+            div()
+                .mt(px(14.0))
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .children(buttons)
+        });
         let field = list
             .get(picked)
             .is_some_and(|r| r.risk.is_some() || !r.questions.is_empty());
+        let locked = !self.requests_read(cx);
         let rows: Vec<_> = list
             .iter()
             .enumerate()
-            .map(|(at, r)| self.render_request(at, r, at == picked, theme, cx))
+            .map(|(at, r)| self.render_request(at, r, at == picked, locked, theme, cx))
             .collect();
         let away = self.away();
         Some(
@@ -1077,7 +1196,8 @@ impl Jihwi {
                                 .child("승인"),
                         )
                         .child(div().mt(px(2.0)).text_color(muted).child(about))
-                        .when(list.is_empty(), |el| {
+                        .children(tabs)
+                        .when(all.is_empty(), |el| {
                             let what = [
                                 "세션이 명령을 실행하거나 파일을 고쳐도 되는지 물을 때",
                                 "세션이 어느 쪽으로 할지 골라 달라고 할 때",
@@ -1100,13 +1220,47 @@ impl Jihwi {
                                     .children(lines.map(|t| div().child(format!("· {t}")))),
                             )
                         })
+                        .when(!all.is_empty() && list.is_empty(), |el| {
+                            el.child(
+                                card(theme)
+                                    .mt(px(16.0))
+                                    .px(px(18.0))
+                                    .py(px(14.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_color(muted)
+                                    .child(format!(
+                                        "{} 항목이 없습니다.",
+                                        self.approvals.tab.label()
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("inbox-tab-reset")
+                                            .role(Role::Button)
+                                            .aria_label("전체 보기")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(7.0))
+                                            .border_1()
+                                            .border_color(color(theme.border))
+                                            .text_color(color(theme.text))
+                                            .cursor_pointer()
+                                            .hover(|el| el.bg(color(theme.selection)))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_inbox_tab(InboxTab::All, window, cx);
+                                            }))
+                                            .child("전체 보기"),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .id("inbox-rows")
                                 .role(Role::List)
                                 .aria_label("승인을 기다리는 것")
                                 .track_scroll(&self.approvals.rows)
-                                .mt(px(16.0))
+                                .mt(px(14.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.0))
@@ -1124,6 +1278,7 @@ impl Jihwi {
         at: usize,
         request: &Request,
         on: bool,
+        locked: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1138,17 +1293,28 @@ impl Jihwi {
             .risk
             .as_ref()
             .is_none_or(|word| on && self.query.trim().eq_ignore_ascii_case(word));
+        let kind_ink = match &request.wait {
+            Wait::Undo(_) => theme.danger,
+            Wait::Ask(..) if request.risk.is_some() || request.leak.is_some() => theme.danger,
+            Wait::Step(..) if request.kind == "단계 실패" => theme.danger,
+            Wait::Ask(..) | Wait::Step(..) => theme.attention,
+            Wait::Merge(_) | Wait::Land(_) => theme.message,
+            Wait::Care(_) | Wait::Errand(_) => theme.attention,
+            Wait::Memory(..) | Wait::Offer(_) | Wait::Later(_) => theme.muted,
+        };
         let acts = request.acts.iter().enumerate().map(|(j, (name, act))| {
             let (name, wait) = (*name, request.wait.clone());
             let look = match main == Some(j) {
                 true => Look::Main,
                 false => Look::Plain,
             };
-            let dim = match act {
-                Do::Allow => !ready,
-                Do::Reply => !(on && self.choice_ready(&request.questions)),
-                _ => false,
-            };
+            let cooling = locked && *act != Do::See;
+            let dim = cooling
+                || match act {
+                    Do::Allow => !ready,
+                    Do::Reply => !(on && self.choice_ready(&request.questions)),
+                    _ => false,
+                };
             let (back, ink) = look.inks(theme);
             div()
                 .id(SharedString::from(format!("ask-{at}-{j}")))
@@ -1170,11 +1336,13 @@ impl Jihwi {
                 .bg(color(back))
                 .text_color(color(ink))
                 .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
+                .when(!cooling, |el| el.cursor_pointer())
                 .opacity(if dim { 0.45 } else { 1.0 })
-                .hover(|el| match look {
-                    Look::Plain => el.bg(color(theme.selection)),
-                    _ => el.opacity(0.88),
+                .when(!cooling, |el| {
+                    el.hover(|el| match look {
+                        Look::Plain => el.bg(color(theme.selection)),
+                        _ => el.opacity(0.88),
+                    })
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -1183,6 +1351,76 @@ impl Jihwi {
                 .child(name)
         });
         let acts: Vec<_> = acts.collect();
+        let land_diff = match &request.wait {
+            Wait::Land(folder) => self
+                .land_at(folder)
+                .and_then(|land| land.diff.as_ref().map(|d| (folder.clone(), d))),
+            _ => None,
+        };
+        let land_diff_view = land_diff.map(|(folder, bundle)| {
+            let expanded = self.diff.expanded_lands.contains(&folder);
+            let summary = bundle.summary_line();
+            let toggle_folder = folder.clone();
+            let toggle = div()
+                .id(("ask-diff-toggle", at))
+                .debug_selector(move || format!("ask-{at}-diff"))
+                .role(Role::Button)
+                .aria_label(SharedString::from(if expanded {
+                    "코드 변경 접기"
+                } else {
+                    "코드 변경 보기"
+                }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(color(theme.border))
+                .bg(color(theme.background))
+                .cursor_pointer()
+                .hover(|el| el.bg(color(theme.selection)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_land_diff(toggle_folder.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .child(icon(Icon::Branch, 13.0, theme.message))
+                        .child(if expanded {
+                            "변경 접기 ▴"
+                        } else {
+                            "변경 보기 ▾"
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(11.5))
+                        .text_color(muted)
+                        .child(summary),
+                );
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(toggle)
+                .when(expanded, |el| {
+                    el.child(crate::diff::render_bundle(
+                        &format!("inbox-diff-{at}"),
+                        bundle,
+                        &self.diff.collapsed,
+                        240.0,
+                        theme,
+                        cx,
+                    ))
+                })
+        });
         card(theme)
             .id(("ask", at))
             .debug_selector(move || format!("ask-{at}"))
@@ -1199,6 +1437,9 @@ impl Jihwi {
             .flex_col()
             .gap(px(8.0))
             .when(on, |el| el.border_color(color(theme.line)))
+            .when(kind_ink == theme.danger, |el| {
+                el.border_color(color(theme.danger))
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.pick_request(at, window, cx)))
             .child(
                 div()
@@ -1225,10 +1466,12 @@ impl Jihwi {
                     .child(
                         div()
                             .flex_none()
-                            .text_color(color(match request.wait {
-                                Wait::Later(_) => theme.muted,
-                                _ => theme.attention,
-                            }))
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded(px(5.0))
+                            .bg(color(kind_ink).opacity(0.12))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(kind_ink))
                             .child(request.kind),
                     ),
             )
@@ -1260,6 +1503,7 @@ impl Jihwi {
                         .child(request.detail.trim().to_owned()),
                 )
             })
+            .children(land_diff_view)
             .when_some(request.leak.clone(), |el, leak| {
                 let ink = color(theme.danger);
                 let note = div().text_size(px(13.0)).text_color(ink).child(leak);
@@ -1275,8 +1519,18 @@ impl Jihwi {
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .justify_end()
                     .gap(px(8.0))
+                    .when(locked && on, |el| {
+                        el.child(
+                            div()
+                                .mr_auto()
+                                .text_size(px(11.5))
+                                .text_color(muted)
+                                .child("오클릭 방지를 위해 잠시 잠금…"),
+                        )
+                    })
                     .children(acts),
             )
             .into_any_element()
@@ -1333,16 +1587,17 @@ pub(crate) enum ErrandAct {
     Settle(Status),
 }
 
-/// 봇이 끝내지 못한 일에 할 수 있는 것. 승인 화면과 봇의 일 목록이 같은 말을 쓴다.
+/// 봇이 끝내지 못한 일에 할 수 있는 것. 승인 화면과 봇의 일 목록이 같은 순서와 말을 쓴다.
+/// 파괴적/중단 동작은 왼쪽, 받아들이는 동작은 오른쪽 끝에 둔다.
 pub(crate) fn errand_acts(open: bool) -> Vec<(&'static str, ErrandAct)> {
-    let see = open.then_some(("세션 보기", ErrandAct::See));
-    see.into_iter()
-        .chain([
-            ("결과만 다시 확인", ErrandAct::Recheck),
-            ("처음부터 다시 시키기", ErrandAct::Settle(Status::Ready)),
-            ("완료로 하기", ErrandAct::Settle(Status::Done)),
-            // `⌘⌫`는 마지막 것을 누른다.
-            ("그만두기", ErrandAct::Settle(Status::Dropped)),
-        ])
-        .collect()
+    let mut acts = vec![("그만두기", ErrandAct::Settle(Status::Dropped))];
+    if open {
+        acts.push(("세션 보기", ErrandAct::See));
+    }
+    acts.extend([
+        ("결과만 다시 확인", ErrandAct::Recheck),
+        ("처음부터 다시 시키기", ErrandAct::Settle(Status::Ready)),
+        ("완료로 하기", ErrandAct::Settle(Status::Done)),
+    ]);
+    acts
 }

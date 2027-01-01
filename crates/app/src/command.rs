@@ -69,6 +69,9 @@ commands! {
     MoveDown "down" "아래로" Jihwi::has_nodes;
     MoveLeft "left" "띄운 쪽으로" Jihwi::can_move_sideways;
     MoveRight "right" "띄운 세션으로" Jihwi::can_move_sideways;
+    ZoomIn "cmd-=" "지도 확대" Jihwi::can_zoom_graph;
+    ZoomOut "cmd--" "지도 축소" Jihwi::can_zoom_graph;
+    ZoomReset "cmd-0" "지도 원래 크기" Jihwi::can_zoom_graph;
     OpenSettings "cmd-," "설정" Jihwi::browsing;
     ShowCommands "cmd-k" "모든 명령" Jihwi::can_show_commands;
     Quit "cmd-q" "Jihwi 끝내기" |_| true;

@@ -1046,6 +1046,7 @@ impl Jihwi {
             at,
             ..Crew::default()
         };
+        self.reset_desk_act();
         self.clear_input(window, cx);
         cx.notify();
     }

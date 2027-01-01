@@ -7,6 +7,7 @@ use gpui::{
     anchored, deferred, div, prelude::*, px,
 };
 use jihwi_core::{
+    external::ExternalApp,
     metrics::{format_bytes, format_cpu, format_since},
     plan::Pattern,
     qa::{self, Tool},
@@ -51,6 +52,7 @@ pub(crate) enum Page {
     Give,
     Split,
     Snooze,
+    External,
 }
 
 impl Page {
@@ -74,6 +76,7 @@ impl Page {
             Page::Give => "끝나면 결과 넘기기",
             Page::Split => "여러 에이전트에 나누기",
             Page::Snooze => "나중에 보기",
+            Page::External => "바깥에서 열기",
         }
     }
 }
@@ -112,6 +115,8 @@ enum Do {
     Give(usize),
     Split(Option<Pattern>),
     Snooze(usize),
+    ViewDiff,
+    OpenExternal(ExternalApp),
     Command(&'static str),
 }
 
@@ -317,6 +322,12 @@ impl Jihwi {
                 .enumerate()
                 .map(|(i, (name, at))| Item::new(name, Do::Snooze(i)).value(at))
                 .collect(),
+            Page::External => self
+                .external_apps
+                .iter()
+                .copied()
+                .map(|app| Item::new(app.label(), Do::OpenExternal(app)))
+                .collect(),
         }
     }
 
@@ -408,6 +419,20 @@ impl Jihwi {
                 .only_if(!own || self.works.list.len() > 1, "다른 세션이 없음"),
         );
         list.push(Item::new("여러 에이전트에 나누기", Do::Page(Page::Split)).head(""));
+        if let Some(cwd) = node.and_then(|n| n.cwd.as_deref()) {
+            let in_git = self.in_git_folder(Some(cwd));
+            list.push(
+                Item::new("변경 보기", Do::ViewDiff)
+                    .only_if(in_git, "git 저장소가 아님")
+                    .head("코드와 폴더"),
+            );
+            let first_app = self
+                .external_apps
+                .first()
+                .map(|a| a.label())
+                .unwrap_or("Finder");
+            list.push(Item::new("바깥에서 열기", Do::Page(Page::External)).value(first_app));
+        }
         if self.can_snooze() {
             list.push(Item::new("나중에 보기", Do::Page(Page::Snooze)));
         }
@@ -839,6 +864,12 @@ impl Jihwi {
                     self.snooze(address, at, cx);
                 }
             }
+            Do::ViewDiff => self.open_session_diff(cx),
+            Do::OpenExternal(app) => {
+                if let Some(cwd) = self.selected_node().and_then(|n| n.cwd.clone()) {
+                    self.open_external(app, cwd.into(), cx);
+                }
+            }
             Do::Command(key) => {
                 if let Some(command) = COMMANDS.iter().find(|c| c.key == key) {
                     window.dispatch_action((command.action)(), cx);
@@ -1136,7 +1167,9 @@ impl Jihwi {
             .cursor_pointer()
             .hover(|el| el.bg(color(theme.selection)))
             .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                this.open_menu(event.position(), Page::Root, cx);
+                // 버튼 자체를 덮지 않게 버튼 바로 아래에 띄운다.
+                let at = gpui::point(event.position().x, event.position().y + px(18.0));
+                this.open_menu(at, Page::Root, cx);
             }))
             .child(icon(Icon::Settings, 14.0, theme.muted))
             .child("세션 설정")

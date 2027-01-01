@@ -13,7 +13,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::leak;
+use crate::{
+    diff::{self, DiffBundle},
+    leak,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repo {
@@ -389,6 +392,12 @@ pub fn changes(cwd: &Path, base: Option<&str>) -> Result<String> {
     })
 }
 
+/// 폴더의 현재 변경을 파일·줄 단위 diff로 읽는다.
+pub fn cwd_diff(cwd: &Path, base: Option<&str>) -> Result<DiffBundle> {
+    let raw = changes(cwd, base)?;
+    Ok(diff::parse_unified_diff(&raw))
+}
+
 /// 지금 폴더의 파일을 모두 담은 임시 인덱스로 git을 부른다. 진짜 인덱스와 파일은 그대로다.
 fn with_all_staged<T>(
     top: &Path,
@@ -739,6 +748,12 @@ impl Home {
         self.repo().summary(&[commit])
     }
 
+    /// 합칠 코드의 파일·줄 단위 diff
+    pub fn diff_bundle(&self, folder: &Path, title: &str) -> Result<DiffBundle> {
+        let commit = snapshot(folder, title)?;
+        self.repo().diff_bundle(&[commit])
+    }
+
     /// 세션을 끝낸 worktree에 합치지도 올리지도 않은 작업이 있으면 바뀌는 양
     pub fn left(&self, folder: &Path, title: &str) -> Result<Option<String>> {
         let commit = snapshot(folder, title)?;
@@ -1076,6 +1091,22 @@ impl Repo {
         } else {
             Ok(Some(joined))
         }
+    }
+
+    /// 합치면 바뀌는 코드의 파일·줄 단위 diff
+    pub fn diff_bundle(&self, commits: &[String]) -> Result<DiffBundle> {
+        let mut raw = String::new();
+        for commit in commits {
+            let range = format!("HEAD...{commit}");
+            let part = ask(&self.top, &[&DIFF[..], &[&range]].concat())?;
+            if !part.is_empty() {
+                if !raw.is_empty() {
+                    raw.push('\n');
+                }
+                raw.push_str(&part);
+            }
+        }
+        Ok(diff::parse_unified_diff(&raw))
     }
 
     /// 사용자의 폴더에 합친다. `folder`에서 먼저 합쳐 보고, 충돌하면 사용자의 폴더는 건드리지 않는다.

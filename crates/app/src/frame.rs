@@ -702,8 +702,9 @@ impl Jihwi {
 
     /// 입력줄과 지금 쓸 수 있는 키를 담은 카드
     pub(crate) fn render_card(&self, theme: Theme, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let purpose = self.purpose();
         // 찾거나 고르는 화면에서는 적은 글이 있을 때만 보낼 것이 있다.
-        let sends = match self.purpose() {
+        let sends = match purpose {
             _ if self.field_lifted() => false,
             Purpose::Compose | Purpose::Instruct | Purpose::Bot => true,
             Purpose::Find | Purpose::EditStep | Purpose::EditCheck | Purpose::Flows => {
@@ -711,6 +712,20 @@ impl Jihwi {
             }
             _ => false,
         };
+        let mode_badge = (!self.field_lifted())
+            .then(|| match purpose {
+                Purpose::Find if self.is_new_work() => Some(("새 작업", theme.accent)),
+                Purpose::Find => Some(("찾기 · 새 작업", theme.muted)),
+                Purpose::Instruct => Some(("채팅", theme.message)),
+                Purpose::Bot => Some(("전체에 묻기", theme.message)),
+                Purpose::Flows => Some(("워크플로우 수정", theme.find)),
+                Purpose::Processes => Some(("프로세스 찾기", theme.muted)),
+                Purpose::Connect => Some(("연결 대상 찾기", theme.message)),
+                Purpose::EditStep => Some(("단계 수정", theme.accent)),
+                Purpose::EditCheck => Some(("완료 명령", theme.accent)),
+                _ => None,
+            })
+            .flatten();
         card(theme)
             .w_full()
             .px(px(14.0))
@@ -721,19 +736,45 @@ impl Jihwi {
             .gap(px(8.0))
             .child(
                 div()
-                    .text_size(px(16.0))
-                    .line_height(px(24.0))
-                    // 명령 창이나 확인창이 떠 있으면 입력줄은 그 안에 있다.
-                    .map(|el| match self.field_lifted() {
-                        true => el
-                            .h(px(24.0))
-                            .text_color(color(theme.muted))
-                            .when(self.field_in_ask(), |el| {
-                                el.child("위에서 허용하거나 거부하세요")
-                            })
-                            .when(self.field_in_flow(), |el| el.child(self.flow_field_note())),
-                        false => el.child(self.input.clone()),
-                    }),
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .when_some(mode_badge, |el, (label, ink)| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .mt(px(2.0))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(color(ink).opacity(0.14))
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(ink))
+                                .child(label),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(16.0))
+                            .line_height(px(24.0))
+                            // 명령 창이나 확인창이 떠 있으면 입력줄은 그 안에 있다.
+                            .map(|el| match self.field_lifted() {
+                                true => el
+                                    .h(px(24.0))
+                                    .text_color(color(theme.muted))
+                                    .when(self.field_in_ask(), |el| {
+                                        el.child("위에서 허용하거나 거부하세요")
+                                    })
+                                    .when(self.field_in_flow(), |el| {
+                                        el.child(self.flow_field_note())
+                                    }),
+                                false => el.child(self.input.clone()),
+                            }),
+                    ),
             )
             .child(
                 div()

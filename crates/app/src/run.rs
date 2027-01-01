@@ -1386,7 +1386,7 @@ impl Jihwi {
         let clash = run.clash.clone().filter(|_| end == End::Merge);
         cx.spawn(async move |this, cx| {
             let found = repo.clone();
-            let (changes, diff_stat, same, slug) = cx
+            let (changes, diff_stat, diff, same, slug) = cx
                 .background_spawn(async move {
                     // 그사이 사용자가 커밋했으면 충돌이 없어졌을 수 있어 먼저 다시 합쳐 본다.
                     let now = found.as_ref().and_then(|r| r.head().ok());
@@ -1398,10 +1398,18 @@ impl Jihwi {
                     } else {
                         None
                     };
+                    let diff = if matches!(end, End::Merge | End::Pull) {
+                        found
+                            .as_ref()
+                            .and_then(|r| r.diff_bundle(&results).ok())
+                            .filter(|b| !b.is_empty())
+                    } else {
+                        None
+                    };
                     let slug = found.as_ref().filter(|_| end == End::Pull);
                     let slug = slug.map(|r| github::repo_of(&r.top));
                     let sum = found.map(|r| r.summary(&results)).transpose();
-                    (sum, stat, same, slug)
+                    (sum, stat, diff, same, slug)
                 })
                 .await;
             let end = if same { End::Resolve } else { end };
@@ -1419,7 +1427,7 @@ impl Jihwi {
                         }
                     };
                     let changes = changes.map(Option::flatten);
-                    let confirm = this.confirm_run(end, repo, changes, diff_stat, slug);
+                    let confirm = this.confirm_run(end, repo, changes, diff_stat, diff, slug);
                     this.works.mode = Mode::Confirm(confirm);
                     cx.notify();
                 }
@@ -1435,6 +1443,7 @@ impl Jihwi {
         repo: Option<Repo>,
         changes: Result<Option<String>>,
         diff_stat: Option<String>,
+        diff: Option<jihwi_core::diff::DiffBundle>,
         slug: Option<String>,
     ) -> Confirm {
         let mut detail = Vec::new();
@@ -1556,6 +1565,7 @@ impl Jihwi {
             end: run.map(|r| (r.id.clone(), end)),
             go: repo.is_none().then_some("끝맺기"),
             note,
+            diff,
             ..Confirm::default()
         }
     }

@@ -437,11 +437,11 @@ pub(crate) fn render(
                     )
                     .child(
                         div()
-                            .p(px(8.0))
+                            .p(px(10.0))
                             .font_family(MONO)
                             .text_size(px(12.0))
                             .line_height(px(18.0))
-                            .child(code.clone()),
+                            .child(highlight_code(lang, code, theme)),
                     )
                     .into_any_element()
             }
@@ -450,6 +450,429 @@ pub(crate) fn render(
         before = Some(block);
     }
     div().min_w_0().flex().flex_col().children(made)
+}
+
+/// 코드 블록의 언어에 맞춰 최소한의 문법 강조를 입힌다.
+/// 색은 모두 대비 4.5:1 이상으로 검증된 `Theme` 토큰만 쓴다.
+fn highlight_code(lang: &str, code: &str, theme: Theme) -> StyledText {
+    let marks = code_highlights(lang, code, theme);
+    StyledText::new(code.to_owned()).with_highlights(marks)
+}
+
+fn code_highlights(lang: &str, code: &str, theme: Theme) -> Vec<(Range<usize>, HighlightStyle)> {
+    let lang = lang.trim().to_ascii_lowercase();
+    let kw_style = HighlightStyle {
+        color: Some(color(theme.find)),
+        font_weight: Some(FontWeight::MEDIUM),
+        ..HighlightStyle::default()
+    };
+    let type_style = HighlightStyle {
+        color: Some(color(theme.command)),
+        ..HighlightStyle::default()
+    };
+    let str_style = HighlightStyle {
+        color: Some(color(theme.active)),
+        ..HighlightStyle::default()
+    };
+    let num_style = HighlightStyle {
+        color: Some(color(theme.attention)),
+        ..HighlightStyle::default()
+    };
+    let comment_style = HighlightStyle {
+        color: Some(color(theme.muted)),
+        font_style: Some(FontStyle::Italic),
+        ..HighlightStyle::default()
+    };
+
+    if matches!(lang.as_str(), "diff" | "patch") {
+        let mut marks = Vec::new();
+        let mut offset = 0;
+        for segment in code.split_inclusive('\n') {
+            let trimmed = segment.trim_end_matches(['\r', '\n']);
+            let end = offset + trimmed.len();
+            if end > offset {
+                let style = if trimmed.starts_with("@@") {
+                    Some(HighlightStyle {
+                        color: Some(color(theme.message)),
+                        ..HighlightStyle::default()
+                    })
+                } else if trimmed.starts_with('+') && !trimmed.starts_with("+++") {
+                    Some(HighlightStyle {
+                        color: Some(color(theme.active)),
+                        ..HighlightStyle::default()
+                    })
+                } else if trimmed.starts_with('-') && !trimmed.starts_with("---") {
+                    Some(HighlightStyle {
+                        color: Some(color(theme.danger)),
+                        ..HighlightStyle::default()
+                    })
+                } else {
+                    None
+                };
+                if let Some(style) = style {
+                    marks.push((offset..end, style));
+                }
+            }
+            offset += segment.len();
+        }
+        return marks;
+    }
+
+    let is_sql = lang == "sql";
+    let hash_comment = matches!(
+        lang.as_str(),
+        "py" | "python" | "sh" | "bash" | "zsh" | "shell" | "toml" | "yaml" | "yml" | "ruby" | "rb"
+    );
+    let slash_comment = !is_sql && !hash_comment;
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut marks = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+        // 줄 주석: `//`, `--` (SQL), `#` (py/sh/toml/yaml)
+        if (slash_comment && b == b'/' && i + 1 < len && bytes[i + 1] == b'/')
+            || (is_sql && b == b'-' && i + 1 < len && bytes[i + 1] == b'-')
+            || (hash_comment && b == b'#')
+        {
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            marks.push((start..i, comment_style));
+            continue;
+        }
+        // 블록 주석: `/* ... */`
+        if slash_comment && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            marks.push((start..i, comment_style));
+            continue;
+        }
+        // 문자열 리터럴 (`"`, `'`, `` ` ``). Rust 라이프타임 `'a`는 문자열로 잡지 않는다.
+        if b == b'"' || b == b'`' || (b == b'\'' && !is_rust_lifetime(&lang, bytes, i)) {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' && quote != b'`' {
+                    break;
+                }
+                i += 1;
+            }
+            marks.push((start..i, str_style));
+            continue;
+        }
+        // 숫자 리터럴
+        if b.is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            marks.push((start..i, num_style));
+            continue;
+        }
+        // 식별자 · 키워드 · 타입
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &code[start..i];
+            if is_keyword(&lang, word) {
+                marks.push((start..i, kw_style));
+            } else if is_type_token(&lang, word) {
+                marks.push((start..i, type_style));
+            } else if i < len && bytes[i] == b'!' && matches!(lang.as_str(), "rs" | "rust") {
+                i += 1;
+                marks.push((start..i, type_style));
+            }
+            continue;
+        }
+        // UTF-8 문자 경계를 안전하게 넘긴다.
+        let ch_len = code[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    marks
+}
+
+fn is_rust_lifetime(lang: &str, bytes: &[u8], i: usize) -> bool {
+    if !matches!(lang, "rs" | "rust" | "") {
+        return false;
+    }
+    if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_alphabetic() {
+        return false;
+    }
+    // `'x'` 문자 리터럴이면 라이프타임이 아니다.
+    bytes.get(i + 2) != Some(&b'\'')
+}
+
+fn is_keyword(lang: &str, word: &str) -> bool {
+    match lang {
+        "sql" => matches!(
+            word.to_ascii_uppercase().as_str(),
+            "SELECT"
+                | "FROM"
+                | "WHERE"
+                | "CREATE"
+                | "TABLE"
+                | "PRIMARY"
+                | "KEY"
+                | "FOREIGN"
+                | "REFERENCES"
+                | "NOT"
+                | "NULL"
+                | "DEFAULT"
+                | "UNIQUE"
+                | "INDEX"
+                | "INSERT"
+                | "INTO"
+                | "VALUES"
+                | "UPDATE"
+                | "SET"
+                | "DELETE"
+                | "DROP"
+                | "ALTER"
+                | "ADD"
+                | "JOIN"
+                | "LEFT"
+                | "RIGHT"
+                | "INNER"
+                | "ON"
+                | "AND"
+                | "OR"
+                | "AS"
+                | "ORDER"
+                | "GROUP"
+                | "BY"
+                | "LIMIT"
+                | "IF"
+                | "EXISTS"
+        ),
+        "rs" | "rust" => matches!(
+            word,
+            "fn" | "let"
+                | "mut"
+                | "pub"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "for"
+                | "in"
+                | "while"
+                | "loop"
+                | "if"
+                | "else"
+                | "match"
+                | "return"
+                | "use"
+                | "mod"
+                | "crate"
+                | "self"
+                | "Self"
+                | "super"
+                | "async"
+                | "await"
+                | "move"
+                | "const"
+                | "static"
+                | "type"
+                | "where"
+                | "ref"
+                | "true"
+                | "false"
+                | "break"
+                | "continue"
+        ),
+        "ts" | "tsx" | "js" | "jsx" | "typescript" | "javascript" => matches!(
+            word,
+            "function"
+                | "const"
+                | "let"
+                | "var"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "switch"
+                | "case"
+                | "break"
+                | "continue"
+                | "import"
+                | "export"
+                | "from"
+                | "default"
+                | "async"
+                | "await"
+                | "type"
+                | "interface"
+                | "class"
+                | "extends"
+                | "implements"
+                | "new"
+                | "try"
+                | "catch"
+                | "finally"
+                | "throw"
+                | "true"
+                | "false"
+                | "null"
+                | "undefined"
+        ),
+        "py" | "python" => matches!(
+            word,
+            "def"
+                | "class"
+                | "return"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "in"
+                | "while"
+                | "import"
+                | "from"
+                | "as"
+                | "with"
+                | "try"
+                | "except"
+                | "finally"
+                | "raise"
+                | "async"
+                | "await"
+                | "yield"
+                | "lambda"
+                | "pass"
+                | "break"
+                | "continue"
+                | "and"
+                | "or"
+                | "not"
+                | "is"
+                | "True"
+                | "False"
+                | "None"
+        ),
+        "sh" | "bash" | "zsh" | "shell" => matches!(
+            word,
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "in"
+                | "do"
+                | "done"
+                | "while"
+                | "case"
+                | "esac"
+                | "export"
+                | "local"
+                | "return"
+                | "exit"
+                | "set"
+                | "true"
+                | "false"
+        ),
+        "json" | "toml" | "yaml" | "yml" => matches!(word, "true" | "false" | "null"),
+        _ => matches!(
+            word,
+            "fn" | "func"
+                | "function"
+                | "def"
+                | "class"
+                | "struct"
+                | "enum"
+                | "let"
+                | "const"
+                | "var"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "match"
+                | "switch"
+                | "import"
+                | "export"
+                | "use"
+                | "pub"
+                | "async"
+                | "await"
+                | "true"
+                | "false"
+                | "null"
+                | "nil"
+        ),
+    }
+}
+
+fn is_type_token(lang: &str, word: &str) -> bool {
+    if lang == "sql" {
+        return matches!(
+            word.to_ascii_uppercase().as_str(),
+            "TEXT"
+                | "INT"
+                | "INTEGER"
+                | "BIGINT"
+                | "BOOLEAN"
+                | "REAL"
+                | "BLOB"
+                | "VARCHAR"
+                | "TIMESTAMP"
+        );
+    }
+    if matches!(lang, "rs" | "rust")
+        && matches!(
+            word,
+            "bool"
+                | "char"
+                | "str"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "usize"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "isize"
+                | "f32"
+                | "f64"
+                | "String"
+                | "Vec"
+                | "Option"
+                | "Result"
+        )
+    {
+        return true;
+    }
+    let mut chars = word.chars();
+    let first = chars.next().is_some_and(|c| c.is_ascii_uppercase());
+    let has_lower = chars.any(|c| c.is_ascii_lowercase());
+    first && has_lower
 }
 
 /// 칸의 폭은 그 줄에서 가장 긴 글에 맞춰 나눈다. 넘치는 글은 칸 안에서 줄을 바꾼다.
@@ -635,5 +1058,35 @@ mod tests {
             }
             parse(&text[..end]);
         }
+    }
+
+    #[test]
+    fn code_highlights_cover_sql_rust_diff_and_utf8_safely() {
+        let sql = "CREATE TABLE idempotency_keys (key TEXT PRIMARY KEY, count INT); -- 한글 주석";
+        let marks = code_highlights("sql", sql, DARK);
+        let tokens: Vec<&str> = marks.iter().map(|(r, _)| &sql[r.clone()]).collect();
+        assert!(tokens.contains(&"CREATE"));
+        assert!(tokens.contains(&"TABLE"));
+        assert!(tokens.contains(&"TEXT"));
+        assert!(tokens.contains(&"-- 한글 주석"));
+
+        let rust = "pub fn total<'a>(n: u32) -> Option<String> { // 계산\n    println!(\"{n}\");\n    Some(\"가나다\".into())\n}";
+        let marks = code_highlights("rust", rust, DARK);
+        let mut last = 0;
+        for (r, _) in &marks {
+            assert!(r.start >= last && r.start < r.end);
+            assert!(rust.is_char_boundary(r.start) && rust.is_char_boundary(r.end));
+            last = r.end;
+        }
+        let tokens: Vec<&str> = marks.iter().map(|(r, _)| &rust[r.clone()]).collect();
+        assert!(tokens.contains(&"pub"));
+        assert!(tokens.contains(&"fn"));
+        assert!(tokens.contains(&"Option"));
+        assert!(tokens.contains(&"println!"));
+        assert!(tokens.contains(&"\"가나다\""));
+
+        let diff = "@@ -1,2 +1,2 @@\n-old\n+new";
+        let diff_marks = code_highlights("diff", diff, DARK);
+        assert_eq!(diff_marks.len(), 3);
     }
 }

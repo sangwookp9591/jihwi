@@ -61,9 +61,12 @@ impl Jihwi {
             let owner = e.owner.as_deref().and_then(|a| self.node(a));
             let see = owner.map(|_| ("세션 보기", Do::See(e.id)));
             let to = |name, status| (name, Do::Settle(e.id, status));
-            let rest = match e.status {
-                Status::Ready | Status::Running => vec![to("그만두기", Status::Dropped)],
-                Status::Person => errand_acts(false)
+            let acts = match e.status {
+                Status::Ready | Status::Running => see
+                    .into_iter()
+                    .chain([to("그만두기", Status::Dropped)])
+                    .collect(),
+                Status::Person => errand_acts(owner.is_some())
                     .into_iter()
                     .map(|(name, act)| match act {
                         ErrandAct::See => (name, Do::See(e.id)),
@@ -71,10 +74,13 @@ impl Jihwi {
                         ErrandAct::Settle(status) => to(name, status),
                     })
                     .collect(),
-                Status::Done => vec![("기록 지우기", Do::Forget(e.id))],
+                Status::Done => see
+                    .into_iter()
+                    .chain([("기록 지우기", Do::Forget(e.id))])
+                    .collect(),
                 Status::Dropped => vec![
-                    to("처음부터 다시 시키기", Status::Ready),
                     ("기록 지우기", Do::Forget(e.id)),
+                    to("처음부터 다시 시키기", Status::Ready),
                 ],
             };
             let folder = e.folder.file_name().unwrap_or_default().to_string_lossy();
@@ -87,7 +93,7 @@ impl Jihwi {
                 about,
                 state,
                 waits: e.status == Status::Person,
-                acts: see.into_iter().chain(rest).collect(),
+                acts,
             }
         };
         list.iter().map(entry).collect()
@@ -113,7 +119,7 @@ impl Jihwi {
             let (state, acts) = match m.status {
                 Candidate => (
                     "승인을 기다림",
-                    vec![keep("기억하기", Active), keep("기억하지 않기", Archived)],
+                    vec![keep("기억하지 않기", Archived), keep("기억하기", Active)],
                 ),
                 Active => (
                     if stale {
@@ -123,8 +129,8 @@ impl Jihwi {
                     },
                     match stale {
                         true => vec![
-                            keep("네, 계속 기억", Active),
                             keep("그만 기억하기", Archived),
+                            keep("네, 계속 기억", Active),
                         ],
                         false => vec![keep("그만 기억하기", Archived)],
                     },
@@ -132,8 +138,8 @@ impl Jihwi {
                 Archived => (
                     "기억하지 않음",
                     vec![
-                        keep("다시 기억하기", Active),
                         ("목록에서 지우기", Do::Erase(m.text.clone())),
+                        keep("다시 기억하기", Active),
                     ],
                 ),
             };
@@ -148,13 +154,34 @@ impl Jihwi {
         self.memories_of(&bot).into_iter().map(entry).collect()
     }
 
+    fn safe_act(entry: &Entry) -> usize {
+        entry
+            .acts
+            .iter()
+            .position(|(_, act)| {
+                !matches!(
+                    act,
+                    Do::Settle(_, Status::Dropped)
+                        | Do::Forget(_)
+                        | Do::Keep(_, memory::Status::Archived)
+                        | Do::Erase(_)
+                )
+            })
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn reset_desk_act(&mut self) {
+        let entries = self.desk_entries();
+        self.crew.act = entries.get(self.crew.item).map_or(0, Self::safe_act);
+    }
+
     pub(crate) fn open_desk(&mut self, leaf: Leaf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.keep_field(window, cx) {
             return;
         }
         self.crew.leaf = leaf;
         self.crew.item = 0;
-        self.crew.act = 0;
+        self.reset_desk_act();
         self.crew.scroll = Default::default();
         self.clear_input(window, cx);
         cx.notify();
@@ -165,7 +192,7 @@ impl Jihwi {
         let last = entries.len().saturating_sub(1);
         if down != 0 {
             self.crew.item = self.crew.item.saturating_add_signed(down).min(last);
-            self.crew.act = 0;
+            self.crew.act = entries.get(self.crew.item).map_or(0, Self::safe_act);
         }
         let acts = entries.get(self.crew.item).map_or(0, |e| e.acts.len());
         let act = self.crew.act.saturating_add_signed(right);
@@ -183,8 +210,20 @@ impl Jihwi {
         let Some(entry) = entries.get(self.crew.item) else {
             return;
         };
-        let last = entry.acts.len().saturating_sub(1);
-        self.do_desk(self.crew.item, last, window, cx);
+        let target = entry
+            .acts
+            .iter()
+            .position(|(_, act)| {
+                matches!(
+                    act,
+                    Do::Settle(_, Status::Dropped)
+                        | Do::Forget(_)
+                        | Do::Keep(_, memory::Status::Archived)
+                        | Do::Erase(_)
+                )
+            })
+            .unwrap_or_else(|| entry.acts.len().saturating_sub(1));
+        self.do_desk(self.crew.item, target, window, cx);
     }
 
     fn do_desk(&mut self, item: usize, act: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -208,11 +247,9 @@ impl Jihwi {
             Do::Erase(text) => memory(&|l| l.erase_memory(&bot, &text)),
         }
         self.read_candidates();
-        self.crew.act = 0;
-        self.crew.item = item;
-        self.step_desk(0, 0);
         let last = self.desk_entries().len().saturating_sub(1);
         self.crew.item = item.min(last);
+        self.reset_desk_act();
         cx.notify();
     }
 
@@ -294,6 +331,7 @@ impl Jihwi {
                         }))
                         .child(name)
                 });
+                let default_act = Self::safe_act(&entry);
                 line(i, end, on, label, theme)
                     // 단추로 두면 화면 낭독기가 안의 단추를 읽지 못한다.
                     .role(Role::ListItem)
@@ -301,7 +339,7 @@ impl Jihwi {
                     .debug_selector(move || format!("desk-{i}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.crew.item = i;
-                        this.crew.act = 0;
+                        this.crew.act = default_act;
                         cx.notify();
                     }))
                     .child(

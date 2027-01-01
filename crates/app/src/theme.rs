@@ -102,8 +102,8 @@ pub fn tone(state: &str) -> Tone {
 pub fn state_label(state: &str) -> &str {
     match state {
         "waiting" | "blocked" => "답을 기다림",
-        "busy" | "active" | "working" | "running" => "실행 중",
-        "active?" => "실행 중으로 추정",
+        "busy" | "active" | "working" | "running" => "작업 중",
+        "active?" => "작업 중으로 추정",
         "idle" => "쉬는 중",
         "cut" => "멈춤, ↩로 이어 하기",
         "canceling" => "중단하는 중",

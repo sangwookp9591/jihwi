@@ -6,9 +6,9 @@ use std::{
 
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, App, Bounds, Context, Entity, FocusHandle,
-    Focusable, FontWeight, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, Role,
-    ScrollEvent, ScrollHandle, SharedString, Window, anchored, canvas, deferred, div,
-    ease_out_quint, img, point, prelude::*, px,
+    Focusable, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
+    Pixels, Point, Role, ScrollEvent, ScrollHandle, SharedString, Window, anchored, canvas,
+    deferred, div, ease_out_quint, img, point, prelude::*, px,
 };
 use jihwi_core::{
     budget::BudgetState,
@@ -28,7 +28,8 @@ use crate::{
     bot::BotState,
     command::{
         self, COMMANDS, Delete, Dismiss, Finish, HistoryNext, HistoryPrev, MoveDown, MoveLeft,
-        MoveRight, MoveUp, NextAttention, Open, Processes, ShowCommands, TogglePick,
+        MoveRight, MoveUp, NextAttention, Open, Processes, ShowCommands, TogglePick, ZoomIn,
+        ZoomOut, ZoomReset,
     },
     crew_map::is_group,
     desk::Leaf,
@@ -114,6 +115,10 @@ pub(crate) enum Detail {
     Open,
     Closing,
 }
+
+pub type OpenExternal = std::sync::Arc<
+    dyn Fn(jihwi_core::external::ExternalApp, &std::path::Path) -> anyhow::Result<()> + Send + Sync,
+>;
 
 #[derive(Debug, Clone)]
 pub struct BudgetLine {
@@ -203,9 +208,19 @@ pub struct Jihwi {
     pub(crate) approvals: crate::inbox::Approvals,
     /// 선택지로 물은 것에 고른 답
     pub(crate) choice: crate::choose::Choosing,
+    /// 인앱 코드 diff 모달과 접기 상태
+    pub(crate) diff: crate::diff::DiffView,
+    /// 이 Mac에 설치된 외부 에디터·터미널·Finder 목록
+    pub(crate) external_apps: Vec<jihwi_core::external::ExternalApp>,
+    /// 외부 앱 열기 실행기 (테스트에서 교체 가능)
+    pub(crate) opener: OpenExternal,
     /// 설정 파일을 읽지 못했는지. 처음 저장할 때 그 파일을 따로 남긴다.
     pub(crate) settings_unread: bool,
     scroll: Point<Pixels>,
+    /// 세션 지도 배율 (0.60 ~ 1.25)
+    pub(crate) zoom: f32,
+    /// 빈 배경을 끌어 이동할 때의 시작 마우스 위치와 시작 스크롤
+    drag_pan: Option<(Point<Pixels>, Point<Pixels>)>,
     notice: Option<SharedString>,
     /// 키 안내를 모두 펼친 화면. 다른 화면으로 가면 닫힌 것으로 본다.
     all_hints: Option<Purpose>,
@@ -284,6 +299,9 @@ impl Jihwi {
             awake: None,
             approvals: Default::default(),
             choice: Default::default(),
+            diff: Default::default(),
+            external_apps: jihwi_core::external::detect_installed(),
+            opener: std::sync::Arc::new(jihwi_core::external::open_in),
             reviews: HashMap::new(),
             judged: HashSet::new(),
             menu: None,
@@ -297,6 +315,8 @@ impl Jihwi {
             grounds: Default::default(),
             settings_unread: false,
             scroll: point(px(0.0), px(0.0)),
+            zoom: 1.0,
+            drag_pan: None,
             notice: Some("세션을 찾는 중".into()),
             all_hints: None,
             theme: None,
@@ -310,6 +330,51 @@ impl Jihwi {
         self.show_working(cx);
         self.refresh(cx);
         self.load_history(cx);
+    }
+
+    pub fn graph_zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    pub fn all_session_folder_labels(&self) -> Vec<String> {
+        self.layout
+            .nodes
+            .iter()
+            .filter_map(|p| self.place_name(&p.node))
+            .collect()
+    }
+
+    pub fn replace_opener(
+        &mut self,
+        apps: Vec<jihwi_core::external::ExternalApp>,
+        opener: OpenExternal,
+    ) {
+        self.external_apps = apps;
+        self.opener = opener;
+    }
+
+    pub(crate) fn open_external(
+        &mut self,
+        app: jihwi_core::external::ExternalApp,
+        folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let opener = self.opener.clone();
+        let label = app.label();
+        cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_spawn(async move { opener(app, &folder) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.works.warning = Some(match opened {
+                    Ok(()) => crate::alert::Alert::info(format!("{label}에서 열음")),
+                    Err(e) => crate::alert::Alert::failed(format!("{e:#}")),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 밖에서 본 세션과 직접 띄운 세션을 합쳐 다시 배치한다.
@@ -1093,6 +1158,9 @@ impl Jihwi {
 
     pub(crate) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         self.works.calm();
+        if self.close_diff(cx) {
+            return;
+        }
         let hints = self.all_hints.take() == Some(self.purpose());
         if hints || self.leave_menu() || self.leave_values() {
             cx.notify();
@@ -1302,11 +1370,62 @@ impl Jihwi {
         BOTTOM + 24.0 * (lines - 1) as f32
     }
 
+    fn graph_content_size(&self) -> (f32, f32) {
+        let z = self.zoom;
+        let depth = self.layout.nodes.iter().map(|n| n.depth).max().unwrap_or(0);
+        let content_width = (depth as f32 * COLUMN + NODE_WIDTH) * z + MARGIN * 2.0;
+        let content_height = self.layout.rows * ROW * z + MARGIN * 2.0;
+        (content_width, content_height)
+    }
+
+    pub(crate) fn can_zoom_graph(&self) -> bool {
+        self.browsing()
+            && self.has_nodes()
+            && !(self.detail == Detail::Open && self.chats() && self.chat_wide)
+    }
+
+    fn zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_zoom_graph() {
+            self.set_zoom((self.zoom + 0.1).min(1.25), window, cx);
+        }
+    }
+
+    fn zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_zoom_graph() {
+            self.set_zoom((self.zoom - 0.1).max(0.6), window, cx);
+        }
+    }
+
+    fn zoom_reset(&mut self, _: &ZoomReset, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_zoom_graph() {
+            self.set_zoom(1.0, window, cx);
+        }
+    }
+
+    pub(crate) fn set_zoom(&mut self, next: f32, window: &Window, cx: &mut Context<Self>) {
+        self.zoom = (next * 20.0).round() / 20.0;
+        self.zoom = self.zoom.clamp(0.6, 1.25);
+        self.scroll_to(self.scroll.x.into(), self.scroll.y.into(), window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn fit_graph(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (view_w, view_h) = self.canvas_size(window, cx);
+        let depth = self.layout.nodes.iter().map(|n| n.depth).max().unwrap_or(0);
+        let raw_w = depth as f32 * COLUMN + NODE_WIDTH + MARGIN * 2.0;
+        let raw_h = self.layout.rows * ROW + MARGIN * 2.0;
+        if raw_w <= 0.0 || raw_h <= 0.0 || view_w <= 0.0 || view_h <= 0.0 {
+            return;
+        }
+        let fit = (view_w / raw_w).min(view_h / raw_h).clamp(0.6, 1.0);
+        self.zoom = (fit * 100.0).floor() / 100.0;
+        self.scroll = point(px(0.0), px(0.0));
+        cx.notify();
+    }
+
     fn scroll_to(&mut self, x: f32, y: f32, window: &Window, cx: &Context<Self>) {
         let (width, height) = self.canvas_size(window, cx);
-        let depth = self.layout.nodes.iter().map(|n| n.depth).max().unwrap_or(0);
-        let content_width = depth as f32 * COLUMN + NODE_WIDTH + MARGIN * 2.0;
-        let content_height = self.layout.rows * ROW + MARGIN * 2.0;
+        let (content_width, content_height) = self.graph_content_size();
         self.scroll = point(
             px(x.clamp(0.0, (content_width - width).max(0.0))),
             px(y.clamp(0.0, (content_height - height).max(0.0))),
@@ -1316,7 +1435,8 @@ impl Jihwi {
     /// 선택한 노드가 가려지지 않을 만큼만 움직인다.
     pub(crate) fn reveal(&mut self, index: usize, window: &Window, cx: &Context<Self>) {
         let (width, height) = self.canvas_size(window, cx);
-        let (left, top) = origin(&self.layout.nodes[index]);
+        let z = self.zoom;
+        let (left, top) = origin_scaled(&self.layout.nodes[index], z);
         let fit = |scroll: f32, start: f32, length: f32, view: f32| {
             scroll
                 .min(start - MARGIN)
@@ -1324,10 +1444,10 @@ impl Jihwi {
         };
         // 채팅이 지도를 다 가리면 맞출 폭이 없다.
         let x = match width > 0.0 {
-            true => fit(self.scroll.x.into(), left, NODE_WIDTH, width),
+            true => fit(self.scroll.x.into(), left, NODE_WIDTH * z, width),
             false => self.scroll.x.into(),
         };
-        let y = fit(self.scroll.y.into(), top, NODE_HEIGHT, height);
+        let y = fit(self.scroll.y.into(), top, NODE_HEIGHT * z, height);
         self.scroll_to(x, y, window, cx);
     }
 
@@ -1336,6 +1456,43 @@ impl Jihwi {
         let target = self.scroll - delta;
         self.scroll_to(target.x.into(), target.y.into(), window, cx);
         cx.notify();
+    }
+
+    fn on_graph_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_pan = Some((event.position, self.scroll));
+        cx.notify();
+    }
+
+    fn on_graph_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((start_pos, start_scroll)) = self.drag_pan else {
+            return;
+        };
+        if !event.dragging() {
+            self.drag_pan = None;
+            return;
+        }
+        let dx: f32 = (event.position.x - start_pos.x).into();
+        let dy: f32 = (event.position.y - start_pos.y).into();
+        let sx: f32 = start_scroll.x.into();
+        let sy: f32 = start_scroll.y.into();
+        self.scroll_to(sx - dx, sy - dy, window, cx);
+        cx.notify();
+    }
+
+    fn on_graph_up(&mut self, _: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_pan.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn render_top(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1481,26 +1638,33 @@ impl Jihwi {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(div().w_full().max_w(px(crate::frame::COLUMN)).map(|el| {
-                        match self.bare_bottom() {
-                            // 키를 받는 곳이라 보이지 않아도 그린다.
-                            true => el
-                                .when(!self.in_crew() && !self.field_lifted(), |el| {
-                                    el.child(
-                                        div()
-                                            .absolute()
-                                            .h(px(0.0))
-                                            .overflow_hidden()
-                                            .child(self.input.clone()),
-                                    )
-                                })
-                                .child(self.render_hints(theme, cx)),
-                            false => el.child(self.render_card(theme, cx)),
-                        }
-                    })),
+                    // 모달·명령 창이 뜬 동안 뒤편에 빈 입력 카드 껍데기가 남지 않게 한다.
+                    .when(
+                        !(self.palette.is_some() || self.in_dialog() || self.diff_open()),
+                        |el| {
+                            el.child(div().w_full().max_w(px(crate::frame::COLUMN)).map(|el| {
+                                match self.bare_bottom() {
+                                    // 키를 받는 곳이라 보이지 않아도 그린다.
+                                    true => el
+                                        .when(!self.in_crew() && !self.field_lifted(), |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .h(px(0.0))
+                                                    .overflow_hidden()
+                                                    .child(self.input.clone()),
+                                            )
+                                        })
+                                        .child(self.render_hints(theme, cx)),
+                                    false => el.child(self.render_card(theme, cx)),
+                                }
+                            }))
+                        },
+                    ),
             )
             .children(self.over(px(bottom + 4.0), theme, cx))
             .children(self.render_dialog(theme, cx))
+            .children(self.render_diff_modal(theme, cx))
             .children(self.render_palette(theme, cx))
     }
 
@@ -1609,9 +1773,15 @@ impl Jihwi {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (width, height) = self.canvas_size(window, cx);
+        let z = self.zoom;
         let selected = self.selected_index();
         let done = self.done_addresses();
         let paths = self.strokes(theme, width, height);
+        let (content_width, content_height) = self.graph_content_size();
+        let sx: f32 = self.scroll.x.into();
+        let sy: f32 = self.scroll.y.into();
+        let more_right = content_width - sx > width + 8.0;
+        let more_bottom = content_height - sy > height + 8.0;
         let nodes: Vec<_> = self
             .layout
             .nodes
@@ -1619,13 +1789,91 @@ impl Jihwi {
             .enumerate()
             .filter(|(_, n)| {
                 let (x, y) = self.on_screen(n);
-                x < width && x + NODE_WIDTH > 0.0 && y < height && y + NODE_HEIGHT > 0.0
+                x < width && x + NODE_WIDTH * z > 0.0 && y < height && y + NODE_HEIGHT * z > 0.0
             })
             .map(|(i, n)| {
                 let is_done = done.contains(&n.node.address);
                 self.render_node(i, n, selected == Some(i), is_done, theme, cx)
             })
             .collect();
+        let zoom_pct = format!("{}%", (z * 100.0).round() as i32);
+        let muted = color(theme.muted);
+        let ctrl_btn = |id: &'static str, aria: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Button)
+                .aria_label(aria)
+                .h(px(24.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .text_color(color(theme.text))
+                .hover(|el| el.bg(color(theme.selection)))
+        };
+        let toolbar = self.has_nodes().then(|| {
+            div()
+                .id("graph-controls")
+                .absolute()
+                .right(px(16.0))
+                .bottom(px(10.0))
+                .p(px(3.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(color(theme.border))
+                .bg(color(theme.panel).opacity(0.95))
+                .shadow_sm()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(more_right || more_bottom, |el| {
+                    el.child(
+                        div()
+                            .px(px(6.0))
+                            .text_size(px(11.5))
+                            .text_color(color(theme.attention))
+                            .child(if more_right {
+                                "오른쪽에 더 있음"
+                            } else {
+                                "아래에 더 있음"
+                            }),
+                    )
+                })
+                .child(
+                    ctrl_btn("graph-zoom-out", "지도 축소")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_zoom(this.zoom - 0.1, window, cx);
+                        }))
+                        .child("−"),
+                )
+                .child(
+                    ctrl_btn("graph-zoom-reset", "지도 원래 크기")
+                        .text_color(muted)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_zoom(1.0, window, cx);
+                        }))
+                        .child(zoom_pct),
+                )
+                .child(
+                    ctrl_btn("graph-zoom-in", "지도 확대")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_zoom(this.zoom + 0.1, window, cx);
+                        }))
+                        .child("+"),
+                )
+                .child(
+                    ctrl_btn("graph-fit", "지도 전체 맞추기")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.fit_graph(window, cx);
+                        }))
+                        .child("맞추기"),
+                )
+        });
         div()
             .id("graph")
             .role(Role::List)
@@ -1634,6 +1882,10 @@ impl Jihwi {
             .flex_1()
             .overflow_hidden()
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_graph_down))
+            .on_mouse_move(cx.listener(Self::on_graph_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_graph_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_graph_up))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -1647,6 +1899,7 @@ impl Jihwi {
                 .size_full(),
             )
             .children(nodes)
+            .children(toolbar)
             .when_some(self.notice.clone(), |el, notice| {
                 el.child(
                     div()
@@ -1661,12 +1914,13 @@ impl Jihwi {
     }
 
     fn on_screen(&self, node: &Placed) -> (f32, f32) {
-        let (x, y) = origin(node);
+        let (x, y) = origin_scaled(node, self.zoom);
         (x - f32::from(self.scroll.x), y - f32::from(self.scroll.y))
     }
 
     /// 같은 모양의 선을 한 경로로 묶어 그리기 횟수를 줄인다.
     fn strokes(&self, theme: Theme, width: f32, height: f32) -> Vec<Stroke> {
+        let z = self.zoom;
         let selected = self.selected_index();
         let mut strokes = vec![
             Stroke::new(theme.line, 0.9, 1.0, false),
@@ -1688,7 +1942,7 @@ impl Jihwi {
             let outside =
                 |a: f32, b: f32, node: f32, view: f32| a.max(b) + node < 0.0 || a.min(b) > view;
             // 같은 열의 선은 노드 오른쪽으로 COLUMN 안에서 휜다.
-            if outside(a.0, b.0, COLUMN, width) || outside(a.1, b.1, NODE_HEIGHT, height) {
+            if outside(a.0, b.0, COLUMN * z, width) || outside(a.1, b.1, NODE_HEIGHT * z, height) {
                 continue;
             }
             let touches = selected.is_some_and(|s| link.from == s || link.to == s);
@@ -1702,7 +1956,7 @@ impl Jihwi {
                 (false, true) => 4 + usize::from(dashed),
                 (false, false) => usize::from(dashed),
             };
-            let first = curve(link, from.depth, to.depth, a, b);
+            let first = curve_scaled(link, from.depth, to.depth, a, b, z);
             let between = from.depth.min(to.depth) + 1..from.depth.max(to.depth);
             if between.is_empty() {
                 strokes[style].curves.push(first);
@@ -1710,7 +1964,7 @@ impl Jihwi {
             }
             // 사이에 있는 노드 뒤로 지나가지 않게 노드 사이의 빈 줄로 돌아간다.
             // 멀리 있는 노드는 길에 걸리지 않는다.
-            let reach = (a.1.min(b.1) - ROW * 2.0)..(a.1.max(b.1) + ROW * 2.0);
+            let reach = (a.1.min(b.1) - ROW * z * 2.0)..(a.1.max(b.1) + ROW * z * 2.0);
             let columns = &rows[between.clone()];
             let tops: Vec<f32> = columns
                 .iter()
@@ -1719,7 +1973,9 @@ impl Jihwi {
                 .filter(|top| reach.contains(top))
                 .collect();
             let columns = between.len() as f32;
-            strokes[style].curves.extend(around(first, &tops, columns));
+            strokes[style]
+                .curves
+                .extend(around_scaled(first, &tops, columns, z));
         }
         strokes
     }
@@ -1854,6 +2110,8 @@ impl Jihwi {
         } else {
             color(theme.panel)
         };
+        let z = self.zoom;
+        let compact = z < 0.85;
         div()
             .id(id.clone())
             .debug_selector({
@@ -1868,19 +2126,21 @@ impl Jihwi {
             .absolute()
             .left(px(x))
             .top(px(y))
-            .w(px(NODE_WIDTH))
-            .h(px(NODE_HEIGHT))
-            .px(px(10.0))
-            .rounded(px(10.0))
+            .w(px(NODE_WIDTH * z))
+            .h(px(NODE_HEIGHT * z))
+            .px(px(if compact { 7.0 } else { 10.0 }))
+            .rounded(px(10.0 * z))
             .border_1()
             .border_color(border_color)
             .bg(bg_color)
+            .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(if compact { 7.0 } else { 10.0 }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
                     this.press_node(index, event, window, cx);
                     // 계획이나 작업을 보는 중이면 그것을 시작하거나 여는 일이 된다.
                     let opens = !this.asking() && !this.side_open();
@@ -1893,10 +2153,11 @@ impl Jihwi {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
                     this.menu_of(index, event.position, window, cx)
                 }),
             )
-            .child(self.render_icon(&node.agent, 24.0, theme))
+            .child(self.render_icon(&node.agent, (24.0 * z).clamp(16.0, 26.0), theme))
             .child(
                 div()
                     .flex_1()
@@ -2597,18 +2858,21 @@ impl Jihwi {
         } else if self.purpose() == Purpose::Instruct && !self.query.is_empty() {
             hints.push(enter("보내기"));
         }
-        // 방향키는 하나로 묶어 보여준다.
+        // 방향키는 하나로 묶어 보여준다. 전체 폭 채팅에서는 그래프 이동 화살표 안내를 빼 혼란을 줄인다.
         let is_arrow = |c: &&command::Command| ["up", "down", "left", "right"].contains(&c.key);
         let usable = || COMMANDS.iter().filter(|c| (c.when)(self));
-        let keys: String = usable()
-            .filter(is_arrow)
-            .map(|c| command::key_label(c.key))
-            .collect();
-        if !keys.is_empty() {
-            hints.push((keys, "이동", None));
+        let full_chat = self.detail == Detail::Open && self.chats() && self.chat_wide;
+        if !full_chat {
+            let keys: String = usable()
+                .filter(is_arrow)
+                .map(|c| command::key_label(c.key))
+                .collect();
+            if !keys.is_empty() {
+                hints.push((keys, "이동", None));
+            }
         }
         // 지우기와 연결은 ⌘K 목록에만 두어 한 줄에 들어가게 한다.
-        // 왼쪽 메뉴에 늘 보이는 키도 뺀다.
+        // 왼쪽 메뉴에 늘 보이는 키와 지도 배율 키도 뺀다.
         let mut hidden = vec![
             "cmd-n",
             "cmd-k",
@@ -2624,6 +2888,9 @@ impl Jihwi {
             "cmd-shift-h",
             "cmd-shift-l",
             "cmd-shift-f",
+            "cmd-=",
+            "cmd--",
+            "cmd-0",
             "alt-up",
             "alt-down",
             "cmd-backspace",
@@ -2944,6 +3211,9 @@ impl Render for Jihwi {
             .on_action(
                 cx.listener(|this, _: &MoveRight, window, cx| this.step(Step::Right, window, cx)),
             )
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_reset))
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::next_attention))
@@ -3030,51 +3300,58 @@ impl Stroke {
     }
 }
 
-fn origin(node: &Placed) -> (f32, f32) {
+fn origin_scaled(node: &Placed, zoom: f32) -> (f32, f32) {
     (
-        MARGIN - 10.0 + node.depth as f32 * COLUMN,
-        MARGIN / 2.0 + node.row * ROW,
+        MARGIN - 10.0 + node.depth as f32 * COLUMN * zoom,
+        MARGIN / 2.0 + node.row * ROW * zoom,
     )
 }
 
 /// 다른 열은 S자로 잇고, 같은 열은 오른쪽으로 휘게 잇는다.
-fn curve(
+fn curve_scaled(
     link: &Link,
     from_depth: usize,
     to_depth: usize,
     a: (f32, f32),
     b: (f32, f32),
+    zoom: f32,
 ) -> [Point<Pixels>; 4] {
     // 메시지 선은 같은 두 노드의 계층 선과 겹치지 않게 조금 내린다.
     let shift = if matches!(link.kind, LinkKind::Messaged | LinkKind::Asks) {
-        6.0
+        6.0 * zoom
     } else {
         0.0
     };
-    let middle = NODE_HEIGHT / 2.0 + shift;
+    let middle = (NODE_HEIGHT * zoom) / 2.0 + shift;
     let p = |x: f32, y: f32| point(px(x), px(y));
     let (ay, by) = (a.1 + middle, b.1 + middle);
+    let node_w = NODE_WIDTH * zoom;
     if from_depth == to_depth {
-        let edge = a.0 + NODE_WIDTH;
-        let bend = edge + 18.0 + ((ay - by).abs() * 0.12).min(36.0);
+        let edge = a.0 + node_w;
+        let bend = edge + 18.0 * zoom + ((ay - by).abs() * 0.12).min(36.0 * zoom);
         return [p(edge, ay), p(bend, ay), p(bend, by), p(edge, by)];
     }
     let (start, end) = if from_depth < to_depth {
-        (a.0 + NODE_WIDTH, b.0)
+        (a.0 + node_w, b.0)
     } else {
-        (a.0, b.0 + NODE_WIDTH)
+        (a.0, b.0 + node_w)
     };
     let half = (start + end) / 2.0;
     [p(start, ay), p(half, ay), p(half, by), p(end, by)]
 }
 
 /// 여러 열을 건너는 선을 `tops`에 있는 노드들 사이로 지나게 나눈다.
-fn around(
+fn around_scaled(
     [start, .., end]: [Point<Pixels>; 4],
     tops: &[f32],
     columns: f32,
+    zoom: f32,
 ) -> [[Point<Pixels>; 4]; 3] {
-    let gap = ROW - NODE_HEIGHT;
+    let row = ROW * zoom;
+    let node_h = NODE_HEIGHT * zoom;
+    let node_w = NODE_WIDTH * zoom;
+    let col = COLUMN * zoom;
+    let gap = row - node_h;
     let (left, right) = match start.x < end.x {
         true => (start, end),
         false => (end, start),
@@ -3082,11 +3359,11 @@ fn around(
     let (from, to) = (f32::from(left.y), f32::from(right.y));
     let free = |y: f32| {
         let mut tops = tops.iter();
-        !tops.any(|top| y > top - gap / 3.0 && y < top + NODE_HEIGHT + gap / 3.0)
+        !tops.any(|top| y > top - gap / 3.0 && y < top + node_h + gap / 3.0)
     };
     let beside = tops
         .iter()
-        .flat_map(|top| [top - gap / 2.0, top + NODE_HEIGHT + gap / 2.0]);
+        .flat_map(|top| [top - gap / 2.0, top + node_h + gap / 2.0]);
     let far = |y: f32| (y - from).abs() + (y - to).abs();
     let lane = [from, to]
         .into_iter()
@@ -3094,14 +3371,19 @@ fn around(
         .filter(|y| free(*y))
         .min_by(|a, b| far(*a).total_cmp(&far(*b)))
         .unwrap_or(to);
-    let near = left.x + px(COLUMN - NODE_WIDTH);
-    let away = near + px(COLUMN * columns - (COLUMN - NODE_WIDTH));
+    let near = left.x + px(col - node_w);
+    let away = near + px(col * columns - (col - node_w));
     let bend = |a: Point<Pixels>, b: Point<Pixels>| {
         let half = (a.x + b.x) / 2.0;
         [a, point(half, a.y), point(half, b.y), b]
     };
     let (enter, leave) = (point(near, px(lane)), point(away, px(lane)));
     [bend(left, enter), bend(enter, leave), bend(leave, right)]
+}
+
+#[cfg(test)]
+fn around(pts: [Point<Pixels>; 4], tops: &[f32], columns: f32) -> [[Point<Pixels>; 4]; 3] {
+    around_scaled(pts, tops, columns, 1.0)
 }
 
 /// 상태를 색과 모양으로 함께 구분한다.

@@ -244,9 +244,11 @@ impl Jihwi {
         }
         let open: ActionOf = || Box::new(Open);
         let mut note = None;
+        let mut diff = None;
         let (role, title, lines, field, buttons) = match &self.works.mode {
             Mode::Confirm(confirm) => {
                 note.clone_from(&confirm.note);
+                diff = confirm.diff.clone();
                 let ready = confirm.word.is_none_or(|word| self.query.trim() == word);
                 let look = match confirm.word {
                     Some(_) => Look::Danger,
@@ -290,7 +292,24 @@ impl Jihwi {
             _ => return None,
         };
         let muted = color(theme.muted);
-        let panel = popup("dialog", "확인", 520.0, theme)
+        let width = if diff.is_some() { 680.0 } else { 520.0 };
+        // 코드 diff 뷰어가 함께 보일 때는 note 끝에 붙은 중복 `변경 파일:` 요약은 숨긴다.
+        let note = note.and_then(|text| {
+            if diff.is_none() {
+                return Some(text);
+            }
+            let trimmed = text
+                .split("\n\n변경 파일:\n")
+                .next()
+                .unwrap_or(&text)
+                .trim();
+            if trimmed.is_empty() || trimmed.starts_with("변경 파일:\n") {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+        let panel = popup("dialog", "확인", width, theme)
             .debug_selector(|| "dialog".into())
             .role(role)
             .p(px(20.0))
@@ -309,7 +328,7 @@ impl Jihwi {
             .child(
                 div()
                     .id("dialog-lines")
-                    .max_h(px(280.0))
+                    .max_h(px(240.0))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
@@ -319,16 +338,45 @@ impl Jihwi {
                     .children(lines),
             )
             .children(note.map(|text| {
+                let tall = text.lines().count() > 8;
                 div()
-                    .id("dialog-note")
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(color(theme.background))
-                    .max_h(px(180.0))
-                    .overflow_y_scroll()
-                    .text_size(px(12.0))
-                    .line_height(px(18.0))
-                    .child(text)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("dialog-note")
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(color(theme.border))
+                            .bg(color(theme.background))
+                            .max_h(px(180.0))
+                            .overflow_y_scroll()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .child(div().pb(px(6.0)).child(text)),
+                    )
+                    .when(tall, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(muted)
+                                .text_right()
+                                .child("스크롤해 전체 보기"),
+                        )
+                    })
+            }))
+            .children(diff.as_ref().map(|bundle| {
+                crate::diff::render_bundle(
+                    "dialog-diff",
+                    bundle,
+                    &self.diff.collapsed,
+                    240.0,
+                    theme,
+                    cx,
+                )
             }))
             .map(|el| match field {
                 Some(name) => el.child(

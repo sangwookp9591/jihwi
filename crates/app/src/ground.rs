@@ -66,6 +66,8 @@ pub(crate) struct Land {
     pub home: Home,
     /// 바뀌는 양
     pub stat: String,
+    /// 파일·줄 단위 코드 diff
+    pub diff: Option<jihwi_core::diff::DiffBundle>,
     pub clash: Option<Clash>,
     /// 합치지 못한 다른 까닭
     pub why: Option<String>,
@@ -183,11 +185,34 @@ impl Jihwi {
             .unwrap_or_else(|| folder.to_owned())
     }
 
-    /// 화면에 적을 폴더 이름. 그릴 때마다 부르므로 1초마다 읽어 둔 것만 본다.
+    /// 화면에 적을 폴더 이름. 워크트리 경로(`/0` 등)는 원래 프로젝트 폴더 이름으로 돌려준다.
     pub(crate) fn place_name(&self, node: &Node) -> Option<String> {
+        if let Some(place) = self.works.seat_of(&node.address)
+            && let Some(run) = self.run_of(place)
+        {
+            let root = run.repo.as_ref().map_or(&run.root, |r| &r.top);
+            if let Some(name) = root.file_name() {
+                return Some(name.to_string_lossy().into_owned());
+            }
+        }
         let cwd = Path::new(node.cwd.as_ref()?);
-        let origin = self.grounds.origins.get(cwd).map_or(cwd, PathBuf::as_path);
-        Some(origin.file_name()?.to_string_lossy().into_owned())
+        if let Some(origin) = self.grounds.origins.get(cwd)
+            && let Some(name) = origin.file_name()
+        {
+            return Some(name.to_string_lossy().into_owned());
+        }
+        let grounds = self.runs.grounds();
+        if cwd.starts_with(&grounds)
+            && let Some(run) = self
+                .all_runs()
+                .find(|r| cwd.starts_with(grounds.join(&r.id)))
+        {
+            let root = run.repo.as_ref().map_or(&run.root, |r| &r.top);
+            if let Some(name) = root.file_name() {
+                return Some(name.to_string_lossy().into_owned());
+            }
+        }
+        Some(cwd.file_name()?.to_string_lossy().into_owned())
     }
 
     // 누가 어디에서 일하는지
@@ -592,15 +617,17 @@ impl Jihwi {
                                 Ok(stat) => amount(&stat?),
                                 Err(e) => format!("변경을 읽지 못함. {e:#}"),
                             };
-                            return Some((home, stat));
+                            let diff = home.diff_bundle(&at, &title).ok().filter(|b| !b.is_empty());
+                            return Some((home, stat, diff));
                         }
                         home.branch.as_ref()?;
                         let stat = home.pending(&at, &title).ok()??;
-                        Some((home, amount(&stat)))
+                        let diff = home.diff_bundle(&at, &title).ok().filter(|b| !b.is_empty());
+                        Some((home, amount(&stat), diff))
                     })
                     .await;
                 this.update(cx, |this, cx| {
-                    let Some((home, stat)) = found else {
+                    let Some((home, stat, diff)) = found else {
                         return;
                     };
                     // 읽는 사이 다시 일을 시작했으면 쉴 때 다시 본다.
@@ -609,6 +636,7 @@ impl Jihwi {
                             address,
                             home,
                             stat,
+                            diff,
                             clash: None,
                             why: None,
                             later: false,

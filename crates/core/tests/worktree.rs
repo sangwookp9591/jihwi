@@ -695,3 +695,60 @@ fn work_is_not_offered_when_something_else_would_go_out() {
     assert!(why.contains("없는 커밋 1개"), "{why}");
     assert_eq!(said(&far, &["branch", "--format=%(refname:short)"]), "main");
 }
+
+#[test]
+fn diff_bundle_reads_repo_home_and_live_cwd_changes() {
+    let root = TempDir::new("diff-bundle");
+    let dir = root.0.join("repo");
+    fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    fs::write(
+        dir.join("app.rs"),
+        "fn main() {\n    println!(\"old\");\n}\n",
+    )
+    .unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "처음"]);
+
+    // Repo::diff_bundle
+    let repo = Repo::find(&dir).unwrap();
+    let commit = step(
+        &repo,
+        &root.0.join("w/step"),
+        "app.rs",
+        "fn main() {\n    println!(\"new\");\n}\n",
+    );
+    let bundle = repo.diff_bundle(&[commit]).unwrap();
+    assert_eq!(bundle.files.len(), 1);
+    assert_eq!(bundle.files[0].path, "app.rs");
+    assert_eq!(bundle.total_added, 1);
+    assert_eq!(bundle.total_removed, 1);
+
+    // Home::diff_bundle
+    let grounds = root.0.join("grounds");
+    let session_dir =
+        jihwi_core::worktree::create_session_worktree(&dir, "HEAD", "HEAD", &grounds, "쿠폰")
+            .unwrap();
+    fs::write(
+        session_dir.join("coupon.rs"),
+        "pub fn rate() -> u32 { 10 }\n",
+    )
+    .unwrap();
+    let (at, home) = jihwi_core::worktree::home_of(&session_dir, &grounds).unwrap();
+    let home_bundle = home.diff_bundle(&at, "쿠폰").unwrap();
+    assert_eq!(home_bundle.files.len(), 1);
+    assert_eq!(home_bundle.files[0].path, "coupon.rs");
+    assert_eq!(home_bundle.total_added, 1);
+
+    // cwd_diff (uncommitted change)
+    fs::write(
+        dir.join("app.rs"),
+        "fn main() {\n    println!(\"live\");\n}\n",
+    )
+    .unwrap();
+    let live = jihwi_core::worktree::cwd_diff(&dir, None).unwrap();
+    assert_eq!(live.files.len(), 1);
+    assert_eq!(live.files[0].path, "app.rs");
+    assert_eq!(live.total_added, 1);
+    assert_eq!(live.total_removed, 1);
+}

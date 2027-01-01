@@ -1041,6 +1041,8 @@ impl Jihwi {
             .w_full()
             .min_w_0()
             .min_h_0()
+            .border_b_1()
+            .border_color(color(theme.border))
             .flex()
             .flex_col()
             .overflow_y_scroll()
@@ -1341,7 +1343,7 @@ impl Jihwi {
             .relative()
             .flex_none()
             .w(px(full))
-            .h(px(bottom + PILL + 24.0))
+            .h(px(bottom + PILL + 56.0))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -1687,25 +1689,63 @@ impl Jihwi {
             let options = options.flatten();
             let short = !field.typed() || field == Field::Title;
             let beside = short && options.is_none();
+            let cue = if field.typed() { "고치기" } else { "▾" };
             let cell = cell
-                .cursor_pointer()
-                .when(beside, |el| el.flex().gap(px(10.0)))
-                .when(on, |el| el.bg(color(theme.selection)))
-                .hover(|el| el.bg(color(theme.selection).opacity(0.6)))
-                .on_click(cx.listener(move |this, _, window, cx| this.press_field(i, window, cx)))
-                .child(small.when(beside, |el| {
-                    el.flex_none().w(px(92.0)).line_height(px(20.0))
+                .mt(px(2.0))
+                .mx(px(-4.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(color(if on { theme.accent } else { theme.border }))
+                .bg(color(if on {
+                    theme.selection
+                } else {
+                    theme.background
                 }))
+                .cursor_pointer()
+                .when(beside, |el| el.flex().items_center().gap(px(8.0)))
+                .hover(|el| el.bg(color(theme.selection)))
+                .on_click(cx.listener(move |this, _, window, cx| this.press_field(i, window, cx)))
+                .child(match beside {
+                    true => small
+                        .flex_none()
+                        .w(px(76.0))
+                        .line_height(px(19.0))
+                        .into_any_element(),
+                    false => div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(small)
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(color(theme.muted))
+                                .child(cue),
+                        )
+                        .into_any_element(),
+                })
                 .map(|el| match options {
                     Some(options) => el.child(options),
-                    None => el.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .line_height(px(20.0))
-                            .when(empty, |el| el.text_color(color(theme.muted)))
-                            .child(rich(&value, theme)),
-                    ),
+                    None => el
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .line_height(px(19.0))
+                                .when(empty, |el| el.text_color(color(theme.muted)))
+                                .child(rich(&value, theme)),
+                        )
+                        .when(beside, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.0))
+                                    .text_color(color(theme.muted))
+                                    .child(cue),
+                            )
+                        }),
                 });
             under(head, theme).child(cell).into_any_element()
         });
@@ -1760,7 +1800,8 @@ impl Jihwi {
             .w(px(DETAIL))
             .h_full()
             .px(px(16.0))
-            .py(px(10.0))
+            .pt(px(10.0))
+            .pb(px(40.0))
             .overflow_y_scroll()
             .when(!self.flows.offer_closed(), |el| el.border_l_1())
             .border_color(color(theme.line).opacity(0.5))

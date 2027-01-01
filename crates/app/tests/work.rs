@@ -6924,3 +6924,255 @@ async fn an_issue_start_is_added_and_its_label_changed_by_clicking(cx: &mut Test
     app.keys("enter");
     assert_eq!(label(&app), "jihwibug", "{}", app.warning());
 }
+
+#[gpui::test]
+async fn session_diff_viewer_and_external_handoff_work_end_to_end(cx: &mut TestAppContext) {
+    use jihwi_core::external::ExternalApp;
+    use std::path::PathBuf;
+
+    let repo = Repo::new("diff-ext");
+    let mut app = App::open(cx).await;
+    let opened: Arc<Mutex<Vec<(ExternalApp, PathBuf)>>> = Arc::default();
+    let seen = opened.clone();
+    app.view.update(&mut app.cx, |v, cx| {
+        v.replace_opener(
+            vec![
+                ExternalApp::Cursor,
+                ExternalApp::Terminal,
+                ExternalApp::Finder,
+            ],
+            Arc::new(move |ext, path| {
+                seen.lock().unwrap().push((ext, path.to_path_buf()));
+                Ok(())
+            }),
+        );
+        v.set_facts(
+            vec![Fact::Node {
+                address: "claude:seed".into(),
+                agent: "claude".into(),
+                label: "기존".into(),
+                state: "idle".into(),
+                cwd: Some(repo.top().display().to_string()),
+                pid: None,
+                model: None,
+            }],
+            cx,
+        );
+    });
+    app.begin("코드 고치기", "claude:a");
+    std::fs::write(repo.top().join("hello.rs"), "pub fn hi() -> i32 { 42 }\n").unwrap();
+    app.now();
+    assert!(
+        app.sees("chat-diff"),
+        "git 폴더에서는 변경 보기 단추가 나온다"
+    );
+    assert!(app.sees("chat-open-external"), "외부 앱 열기 단추가 나온다");
+
+    // 인앱 코드 Diff 모달 열기 -> 파일 확인 -> Esc로 닫기
+    app.click("chat-diff");
+    app.wait(400);
+    assert!(app.sees("diff-modal"));
+    assert!(app.sees("diff-file-hello.rs"));
+    app.click("diff-file-hello.rs");
+    app.keys("escape");
+    assert!(!app.sees("diff-modal"));
+
+    // 외부 에디터(Cursor)로 원클릭 열기
+    app.click("chat-open-external");
+    app.click("menu-Cursor");
+    app.wait(200);
+    let log = opened.lock().unwrap().clone();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].0, ExternalApp::Cursor);
+    assert_eq!(
+        log[0].1.canonicalize().unwrap(),
+        repo.top().canonicalize().unwrap()
+    );
+    assert!(
+        app.warning().contains("Cursor에서 열음"),
+        "{}",
+        app.warning()
+    );
+}
+
+#[gpui::test]
+async fn inbox_urgency_tabs_filter_requests_and_expand_inline_diff(cx: &mut TestAppContext) {
+    let repo = Repo::new("inbox-tabs");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[]);
+    let bot = keeper::templates()[0].0.clone();
+    app.library(&repo).save_bot(&bot).unwrap();
+    app.library(&repo).teach(&bot.id, "기본 기억").unwrap();
+    app.library(&repo)
+        .remember(&bot.id, "기억: 테스트는 cargo test로 실행", "작업")
+        .unwrap();
+    app.view.update(&mut app.cx, |v, cx| {
+        v.set_facts(
+            vec![Fact::Node {
+                address: "claude:busy".into(),
+                agent: "claude".into(),
+                label: "먼저 일하는 세션".into(),
+                state: "busy".into(),
+                cwd: Some(repo.top().display().to_string()),
+                pid: None,
+                model: None,
+            }],
+            cx,
+        );
+    });
+    // 1) 겹쳐서 워크트리에 뜬 쉬는 세션 (합치기 · PR 버킷)
+    app.begin("쿠폰 넣기", "claude:wt");
+    let wt_cwd = app.log.lock().unwrap().specs[0].cwd.clone();
+    std::fs::write(wt_cwd.join("coupon.rs"), "pub fn coupon() -> u32 { 5 }\n").unwrap();
+    app.say(0, "끝");
+    app.tick("2026-12-31T09:00:00");
+    app.wait(500);
+
+    // 2) 별도 세션의 긴급 승인 요청 (긴급 버킷)
+    app.begin("테스트 실행", "claude:ask");
+    app.event(
+        1,
+        Update::Ask(Ask {
+            id: "cmd-1".into(),
+            title: "Bash".into(),
+            detail: "cargo test".into(),
+            risk: None,
+            wants: Wants::Command,
+        }),
+    );
+    app.keys("escape cmd-i");
+    app.wait(500);
+
+    assert!(app.sees("inbox-tab-전체"));
+    assert!(app.sees("inbox-tab-긴급"));
+    assert!(app.sees("inbox-tab-합치기 · PR"));
+    assert!(app.sees("inbox-tab-봇 · 제안"));
+
+    // 긴급 탭: 명령 승인만 보이고 기억 후보는 숨는다.
+    app.click("inbox-tab-긴급");
+    assert!(app.sees("ask-0-허용"));
+    assert!(!app.sees("ask-0-기억하기"));
+
+    // 합치기 · PR 탭: 워크트리 작업의 인라인 diff를 펼쳐 볼 수 있다.
+    app.click("inbox-tab-합치기 · PR");
+    assert!(app.sees("ask-0-합치기"));
+    assert!(app.sees("ask-0-diff"));
+    app.click("ask-0-diff");
+    assert!(app.sees("diff-file-coupon.rs"));
+
+    // 봇 · 제안 탭: 기억 후보만 보인다.
+    app.click("inbox-tab-봇 · 제안");
+    assert!(app.sees("ask-0-기억하기"));
+    assert!(!app.sees("ask-0-허용"));
+
+    // 전체 탭으로 복귀
+    app.click("inbox-tab-전체");
+    assert!(app.sees("ask-0-허용"));
+}
+
+#[gpui::test]
+async fn graph_zoom_fit_and_worktree_folder_name_and_draft_edit(cx: &mut TestAppContext) {
+    let repo = Repo::new("shop");
+    let gh = fake_github(&repo);
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("fix", ISSUE)]);
+    app.view.update(&mut app.cx, |view, _| view.replace_gh(gh));
+    app.tick("2026-12-31T09:00:00");
+    app.wait(300);
+
+    // 워크트리 `/0`에서 도는 이슈 세션이 `0`이 아니라 원래 폴더 이름으로 표시된다.
+    let expected = repo
+        .top()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let labels = app
+        .view
+        .read_with(&app.cx, |v, _| v.all_session_folder_labels());
+    assert!(
+        labels.iter().any(|l| l == &expected) && !labels.iter().any(|l| l == "0"),
+        "워크트리 폴더명이 0이 아니라 {expected}로 표시된다: {labels:?}"
+    );
+
+    // 지도 확대/축소/초기화/맞추기
+    app.keys("escape");
+    assert!(app.sees("graph-zoom-out"));
+    assert!(app.sees("graph-fit"));
+    app.click("graph-zoom-out");
+    let z1 = app.view.read_with(&app.cx, |v, _| v.graph_zoom());
+    assert!(z1 < 1.0, "축소됨: {z1}");
+    app.click("graph-zoom-reset");
+    let z2 = app.view.read_with(&app.cx, |v, _| v.graph_zoom());
+    assert!((z2 - 1.0).abs() < 0.01, "초기화됨: {z2}");
+    app.keys("cmd-=");
+    let z3 = app.view.read_with(&app.cx, |v, _| v.graph_zoom());
+    assert!(z3 > 1.0, "단축키 확대됨: {z3}");
+    app.click("graph-fit");
+    let z4 = app.view.read_with(&app.cx, |v, _| v.graph_zoom());
+    assert!((0.6..=1.0).contains(&z4), "맞추기 범위: {z4}");
+
+    // 새 작업 2단계에서 `글 고치기` 단추로 바로 글 편집 화면으로 돌아온다.
+    app.keys("cmd-n");
+    app.text("테스트 문구");
+    app.keys("enter");
+    assert!(app.sees("draft-edit-prompt"));
+    app.click("draft-edit-prompt");
+    assert_eq!(app.purpose(), Purpose::Compose);
+}
+
+#[gpui::test]
+async fn large_diff_does_not_squish_file_cards_and_supports_collapse_all(cx: &mut TestAppContext) {
+    let repo = Repo::new("diff-large");
+    let mut app = App::open(cx).await;
+    app.view.update(&mut app.cx, |v, cx| {
+        v.set_facts(
+            vec![Fact::Node {
+                address: "claude:seed".into(),
+                agent: "claude".into(),
+                label: "기존".into(),
+                state: "idle".into(),
+                cwd: Some(repo.top().display().to_string()),
+                pid: None,
+                model: None,
+            }],
+            cx,
+        );
+    });
+    app.begin("파일 많이 고치기", "claude:many");
+    for i in 0..12 {
+        let content: String = (0..35)
+            .map(|line| format!("pub fn f_{i}_{line}() -> usize {{ {line} }}\n"))
+            .collect();
+        std::fs::write(repo.top().join(format!("file_{i:02}.rs")), content).unwrap();
+    }
+    app.now();
+    app.click("chat-diff");
+    app.wait(500);
+    assert!(app.sees("diff-modal"));
+    assert!(app.sees("live-diff-toggle-all"));
+
+    // 스크롤 컨테이너 안에서 파일 카드 헤더가 압축되지 않고 정상 높이를 유지해야 한다.
+    let first_header = app
+        .cx
+        .debug_bounds("diff-file-file_00.rs")
+        .expect("첫 파일 헤더가 보여야 한다");
+    assert!(
+        first_header.size.height >= gpui::px(24.0),
+        "파일 헤더가 눌리지 않아야 함: {:?}",
+        first_header.size
+    );
+
+    // 모두 접기를 누르면 카드가 모두 접혀 마지막 파일 헤더까지 바로 보인다.
+    app.click("live-diff-toggle-all");
+    app.now();
+    let last_header = app
+        .cx
+        .debug_bounds("diff-file-file_11.rs")
+        .expect("모두 접기 후 마지막 파일 헤더가 보여야 한다");
+    assert!(
+        last_header.size.height >= gpui::px(24.0),
+        "접힌 파일 헤더도 정상 높이여야 함: {:?}",
+        last_header.size
+    );
+}

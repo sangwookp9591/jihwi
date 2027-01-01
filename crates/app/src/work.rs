@@ -296,6 +296,8 @@ pub(crate) struct Confirm {
     pub hide: Vec<String>,
     /// 줄바꿈을 유지해 보여줄 긴 설명(충돌 풀기 세션의 답 등)
     pub note: Option<String>,
+    /// 합치기·PR 전에 보여줄 파일·줄 단위 코드 diff
+    pub diff: Option<jihwi_core::diff::DiffBundle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2555,6 +2557,7 @@ impl Jihwi {
             handoff,
             hide: Vec::new(),
             note: None,
+            diff: None,
         });
         self.clear_input(window, cx);
     }
@@ -2814,6 +2817,7 @@ impl Jihwi {
             forget: false,
             hide,
             note: None,
+            diff: None,
         }
     }
 
@@ -2906,6 +2910,7 @@ impl Jihwi {
             forget: false,
             hide: Vec::new(),
             note: None,
+            diff: None,
         });
         self.clear_input(window, cx);
         cx.notify();
@@ -3002,6 +3007,7 @@ impl Jihwi {
             forget: false,
             hide,
             note: None,
+            diff: None,
         });
         self.clear_input(window, cx);
         cx.notify();
@@ -3277,7 +3283,16 @@ impl Jihwi {
     }
 
     pub(crate) fn note_shown(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.note_requests(cx.background_executor().now());
+        if self.note_requests(cx.background_executor().now()) {
+            // 0.4초 잠금이 풀릴 때 단추를 다시 그려 비활성 상태를 해제한다.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(415))
+                    .await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+        }
         let ask = self
             .selected_work()
             .filter(|_| self.purpose() == Purpose::Answer)
@@ -3393,14 +3408,27 @@ impl Jihwi {
                 .flex()
                 .items_center()
                 .gap(px(5.0))
-                .px(px(8.0))
+                .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(7.0))
-                .when(active, |el| el.bg(color(theme.selection)))
+                .border_1()
+                .border_color(color(if active { theme.line } else { theme.border }))
+                .bg(color(if active {
+                    theme.selection
+                } else {
+                    theme.background
+                }))
                 .cursor_pointer()
                 .hover(|el| el.bg(color(theme.selection)))
                 .text_size(px(12.0))
                 .line_height(px(16.0))
+        };
+        let key_tag = |k: &'static str| {
+            div()
+                .flex_none()
+                .text_size(px(11.0))
+                .text_color(muted)
+                .child(k)
         };
         let folder_chip_label = draft
             .cwd()
@@ -3428,13 +3456,13 @@ impl Jihwi {
             .to_owned();
         let model_chip_text = match draft.unfit {
             _ if !alone => "모델은 단계마다".to_owned(),
-            true => "모델 선택 필요 ⌘M".to_owned(),
+            true => "모델 선택 필요".to_owned(),
             false => {
                 let eff = effort
                     .as_deref()
                     .map(|e| format!(" {e}"))
                     .unwrap_or_default();
-                format!("{} {}{eff} ⌘M", model.provider.name(), model.name)
+                format!("{} {}{eff}", model.provider.name(), model.name)
             }
         };
 
@@ -3447,10 +3475,40 @@ impl Jihwi {
                 div()
                     .px(px(10.0))
                     .pb(px(6.0))
-                    .text_size(px(16.0))
-                    .line_height(px(22.0))
-                    .line_clamp(4)
-                    .child(draft.prompt.clone()),
+                    .flex()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(16.0))
+                            .line_height(px(22.0))
+                            .line_clamp(4)
+                            .child(draft.prompt.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("draft-edit-prompt")
+                            .debug_selector(|| "draft-edit-prompt".into())
+                            .role(Role::Button)
+                            .aria_label("할 일 글 고치기")
+                            .flex_none()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(color(theme.border))
+                            .text_size(px(11.5))
+                            .text_color(muted)
+                            .cursor_pointer()
+                            .hover(|el| el.bg(color(theme.selection)).text_color(color(theme.text)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.leave_draft(window, cx);
+                                cx.notify();
+                            }))
+                            .child("글 고치기"),
+                    ),
             )
             .child(
                 div()
@@ -3470,7 +3528,8 @@ impl Jihwi {
                                     cx.notify();
                                 }
                             }))
-                            .child(div().max_w(px(150.0)).truncate().child(folder_chip_label)),
+                            .child(div().max_w(px(150.0)).truncate().child(folder_chip_label))
+                            .child(key_tag("▾")),
                     )
                     .when(placed, |el| {
                         el.child(
@@ -3482,9 +3541,10 @@ impl Jihwi {
                                     this.pick_site_panel(&PickSite, window, cx);
                                 }))
                                 .child(format!(
-                                    "위치: {} ⌘⇧G",
+                                    "위치: {}",
                                     site.map_or("시작할 때 고르기", Site::name)
-                                )),
+                                ))
+                                .child(key_tag("⌘⇧G")),
                         )
                     })
                     .when(
@@ -3500,8 +3560,9 @@ impl Jihwi {
                                         div()
                                             .max_w(px(180.0))
                                             .truncate()
-                                            .child(format!("From: {branch_label} ⌘G")),
-                                    ),
+                                            .child(format!("브랜치: {branch_label}")),
+                                    )
+                                    .child(key_tag("⌘G")),
                             )
                         },
                     )
@@ -3517,7 +3578,8 @@ impl Jihwi {
                                     .truncate()
                                     .when(draft.unfit && alone, |d| d.text_color(attention))
                                     .child(model_chip_text),
-                            ),
+                            )
+                            .when(alone, |el| el.child(key_tag("⌘M"))),
                     )
                     .child(
                         chip("draft-chip-grant", draft.panel == DraftPanel::Grants)
@@ -3526,7 +3588,8 @@ impl Jihwi {
                                 this.pick_grant_panel(&PickGrant, window, cx);
                             }))
                             .when(draft.grant == Grant::Full, |el| el.text_color(attention))
-                            .child(format!("권한: {} ⌘⇧P", draft.grant.name())),
+                            .child(format!("권한: {}", draft.grant.name()))
+                            .child(key_tag("⌘⇧P")),
                     )
                     .when(
                         more || methods || !alone || settings.method != Some(Pattern::Alone),
@@ -3537,7 +3600,8 @@ impl Jihwi {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.pick_method_panel(&PickMethod, window, cx);
                                     }))
-                                    .child(format!("처리: {} ⌘⇧M", method_name(draft.method))),
+                                    .child(format!("처리: {}", method_name(draft.method)))
+                                    .child(key_tag("⌘⇧M")),
                             )
                         },
                     )
@@ -3595,14 +3659,14 @@ impl Jihwi {
                         })
                     })
                     .child(
-                        chip("draft-chip-more", false)
+                        chip("draft-chip-more", more)
                             .debug_selector(|| "draft-chip-more".into())
                             .aria_label("자주 바꾸지 않는 것까지 보기")
-                            .text_color(muted)
+                            .text_color(if more { color(theme.text) } else { muted })
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(MoreOptions), cx);
                             })
-                            .child(if more { "접기" } else { "더 보기" }),
+                            .child(if more { "접기 ▴" } else { "더 보기 ▾" }),
                     ),
             )
             .children(draft.reason.clone().filter(|_| alone).map(|reason| {
@@ -4195,111 +4259,201 @@ impl Jihwi {
                 div()
                     .flex_none()
                     .w_full()
-                    .max_w(px(COLUMN))
-                    .mx_auto()
-                    .px(px(20.0))
-                    .pt(px(16.0))
-                    .pb(px(12.0))
-                    // 넓게 볼 때는 머리말에 제목이 있다.
-                    .when(!self.chat_wide, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(self.render_icon(&node.agent, 22.0, theme))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(16.0))
-                                        .line_height(px(21.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(
-                                            node.label
-                                                .lines()
-                                                .next()
-                                                .unwrap_or_default()
-                                                .to_owned(),
-                                        ),
-                                ),
-                        )
-                    })
+                    .border_b_1()
+                    .border_color(color(theme.border))
                     .child(
                         div()
-                            .mt(px(6.0))
-                            .flex()
-                            .items_start()
-                            .gap(px(8.0))
+                            .w_full()
+                            .max_w(px(COLUMN))
+                            .mx_auto()
+                            .px(px(20.0))
+                            .pt(px(14.0))
+                            .pb(px(12.0))
+                            // 넓게 볼 때는 머리말에 제목이 있다.
+                            .when(!self.chat_wide, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(self.render_icon(&node.agent, 22.0, theme))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(16.0))
+                                                .line_height(px(21.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(
+                                                    node.label
+                                                        .lines()
+                                                        .next()
+                                                        .unwrap_or_default()
+                                                        .to_owned(),
+                                                ),
+                                        ),
+                                )
+                            })
                             .child(
-                                small()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h(px(26.0))
-                                    .flex_wrap()
-                                    .child(mark(progress, &node.state, self.glow, theme))
-                                    .child(self.progress_label(node))
-                                    .child(model)
-                                    .child(effort)
-                                    .children(vital.usage.and_then(|usage| usage.percent()).map(
-                                        |p| {
-                                            div()
-                                                .id("context")
-                                                .flex()
-                                                .flex_none()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .aria_label(SharedString::from(format!(
-                                                    "컨텍스트 {p}%"
-                                                )))
-                                                .child(gauge(p, 56.0, theme))
-                                        },
-                                    ))
-                                    // 위험하거나 이상한 것만 여기에 남기고 나머지는 `세션 설정`에 있다.
-                                    .when(work.is_some_and(|w| w.record.spec.unchecked()), |el| {
-                                        el.child(
-                                            div()
-                                                .flex_none()
-                                                .text_color(color(theme.attention))
-                                                .child("모두 허용"),
-                                        )
-                                    })
-                                    .children(
-                                        self.metrics
-                                            .sessions
-                                            .get(&node.address)
-                                            .filter(|m| m.high())
-                                            .map(|m| {
-                                                div()
-                                                    .flex_none()
-                                                    .text_color(color(theme.attention))
-                                                    .child(format!(
-                                                        "CPU {} · 메모리 {}",
-                                                        format_cpu(m.cpu_percent),
-                                                        format_bytes(m.memory_bytes)
-                                                    ))
-                                            }),
+                                div()
+                                    .mt(px(6.0))
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .child(
+                                        small()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .min_h(px(26.0))
+                                            .flex_wrap()
+                                            .child(mark(progress, &node.state, self.glow, theme))
+                                            .child(self.progress_label(node))
+                                            .child(model)
+                                            .child(effort)
+                                            .children(
+                                                vital.usage.and_then(|usage| usage.percent()).map(
+                                                    |p| {
+                                                        div()
+                                                            .id("context")
+                                                            .flex()
+                                                            .flex_none()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .aria_label(SharedString::from(
+                                                                format!("컨텍스트 {p}%"),
+                                                            ))
+                                                            .child(gauge(p, 56.0, theme))
+                                                    },
+                                                ),
+                                            )
+                                            // 위험하거나 이상한 것만 여기에 남기고 나머지는 `세션 설정`에 있다.
+                                            .when(
+                                                work.is_some_and(|w| w.record.spec.unchecked()),
+                                                |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_color(color(theme.attention))
+                                                            .child("모두 허용"),
+                                                    )
+                                                },
+                                            )
+                                            .children(
+                                                self.metrics
+                                                    .sessions
+                                                    .get(&node.address)
+                                                    .filter(|m| m.high())
+                                                    .map(|m| {
+                                                        div()
+                                                            .flex_none()
+                                                            .text_color(color(theme.attention))
+                                                            .child(format!(
+                                                                "CPU {} · 메모리 {}",
+                                                                format_cpu(m.cpu_percent),
+                                                                format_bytes(m.memory_bytes)
+                                                            ))
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when(self.in_git_folder(node.cwd.as_deref()), |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("chat-diff")
+                                                        .debug_selector(|| "chat-diff".into())
+                                                        .role(Role::Button)
+                                                        .aria_label("이 세션의 코드 변경 보기")
+                                                        .flex()
+                                                        .flex_none()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .h(px(26.0))
+                                                        .px(px(9.0))
+                                                        .rounded(px(7.0))
+                                                        .border_1()
+                                                        .border_color(color(theme.border))
+                                                        .bg(color(theme.panel))
+                                                        .text_size(px(12.0))
+                                                        .cursor_pointer()
+                                                        .hover(|el| el.bg(color(theme.selection)))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.open_session_diff(cx);
+                                                        }))
+                                                        .child(crate::frame::icon(
+                                                            crate::frame::Icon::Branch,
+                                                            13.0,
+                                                            theme.muted,
+                                                        ))
+                                                        .child("변경 보기"),
+                                                )
+                                            })
+                                            .when(node.cwd.is_some(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("chat-open-external")
+                                                        .debug_selector(|| {
+                                                            "chat-open-external".into()
+                                                        })
+                                                        .role(Role::Button)
+                                                        .aria_label("외부 앱으로 폴더 열기")
+                                                        .flex()
+                                                        .flex_none()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .h(px(26.0))
+                                                        .px(px(9.0))
+                                                        .rounded(px(7.0))
+                                                        .border_1()
+                                                        .border_color(color(theme.border))
+                                                        .bg(color(theme.panel))
+                                                        .text_size(px(12.0))
+                                                        .cursor_pointer()
+                                                        .hover(|el| el.bg(color(theme.selection)))
+                                                        .on_click(cx.listener(
+                                                            |this,
+                                                             event: &gpui::ClickEvent,
+                                                             _,
+                                                             cx| {
+                                                                let pos = gpui::point(
+                                                                    event.position().x,
+                                                                    event.position().y + px(18.0),
+                                                                );
+                                                                this.open_menu(
+                                                                    pos,
+                                                                    Page::External,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("열기 ▾"),
+                                                )
+                                            })
+                                            .child(self.render_menu_button(theme, cx)),
                                     ),
                             )
-                            .child(self.render_menu_button(theme, cx)),
-                    )
-                    .children(other.map(|asked| {
-                        small()
-                            .text_color(color(theme.attention))
-                            .child(format!("요청한 모델은 {asked}"))
-                    }))
-                    .children(self.troubles.get(&node.address).map(|trouble| {
-                        div()
-                            .mt(px(6.0))
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(color(theme.attention))
-                            .child(trouble.advice())
-                    }))
-                    .children(links)
-                    .children(check)
-                    .children(review),
+                            .children(other.map(|asked| {
+                                small()
+                                    .text_color(color(theme.attention))
+                                    .child(format!("요청한 모델은 {asked}"))
+                            }))
+                            .children(self.troubles.get(&node.address).map(|trouble| {
+                                div()
+                                    .mt(px(6.0))
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(color(theme.attention))
+                                    .child(trouble.advice())
+                            }))
+                            .children(links)
+                            .children(check)
+                            .children(review),
+                    ),
             )
             .child(
                 div()
@@ -4310,6 +4464,7 @@ impl Jihwi {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.works.scroll)
+                    .pt(px(14.0))
                     .pb(px(20.0))
                     .flex()
                     .flex_col()

@@ -7,6 +7,7 @@ mod crew;
 mod crew_map;
 mod desk;
 mod dialog;
+mod diff;
 mod errand;
 mod flow_edit;
 mod flow_make;
