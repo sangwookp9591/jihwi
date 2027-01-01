@@ -105,9 +105,14 @@ impl Jihwi {
     pub(crate) fn can_plan(&self) -> bool {
         self.purpose() == Purpose::Folder
             || self.browsing() && (self.has_run() || self.works.saved_plan.is_some())
+            // 승인이나 봇 화면의 아래 줄도 이 키로 작업을 보라고 안내한다.
+            || self.on_page() && self.has_run()
     }
 
     pub(crate) fn plan_work(&mut self, _: &PlanWork, window: &mut Window, cx: &mut Context<Self>) {
+        if self.on_page() && self.has_run() && !self.leave_page(window, cx) {
+            return;
+        }
         if self.browsing() && self.has_run() {
             self.works.calm();
             self.show_run(window, cx);

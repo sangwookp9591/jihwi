@@ -156,6 +156,7 @@ struct Shape {
     title: String,
     /// 봇이나 단계의 종류
     who: String,
+    bot: Option<String>,
     /// 상태와 걸린 시간
     note: String,
     ink: u32,
@@ -308,12 +309,14 @@ impl Jihwi {
                 Some(bot) => self.bot_name(bot),
                 None => String::new(),
             },
+            bot: node.bot.clone(),
             note: match node.kind {
                 _ if node.debate => "셋이 토론".into(),
                 Kind::Agent if !node.choices.is_empty() => node.choices.join(" / "),
                 Kind::Agent if !node.check.is_empty() => {
                     format!("확인: {}", node.check.replace('\n', " "))
                 }
+                Kind::Agent if flow.sends_back(node) => "문제를 찾으면 돌려보냄".into(),
                 Kind::Agent if node.read_only => "파일을 고치지 않음".into(),
                 Kind::Command => node.command.replace('\n', " "),
                 _ => String::new(),
@@ -332,8 +335,8 @@ impl Jihwi {
 
     fn replayed(&self, run: &Run, theme: Theme) -> Vec<Shape> {
         let now = Timestamp::now().as_second();
-        let steps = run.plan.steps.iter().zip(&run.parts);
-        let shapes = steps.map(|(step, part)| {
+        let steps = run.plan.steps.iter().zip(&run.parts).enumerate();
+        let shapes = steps.map(|(index, (step, part))| {
             let ink = match &part.phase {
                 Phase::Failed(_) => theme.danger,
                 Phase::Doubtful(_) => theme.attention,
@@ -341,8 +344,10 @@ impl Jihwi {
                 phase if phase.active() => theme.active,
                 _ => theme.muted,
             };
-            let mut note = vec![part.phase.label().to_owned()];
-            if let Some(choice) = &part.choice {
+            let mut note = vec![run.state(index).to_owned()];
+            if let Some(choice) = &part.choice
+                && !note[0].ends_with(choice)
+            {
                 note.push(choice.clone());
             }
             if part.attempts > 0 && !part.phase.done() {
@@ -359,6 +364,7 @@ impl Jihwi {
                     Some(bot) => self.bot_name(bot),
                     None => String::new(),
                 },
+                bot: step.flow.bot.clone(),
                 note: note.join(" · "),
                 ink,
                 faded: matches!(part.phase, Phase::Skipped | Phase::Waiting),
@@ -1237,8 +1243,12 @@ impl Jihwi {
                         ))
                     })
                     .when(roomy, |el| {
-                        let tile = tile(shape.part.icon(), hue, 34.0);
-                        el.child(tile.when(shape.faded, |el| el.opacity(0.5)))
+                        let face = match &shape.bot {
+                            Some(bot) => self.render_avatar(bot, 34.0, theme),
+                            None => tile(shape.part.icon(), hue, 34.0).into_any_element(),
+                        };
+                        let dim = if shape.faded { 0.5 } else { 1.0 };
+                        el.child(div().flex_none().opacity(dim).child(face))
                     })
                     .child(
                         div()
@@ -1420,7 +1430,7 @@ impl Jihwi {
                     ));
                     more.push((
                         "끝나면",
-                        "승인 화면에서 묻고, 사람이 누르면 새 브랜치를 올려 PR을 만듭니다.".into(),
+                        "승인 화면에서 묻고, 사람이 누르면 새 브랜치를 올려 PR을 만듭니다. 올린 뒤에도 1분마다 읽어 CI 실패, 충돌, 리뷰를 세션에 다시 맡깁니다.".into(),
                     ));
                 }
                 return (trigger.name().into(), more);
@@ -1604,7 +1614,7 @@ impl Jihwi {
         match &part.phase {
             Phase::Failed(reason) => more.push(("실패한 이유", clip(reason))),
             Phase::Doubtful(reason) => more.push(("사람이 정할 것", clip(reason))),
-            phase => more.push(("상태", phase.label().into())),
+            _ => more.push(("상태", run.state(at).into())),
         }
         for from in run.sources(at) {
             let before = &run.parts[from].result;

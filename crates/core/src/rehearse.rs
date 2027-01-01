@@ -150,7 +150,11 @@ fn walk(plan: &Plan, picks: Vec<(usize, String)>) -> Result<Path> {
                 }
                 Action::Start { seat, who, .. } | Action::Send { seat, who, .. } => {
                     calls += 1;
-                    let said = run.part_at(seat).and_then(pick);
+                    // 갈림길이 아닌 검토 단계는 통과한 것으로 본다.
+                    let said = run.part_at(seat).and_then(|part| {
+                        let first = || run.choices(part).first().cloned();
+                        pick(part).cloned().or_else(first)
+                    });
                     let said = said.map(|p| format!("\n선택: {p}")).unwrap_or_default();
                     run.answered(seat, who, Ok(format!("미리 돌려 봄{said}")))
                 }
@@ -251,6 +255,26 @@ when = { step = "judge", is = "고침" }
         assert_eq!(steps, [vec![0, 1], vec![0]]);
         assert_eq!(made.paths[0].calls, 2);
         assert!(made.notes.is_empty(), "{:?}", made.notes);
+    }
+
+    #[test]
+    fn a_step_that_reviews_a_change_is_walked_to_the_end() {
+        let made = look(
+            "[[steps]]
+key = \"fix\"
+title = \"고치기\"
+task = \"고쳐\"
+[[steps]]
+key = \"look\"
+title = \"검토\"
+task = \"봐\"
+after = [\"fix\"]
+reviews = [\"fix\"]
+read_only = true
+",
+        );
+        assert_eq!(made.paths.len(), 1);
+        assert_eq!((made.paths[0].calls, made.paths[0].waits), (2, 0));
     }
 
     #[test]

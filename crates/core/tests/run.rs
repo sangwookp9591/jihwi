@@ -9,6 +9,7 @@ use std::{
 
 use jihwi_core::{
     plan::{Assigned, DEBATERS, Kind, Pattern, Piece, Plan},
+    pull::{Fixing, Watch},
     review::Verdict,
     routing::{Duty, Rules, Topic},
     run::{Action, Journal, MAX_ATTEMPTS, Merging, Phase, ROUNDS, Run, STUCK},
@@ -289,8 +290,15 @@ fn steps_run_in_order_and_each_sees_the_one_before() {
     drop(world);
     let results = run.results();
     assert_eq!(results.len(), 1, "마지막 결과에 앞의 것이 들어 있다");
+    let told = "샌드박스에 막혀 실행되지 않으면 우회하지 말고";
+    assert!(seen.iter().all(|p| p.contains(told)), "앱이 다시 확인한다");
     let (repo, grounds) = (run.repo.unwrap(), folder.0.join("grounds"));
-    assert!(repo.summary(&results).unwrap().unwrap().contains("2 files"));
+    assert!(
+        repo.summary("HEAD", &results)
+            .unwrap()
+            .unwrap()
+            .contains("2 files")
+    );
     let clash = repo.merge(&results, "합침", &grounds.join("merge"), |_| Ok(None));
     assert_eq!(clash.unwrap(), None);
     assert!(top.join("a.txt").exists() && top.join("b.txt").exists());
@@ -969,7 +977,12 @@ fn a_conflict_is_resolved_on_top_of_the_users_commit() {
     );
     let results = world.run.results();
     assert_eq!(results.len(), 1);
-    assert!(repo.summary(&results).unwrap().unwrap().contains("2 files"));
+    assert!(
+        repo.summary("HEAD", &results)
+            .unwrap()
+            .unwrap()
+            .contains("2 files")
+    );
     assert_eq!(
         repo.merge(&results, "합침", &place, |_| Ok(None)).unwrap(),
         None
@@ -979,6 +992,82 @@ fn a_conflict_is_resolved_on_top_of_the_users_commit() {
     assert!(top.join("a.txt").exists() && top.join("theirs.txt").exists());
     drop(world);
     assert_eq!(tries, 2);
+}
+
+#[test]
+fn a_problem_in_a_pull_request_is_fixed_on_top_of_it() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut world = World::new(plan(vec![piece("a", &[], "test -f a.txt")]), &top, |turn| {
+        if title(turn) == "a" {
+            std::fs::write(turn.cwd.join("a.txt"), "a").unwrap();
+        } else {
+            assert!(turn.cwd.join("a.txt").exists(), "PR 위에서 시작한다");
+            assert!(
+                turn.cwd.join("theirs.txt").exists(),
+                "최신 브랜치와 합쳐 있다"
+            );
+            assert!(turn.prompt.contains("PR #7") && turn.prompt.contains("panicked"));
+            std::fs::write(turn.cwd.join("a.txt"), "고침").unwrap();
+        }
+        Some(Ok("끝".into()))
+    });
+    world.go();
+    let (rules, free) = (Rules::default(), HashMap::new());
+    let models = [Choice {
+        provider: Provider::Claude,
+        model: "opus".into(),
+        name: "opus".into(),
+        efforts: vec!["medium".into()],
+    }];
+    let base = git(&top, &["rev-parse", "HEAD"]);
+    let again = |run: &mut Run, base: &str| {
+        run.rework(
+            Fixing::Checks,
+            "panicked",
+            base.into(),
+            &rules,
+            &models,
+            &free,
+        )
+    };
+    assert!(!again(&mut world.run, &base), "올린 PR이 없다");
+
+    // 단계의 커밋을 하나로 묶어 올렸다.
+    let tree = format!("{}^{{tree}}", world.run.results()[0]);
+    let head = git(&top, &["commit-tree", &tree, "-p", &base, "-m", "PR"]);
+    world.run.watch = Some(Watch {
+        number: 7,
+        head: head.clone(),
+        parts: 1,
+        ..Watch::default()
+    });
+    world.run.leave_seats();
+    assert!(world.run.resting() && !world.run.reworked());
+    std::fs::write(top.join("theirs.txt"), "남의 것").unwrap();
+    git(&top, &["add", "-A"]);
+    git(&top, &["commit", "-qm", "남의 것"]);
+    let base = git(&top, &["rev-parse", "HEAD"]);
+    assert!(again(&mut world.run, &base));
+    assert!(!world.run.resting() && !again(&mut world.run, &base));
+
+    let mut dropped = world.run.clone();
+    dropped.drop_rework();
+    assert!(dropped.resting() && dropped.parts.len() == 1);
+
+    world.go();
+    assert_eq!(world.phases(), [&Phase::Passed, &Phase::Passed]);
+    assert!(world.run.reworked());
+    let (commit, onto) = world.run.rework_result().unwrap();
+    assert_eq!(onto, base);
+    assert_eq!(world.run.results(), std::slice::from_ref(&commit));
+    let start = world.run.rework_start().unwrap();
+    let names = git(&top, &["diff", "--name-only", start, &commit]);
+    assert_eq!(names, "a.txt", "세션이 바꾼 것만 보인다");
+
+    let text = serde_json::to_string(&world.run).unwrap();
+    let back: Run = serde_json::from_str(&text).unwrap();
+    assert!(back.restore().reworked(), "앱을 다시 켜도 이어진다");
 }
 
 #[test]
@@ -1391,4 +1480,157 @@ fn older_merge_settings_are_still_read() {
         assert_eq!(serde_json::to_string(&merging).unwrap(), text);
     }
     assert!(serde_json::from_str::<Merging>("\"auto\"").is_err());
+}
+
+/// 이슈 예시를 돌린다. `judge`는 몇 번째 검토인지 받아 답을 돌려준다. `old`가 있으면 그 실행을
+/// 검토부터 다시 한다.
+fn handle(
+    top: &Path,
+    old: Option<&Run>,
+    judge: fn(usize) -> &'static str,
+) -> (Run, Vec<(String, String)>) {
+    let models = [
+        (Provider::Claude, "opus"),
+        (Provider::Codex, "gpt-6.3-astra"),
+    ]
+    .map(|(provider, model)| Choice {
+        provider,
+        model: model.into(),
+        name: model.into(),
+        efforts: vec!["medium".into()],
+    });
+    let made = jihwi_core::workflow::issue_example(top.to_owned(), "test -f 고침.txt");
+    let fire = Fire {
+        workflow: "issue-to-pr".into(),
+        ..Fire::default()
+    };
+    let rules = Rules::default();
+    let plan = made
+        .flow
+        .plan(&fire, &[], &rules, &models, &HashMap::new())
+        .unwrap();
+    let (mut seen, mut judged) = (Vec::new(), 0);
+    let mut world = World::new(plan, top, |turn| {
+        let name = title(turn);
+        seen.push((name.clone(), turn.prompt.to_owned()));
+        Some(Ok(match name.as_str() {
+            "이슈 살펴보기" => "맞음\n\n선택: 고치기".into(),
+            "고친 것 검토" => {
+                judged += 1;
+                let work = std::fs::read_to_string(turn.cwd.join("고침.txt")).unwrap();
+                assert_eq!(work.lines().count(), judged, "고친 것 위에 고친다");
+                judge(judged).into()
+            }
+            _ => {
+                let file = turn.cwd.join("고침.txt");
+                let old = std::fs::read_to_string(&file).unwrap_or_default();
+                std::fs::write(file, format!("{old}고침\n")).unwrap();
+                "고쳤음".into()
+            }
+        }))
+    });
+    if let Some(old) = old {
+        world.run = old.again("r2".into(), 3, Repo::find(top));
+        world.grounds = top.with_file_name("again");
+    }
+    world.go();
+    let run = world.run.clone();
+    drop(world);
+    (run, seen)
+}
+
+#[test]
+fn a_problem_found_by_a_review_step_goes_back_to_the_step_that_made_it() {
+    let folder = folder();
+    let top = repo(&folder);
+    let (mut run, seen) = handle(&top, None, |n| match n {
+        1 => "`make`를 놓침\n\n선택: 고치기",
+        _ => "모두 풀림\n\n선택: 통과",
+    });
+    let names: Vec<&str> = seen.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "이슈 살펴보기",
+            "고치고 테스트 더하기",
+            "고친 것 검토",
+            "고치고 테스트 더하기",
+            "고친 것 검토"
+        ]
+    );
+    assert!(seen[3].1.contains("`make`를 놓침"), "찾은 문제를 전한다");
+    assert!(seen[4].1.contains("풀렸는지 먼저 확인"));
+    assert!(run.done() && run.changed());
+    assert_eq!(run.state(3), "검토 통과");
+    let mut older = run.clone();
+    older.parts[3].choice = None;
+    assert_eq!(
+        older.state(3),
+        "답함",
+        "고르지 않은 것을 통과로 적지 않는다"
+    );
+    assert_eq!(run.judgments().len(), 1);
+    assert!(run.judgments()[0].1.contains("모두 풀림"));
+    assert_eq!(run.results().len(), 1);
+    let commit = run.results()[0].clone();
+    assert_eq!(
+        git(&top, &["show", &format!("{commit}:고침.txt")]),
+        "고침\n고침"
+    );
+    let proofs = run.take_proofs();
+    let judged = proofs.iter().filter(|p| p.kind == "검토");
+    assert_eq!(judged.map(|p| p.ok).collect::<Vec<_>>(), [false, true]);
+}
+
+#[test]
+fn a_review_that_keeps_finding_problems_stops_for_a_person() {
+    let folder = folder();
+    let top = repo(&folder);
+    let (mut run, seen) = handle(&top, None, |_| "아직 틀림\n\n선택: 고치기");
+    assert_eq!(seen.len(), 5, "한 번만 스스로 돌려보낸다");
+    assert!(matches!(&run.parts[3].phase, Phase::Doubtful(why) if why.contains("아직 틀림")));
+    assert!(!run.done(), "사람이 정하기 전에는 끝나지 않는다");
+    let mut again = run.clone();
+    assert!(again.retry(3));
+    assert_eq!(again.parts[2].phase, Phase::Waiting, "고치기부터 다시 한다");
+    assert_eq!(again.parts[3].phase, Phase::Waiting);
+    let mut told = run.clone();
+    told.halted = true;
+    assert!(told.object("더 짧게"), "멈춘 검토에도 할 말을 덧붙인다");
+    let ground = Ground {
+        cwd: top.clone(),
+        conflicts: Vec::new(),
+        start: None,
+    };
+    let (mut made, ready) = (Vec::new(), told.start_ready(usize::MAX, 0));
+    for action in ready {
+        if let Action::Prepare { part, turn, .. } = action {
+            made.extend(told.prepared(part, turn, Ok(ground.clone())));
+        }
+    }
+    let sent = made.iter().find_map(|a| match a {
+        Action::Start { prompt, .. } | Action::Send { prompt, .. } => Some(prompt),
+        _ => None,
+    });
+    let sent = sent.expect("껐다 켜서 멈춰 있어도 시작한다");
+    assert!(sent.contains("더 짧게") && sent.contains("아직 틀림"));
+    assert!(run.accept(3) && run.done());
+    assert!(run.object(""), "받아들인 뒤에도 마음을 바꿀 수 있다");
+    assert!(!run.done() && run.parts[2].phase == Phase::Waiting);
+}
+
+#[test]
+fn a_review_done_again_later_still_builds_on_the_old_fix() {
+    let folder = folder();
+    let top = repo(&folder);
+    let (old, _) = handle(&top, None, |_| "괜찮음\n\n선택: 통과");
+    let (run, seen) = handle(&top, Some(&old), |n| match n {
+        1 => "빠진 것이 있음\n\n선택: 고치기",
+        _ => "풀림\n\n선택: 통과",
+    });
+    assert_eq!(seen.len(), 3, "검토, 고치기, 검토");
+    assert!(run.done());
+    let commit = run.results()[0].clone();
+    let made = git(&top, &["show", &format!("{commit}:고침.txt")]);
+    assert_eq!(made, "고침\n고침");
 }

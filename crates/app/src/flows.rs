@@ -45,6 +45,9 @@ use crate::{
     work::{Confirm, Mode, Purpose, shorten},
 };
 
+/// 해석하지 못한 워크플로우나 봇 파일을 알리는 말
+const UNREAD: &str = "읽지 못한 파일";
+
 /// 사람이 앱에서 직접 시작함
 pub(crate) const BY_HAND: &str = "직접 시작";
 /// 끝맺지 않은 실행이 이만큼 쌓이면 더 시작하지 않는다.
@@ -173,6 +176,8 @@ pub(crate) struct Flows {
     pub gh: Gh,
     /// 워크플로우마다 이슈를 마지막으로 읽은 결과
     pub lookouts: HashMap<String, Lookout>,
+    /// 작업마다 PR을 읽는 일
+    pub glances: HashMap<String, crate::pulls::Glance>,
     draft: DraftTask,
     pub want: Want,
     pub way: Way,
@@ -226,6 +231,7 @@ impl Default for Flows {
             ready: false,
             gh: Gh::default(),
             lookouts: HashMap::new(),
+            glances: HashMap::new(),
             draft: Arc::new(workflow::draft),
             want: Want::Edit,
             way: Way::default(),
@@ -430,10 +436,12 @@ impl Jihwi {
         }
         self.flows.bots = bots;
         if !broken.is_empty() && (first || broken != self.flows.broken) {
-            self.works.warning = Some(Alert::failed(format!(
-                "읽지 못한 파일: {}",
-                broken.join(". ")
-            )));
+            self.works.warning = Some(Alert::failed(format!("{UNREAD}: {}", broken.join(". "))));
+        }
+        // 고친 파일을 아직 못 읽는 것처럼 보이지 않게 지난 알림을 거둔다.
+        let told = |w: &Alert| w.starts_with(UNREAD);
+        if broken.is_empty() && self.works.warning.as_ref().is_some_and(told) {
+            self.works.warning = None;
         }
         self.flows.broken = broken;
         if let Some(shown) = shown {
@@ -694,6 +702,7 @@ impl Jihwi {
         }
         self.fire_schedules(now);
         self.watch_issues(cx);
+        self.watch_pulls(cx);
         self.errand_tick(now, cx);
         self.read_candidates();
         self.sync_bots(cx);
@@ -805,6 +814,11 @@ impl Jihwi {
         self.all_runs().filter(ours)
     }
 
+    /// 올린 PR만 지켜보는 실행은 폴더와 세션을 쓰지 않아 세지 않는다.
+    pub(crate) fn open_runs_of(&self, id: &str) -> usize {
+        self.runs_of(id).filter(|r| !r.resting()).count()
+    }
+
     /// 사람을 기다리는 실행은 다음 실행을 막지 않는다.
     pub(crate) fn flow_busy(&self, id: &str) -> bool {
         self.runs_of(id).any(|r| r.active() || r.waits_for_room())
@@ -848,7 +862,7 @@ impl Jihwi {
         let flow = self.flows.list.iter().find(|f| f.id == fire.workflow);
         let flow = flow.context("없는 워크플로우")?;
         anyhow::ensure!(
-            self.runs_of(&flow.id).count() < OPEN_RUNS,
+            self.open_runs_of(&flow.id) < OPEN_RUNS,
             "끝맺지 않은 실행이 {OPEN_RUNS}개라 시작하지 않음. ⌘P에서 합치거나 버리세요"
         );
         anyhow::ensure!(
@@ -875,6 +889,7 @@ impl Jihwi {
         let made = root.clone();
         self.begin_with(
             root,
+            fire.issue.is_some(),
             move |id, repo| {
                 let mut run = Run::new(id, plan, made, repo);
                 run.origin = Some(origin);
@@ -900,6 +915,7 @@ impl Jihwi {
         );
         self.begin_with(
             old.root.clone(),
+            old.issue().is_some(),
             move |id, repo| {
                 let mut run = old.again(id, from, repo);
                 run.plan.assign(&rules, &models, &budgets);
@@ -911,6 +927,8 @@ impl Jihwi {
                     told: false,
                     reply: None,
                     pull: None,
+                    dropped: None,
+                    kept: false,
                     ..origin
                 });
                 run
@@ -949,7 +967,8 @@ impl Jihwi {
         let Some(origin) = &run.origin else {
             return;
         };
-        self.log_flow(run, Some(merged));
+        // PR을 지켜보는 동안에는 아직 끝나지 않았다.
+        self.log_flow(run, (!merged || run.watch.is_none()).then_some(merged));
         if let (false, Some(library)) = (origin.external, &self.flows.library) {
             for (step, part) in run.plan.steps.iter().zip(&run.parts) {
                 if let Some(bot) = step.flow.bot.as_ref().filter(|_| part.phase.done())
@@ -1023,7 +1042,10 @@ impl Jihwi {
     fn settle_flows(&mut self, cx: &mut Context<Self>) {
         let failed = |r: &Run| {
             let stuck = !r.halted && !r.active() && !r.waits_for_room();
-            stuck && r.parts.iter().any(|p| matches!(p.phase, Phase::Failed(_)))
+            // 올린 PR을 고치다 실패한 것은 이슈의 실패가 아니다.
+            stuck
+                && r.watch.is_none()
+                && r.parts.iter().any(|p| matches!(p.phase, Phase::Failed(_)))
         };
         let told: Vec<Run> = self
             .runs
@@ -1045,7 +1067,7 @@ impl Jihwi {
         }
         let end = self.all_runs().find_map(|r| {
             let origin = r.origin.as_ref()?;
-            if !r.done() || self.runs.tried(&r.id) || self.confirming(&r.id) {
+            if !r.done() || r.watch.is_some() || self.runs.tried(&r.id) || self.confirming(&r.id) {
                 None
             } else if !r.changed() {
                 Some((r.id.clone(), End::Discard))
@@ -1080,10 +1102,19 @@ impl Jihwi {
     /// 설정한 범위 안의 요청이면 사람 대신 허락한다.
     pub(crate) fn may_allow(&self, place: &Place, ask: &Ask, cwd: &std::path::Path) -> bool {
         // 격리하지 않은 폴더의 수정은 되돌릴 수 없으므로 사람이 정한다.
-        self.run_of(place)
-            .filter(|r| r.repo.is_some())
-            .and_then(|r| r.origin.as_ref())
-            .is_some_and(|origin| ask.harmless(origin.auto, cwd))
+        let Some(run) = self.run_of(place).filter(|r| r.repo.is_some()) else {
+            return false;
+        };
+        let Some(origin) = &run.origin else {
+            return false;
+        };
+        let check = || {
+            let step = run.parts.iter().position(|p| p.seat == Some(place.seat))?;
+            run.plan.steps[step].check.as_deref()
+        };
+        ask.harmless(origin.auto, cwd)
+            || origin.auto != jihwi_core::run::Auto::Ask
+                && check().is_some_and(|c| ask.is_check(c, cwd))
     }
 
     // 여기부터 화면의 조작

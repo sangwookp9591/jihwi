@@ -356,6 +356,8 @@ pub(crate) enum Mode {
     Crew,
     /// 이 폴더의 QA에 알려 줄 것을 적는다. QA가 더하자고 한 것을 고치는 중이면 `true`다.
     Guide(String, bool),
+    /// 검토를 읽고 고친 단계를 다시 시키며 할 말을 덧붙인다. 작업의 ID를 지닌다.
+    Object(String),
     Check {
         address: String,
         cwd: PathBuf,
@@ -393,6 +395,7 @@ pub enum Purpose {
     Inbox,
     Crew,
     Guide,
+    Object,
     Flows,
 }
 
@@ -878,6 +881,7 @@ impl Jihwi {
             Mode::Inbox => Purpose::Inbox,
             Mode::Crew => Purpose::Crew,
             Mode::Guide(..) => Purpose::Guide,
+            Mode::Object(_) => Purpose::Object,
             Mode::Browse if self.detail != Detail::Open => Purpose::Find,
             Mode::Browse => self.purpose_in_chat(),
         }
@@ -1248,6 +1252,7 @@ impl Jihwi {
             Purpose::Inbox => self.inbox_risk().unwrap_or_default(),
             Purpose::Crew => self.crew_placeholder(),
             Purpose::Guide => "예: npm run dev, http://localhost:3000/cart. 비우면 지웁니다".into(),
+            Purpose::Object => "예: 더 짧게. 비우면 검토가 한 말만 보냅니다".into(),
             Purpose::Processes => "프로세스 이름이나 PID로 찾기".into(),
             Purpose::Bot => "세션 전체에 대해 묻기. @를 치면 그 세션에 바로 보냅니다".into(),
             Purpose::Run if self.doubtful_row().is_some() => {
@@ -1291,6 +1296,7 @@ impl Jihwi {
             Purpose::Inbox => self.enter_inbox(window, cx),
             Purpose::Crew => self.submit_crew(&text, window, cx),
             Purpose::Guide => self.finish_guide(&text, window, cx),
+            Purpose::Object => self.object_run(&text, window, cx),
             Purpose::Run => self.enter_run(window, cx),
             Purpose::Runs => self.open_run(cx),
             Purpose::Instruct if text.is_empty() => {
@@ -4251,6 +4257,7 @@ impl Jihwi {
                 })
         });
         let review = self.render_review(node, theme, cx);
+        let talks = self.render_talks(node, theme, cx);
         div()
             .size_full()
             .flex()
@@ -4276,7 +4283,7 @@ impl Jihwi {
                                         .flex()
                                         .items_center()
                                         .gap(px(10.0))
-                                        .child(self.render_icon(&node.agent, 22.0, theme))
+                                        .child(self.render_node_icon(node, 22.0, theme))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -4450,6 +4457,7 @@ impl Jihwi {
                                     .text_color(color(theme.attention))
                                     .child(trouble.advice())
                             }))
+                            .children(talks)
                             .children(links)
                             .children(check)
                             .children(review),

@@ -102,9 +102,17 @@ fn question_ask(id: String, questions: Vec<Question>) -> Ask {
     }
 }
 
+/// 물을 때 보일 글의 길이. 못 본 것을 허용하지 않게 웬만한 명령은 다 들어가야 한다.
+const LIMIT: usize = 20_000;
+
+/// 다 보이지 못하는 명령은 위험한 낱말이 없어도 그냥 허용하지 못하게 한다.
+fn command_risk(command: &str) -> Option<String> {
+    let long = || command.chars().nth(LIMIT).map(|_| "긴 명령".to_owned());
+    risk(command).or_else(long)
+}
+
 /// 화면에 다 보여줄 수 없는 긴 입력을 자른다. 잘렸다는 것이 보여야 한다.
 fn clip(text: &str) -> String {
-    const LIMIT: usize = 1500;
     match text.char_indices().nth(LIMIT) {
         Some((end, _)) => format!(
             "{}\n… ({}자 더 있음)",
@@ -313,7 +321,8 @@ impl Driver for Claude {
 /// 한 줄 요약, 승인할 때 보여줄 전체 내용, 위험한 낱말
 pub(crate) fn claude_tool(name: &str, input: &Value) -> (String, String, Option<String>) {
     if let Some(command) = text(input, "command") {
-        return (command.clone(), clip(&command), risk(&command));
+        let risk = command_risk(&command);
+        return (command.clone(), clip(&command), risk);
     }
     if name == QUESTION {
         let asked = questions(&input["questions"]);
@@ -495,7 +504,12 @@ impl Driver for Codex {
             let ask = match method {
                 "item/commandExecution/requestApproval" => {
                     let command = text(params, "command").or(reason).unwrap_or_default();
-                    Some(("명령 실행", clip(&command), risk(&command), Wants::Command))
+                    Some((
+                        "명령 실행",
+                        clip(&command),
+                        command_risk(&command),
+                        Wants::Command,
+                    ))
                 }
                 "item/fileChange/requestApproval" => {
                     let (change, files) = match self.changes.get(item).cloned() {
@@ -825,7 +839,7 @@ impl Driver for Agy {
                     .insert(key.clone(), (id.clone(), params["options"].clone()));
                 updates.push(Update::Ask(Ask {
                     id: key,
-                    risk: risk(command.as_deref().unwrap_or(&title)),
+                    risk: command_risk(command.as_deref().unwrap_or(&title)),
                     title: text(call, "name").unwrap_or(title),
                     detail: clip(&detail),
                     wants: match command {

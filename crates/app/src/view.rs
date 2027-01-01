@@ -133,6 +133,9 @@ pub struct Jihwi {
     pub(crate) works: Works,
     pub(crate) runs: Runs,
     pub vitals: HashMap<String, Vital>,
+    /// 하위 세션마다 시킨 쪽과 주고받은 횟수
+    pub talks: jihwi_core::talk::Talks,
+    pub(crate) traces: crate::trace::Traces,
     /// 서비스 이름과 아이콘 파일
     pub icons: HashMap<&'static str, PathBuf>,
     pub(crate) checks: HashMap<String, Check>,
@@ -260,6 +263,8 @@ impl Jihwi {
             works: Works::default(),
             runs: Runs::default(),
             vitals: HashMap::new(),
+            talks: HashMap::new(),
+            traces: Default::default(),
             icons: HashMap::new(),
             checks: HashMap::new(),
             answered: HashSet::new(),
@@ -647,7 +652,7 @@ impl Jihwi {
             | Purpose::Processes
             | Purpose::Bot => true,
             Purpose::Inbox => self.query.is_empty(),
-            Purpose::Flows | Purpose::Crew | Purpose::Guide => false,
+            Purpose::Flows | Purpose::Crew | Purpose::Guide | Purpose::Object => false,
         }
     }
 
@@ -1077,6 +1082,7 @@ impl Jihwi {
             Purpose::Confirm
                 | Purpose::Check
                 | Purpose::Guide
+                | Purpose::Object
                 | Purpose::Planning
                 | Purpose::EditStep
                 | Purpose::EditCheck
@@ -1191,7 +1197,10 @@ impl Jihwi {
         }
         if self.palette.is_none() && self.in_dialog() {
             // 적던 글이 있어도 취소는 한 번에 닫는다.
-            self.works.mode = Mode::Browse;
+            self.works.mode = match self.works.mode {
+                Mode::Object(_) => Mode::Inbox,
+                _ => Mode::Browse,
+            };
             self.clear_input(window, cx);
         } else if self.palette.take().is_some() || !self.query.is_empty() {
             self.clear_input(window, cx);
@@ -2054,7 +2063,9 @@ impl Jihwi {
         let percent = vital.usage.and_then(|u| u.percent());
         let proc_metrics = self.metrics.sessions.get(&node.address).copied();
         let status = self.progress_label(node);
+        let (talk, talk_spoken) = self.talk_badge(&node.address).unzip();
         let spoken = [
+            talk_spoken.unwrap_or_default(),
             service(&node.agent).to_owned(),
             model.clone(),
             effort.clone(),
@@ -2080,6 +2091,8 @@ impl Jihwi {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
+        let talks = talk.is_some();
+        let line = talk.unwrap_or_else(|| facts.join("  "));
         let label = one_line(&node.label);
         let dim = if self.matches(placed) { 1.0 } else { 0.3 };
         let id = SharedString::from(format!("node-{}", node.address));
@@ -2157,7 +2170,7 @@ impl Jihwi {
                     this.menu_of(index, event.position, window, cx)
                 }),
             )
-            .child(self.render_icon(&node.agent, (24.0 * z).clamp(16.0, 26.0), theme))
+            .child(self.render_node_icon(node, (24.0 * z).clamp(16.0, 26.0), theme))
             .child(
                 div()
                     .flex_1()
@@ -2234,13 +2247,14 @@ impl Jihwi {
                                     .text_color(color(status_ink))
                                     .child(status),
                             )
-                            .children(proc_metrics.filter(|m| m.run_time > 0).map(|m| {
+                            .children(proc_metrics.filter(|m| m.run_time > 0 && !talks).map(|m| {
                                 div()
                                     .flex_none()
                                     .text_color(color(theme.muted))
                                     .child(format_duration(m.run_time))
                             }))
-                            .child(div().flex_1().min_w_0().truncate().child(facts.join("  ")))
+                            // 자리가 좁아 소통이 있으면 폴더 대신 보인다.
+                            .child(div().flex_1().min_w_0().truncate().child(line))
                             .children(percent.map(|p| gauge(p, 20.0, theme))),
                     ),
             )
@@ -2354,6 +2368,10 @@ impl Jihwi {
                 .child(div().flex_none().text_color(color(theme.muted)).child(note))
         });
 
+        let talks = match self.chats() {
+            true => None,
+            false => self.render_talks(node, theme, cx),
+        };
         let closing = self.detail == Detail::Closing;
         let animation = if closing {
             (
@@ -2432,6 +2450,7 @@ impl Jihwi {
                                 .child(div().flex_1().min_w_0().child(value))
                         },
                     )))
+                    .children(talks)
                     .child(div().flex().flex_col().children(relations)),
             };
         Some(body.with_animation(animation.0, animation.1, move |el, t| {
@@ -2574,7 +2593,7 @@ impl Jihwi {
                     let folder = self.place_name(node).unwrap_or_default();
                     let label = one_line(&node.label);
                     line.aria_label(SharedString::from(label.clone()))
-                        .child(self.render_icon(&node.agent, 16.0, theme))
+                        .child(self.render_node_icon(node, 16.0, theme))
                         .child(div().flex_1().min_w_0().truncate().child(label))
                         .child(
                             div()
@@ -2699,6 +2718,7 @@ impl Jihwi {
             }
             Purpose::Check => return vec![enter("실행"), close],
             Purpose::Guide => return vec![enter("저장"), close],
+            Purpose::Object => return vec![enter("다시 고치기"), close],
             Purpose::Inbox => {
                 let (yes, no): (ActionOf, ActionOf) = (
                     || Box::new(crate::command::Approve),
@@ -2731,10 +2751,10 @@ impl Jihwi {
                     arrows("↑↓", "항목"),
                     arrows(
                         "←→",
-                        if self.crew.leaf == crate::desk::Leaf::Setup {
-                            "바꾸기"
-                        } else {
-                            "단추"
+                        match self.crew.leaf {
+                            crate::desk::Leaf::Setup => "바꾸기",
+                            crate::desk::Leaf::Activity => "추려 보기",
+                            _ => "단추",
                         },
                     ),
                     enter(if self.in_roster() {
@@ -2747,7 +2767,7 @@ impl Jihwi {
                         if self.in_roster() {
                             "전체에 묻기"
                         } else {
-                            "일·기억·설정"
+                            "일·기억·활동·설정"
                         },
                         Some(|| Box::new(NextAttention)),
                     ),
@@ -3191,7 +3211,7 @@ impl Render for Jihwi {
         let show_cursor = self.accepts_text();
         let multiline = matches!(
             self.purpose(),
-            Purpose::Instruct | Purpose::Compose | Purpose::Bot | Purpose::Guide
+            Purpose::Instruct | Purpose::Compose | Purpose::Bot | Purpose::Guide | Purpose::Object
         ) || self.flows_take_lines()
             || self.crew_takes_lines();
         self.input.update(cx, |input, _| {

@@ -7,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result};
@@ -22,6 +22,7 @@ use jihwi_core::{
     metrics::effective_session_limit,
     model::{Certainty, Fact, LinkKind},
     plan::{Kind, Pattern},
+    pull::Watch,
     run::{Action, Journal, MAX_ATTEMPTS, Phase, Proof, Run},
     session::{Line, Provider, Spec, outbound},
     verify::Outcome,
@@ -40,7 +41,7 @@ use crate::{
     progress::short_model,
     theme::{Theme, color},
     view::{ActionOf, Detail, Jihwi, LEAVE, row, side_panel},
-    work::{Confirm, EXIT_LIMIT, Mode, Purpose, full_percent, shorten},
+    work::{Confirm, Mode, Purpose, full_percent, shorten},
 };
 
 /// 작업을 끝맺는 방법. 둘 다 사람이 확인한 뒤에 한다.
@@ -79,11 +80,14 @@ pub(crate) struct Live {
     editing: bool,
     /// 앱이 스스로 끝맺어 봤는지. 안 되면 되풀이하지 않고 사람에게 맡긴다.
     tried: bool,
+    /// 단계를 맡은 봇의 활동으로 이미 적은 것
+    seen: crate::trace::Steps,
 }
 
 impl Live {
     fn new(run: Run) -> Self {
         Self {
+            seen: crate::trace::steps_now(&run),
             run,
             checking: HashMap::new(),
             pending: 0,
@@ -136,6 +140,15 @@ impl Runs {
         self.get_mut(&id)
     }
 
+    pub(crate) fn find_mut(&mut self, id: &str) -> Option<&mut Run> {
+        self.get_mut(id).map(|l| &mut l.run)
+    }
+
+    /// 뒤에서 도는 git 명령과 검토의 수
+    pub(crate) fn pending(&self, id: &str) -> usize {
+        self.get(id).map_or(0, |l| l.pending)
+    }
+
     pub(crate) fn runs_mut(&mut self) -> impl Iterator<Item = &mut Run> {
         self.list.iter_mut().map(|l| &mut l.run)
     }
@@ -178,7 +191,7 @@ impl Runs {
         order
     }
 
-    fn folder(&self, id: &str) -> PathBuf {
+    pub(crate) fn folder(&self, id: &str) -> PathBuf {
         self.grounds.join(id)
     }
 
@@ -361,7 +374,7 @@ impl Runs {
     }
 }
 
-fn title(task: &str) -> String {
+pub(crate) fn title(task: &str) -> String {
     let line = task.trim().lines().next().unwrap_or_default();
     line.chars().take(60).collect()
 }
@@ -395,7 +408,19 @@ fn summary(run: &Run) -> (String, Need) {
         .parts
         .iter()
         .any(|p| matches!(p.phase, Phase::Doubtful(_)));
-    let (state, need) = if run.done() && run.clash.is_some() {
+    let dropped = run.origin.as_ref().and_then(|o| o.dropped.as_ref());
+    if let Some(watch) = run.watch.as_ref().filter(|_| run.resting()) {
+        let need = match watch.trouble() {
+            Some(_) => Need::Look,
+            None => Need::None,
+        };
+        return (watch.status(), need);
+    }
+    let (state, need) = if dropped.is_some() {
+        ("이슈가 취소돼 멈춤", Need::Look)
+    } else if run.reworked() {
+        ("고침, PR에 올리기 전", Need::Look)
+    } else if run.done() && run.clash.is_some() {
         ("모두 끝남, 충돌해서 합치지 못함", Need::Look)
     } else if run.done() && main_end(run) == End::Pull {
         ("모두 끝남, PR 만들기 전", Need::Look)
@@ -424,6 +449,7 @@ impl Jihwi {
             runs
         });
         self.load_errands();
+        self.load_deeds();
         let (runs, broken) = match loaded {
             Ok(loaded) => loaded,
             Err(e) => {
@@ -608,6 +634,8 @@ impl Jihwi {
     pub(crate) fn begin_with(
         &mut self,
         root: PathBuf,
+        // PR로 낼 일은 올리지 않은 내 커밋이 섞이지 않게 원격의 최신 커밋에서 시작한다.
+        latest: bool,
         make: impl FnOnce(String, Option<Repo>) -> Run + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -617,7 +645,14 @@ impl Jihwi {
         cx.spawn(async move |this, cx| {
             let folder = root.clone();
             let repo = cx
-                .background_spawn(async move { Repo::find(&folder) })
+                .background_spawn(async move {
+                    let repo = Repo::find(&folder);
+                    if latest {
+                        repo.map(Repo::from_origin)
+                    } else {
+                        repo
+                    }
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.runs.busy = false;
@@ -747,6 +782,13 @@ impl Jihwi {
         {
             let run = run.clone();
             self.log_flow(&run, None);
+        }
+        if let Some(live) = self.runs.get_mut(id) {
+            let (run, mut seen) = (live.run.clone(), std::mem::take(&mut live.seen));
+            self.steps_changed(&run, &mut seen);
+            if let Some(live) = self.runs.get_mut(id) {
+                live.seen = seen;
+            }
         }
         self.runs.refresh_ledger_file();
     }
@@ -1122,7 +1164,7 @@ impl Jihwi {
         self.rebalance_runs();
     }
 
-    fn close_seats(&mut self, id: &str) -> Vec<crate::work::Work> {
+    pub(crate) fn close_seats(&mut self, id: &str) -> Vec<crate::work::Work> {
         let mut checking = HashMap::new();
         if let Some(live) = self.runs.get_mut(id) {
             for stop in live.reviews.drain(..) {
@@ -1142,7 +1184,7 @@ impl Jihwi {
     }
 
     /// 그 작업의 세션을 모두 끝낸다. 하던 변경은 worktree에 남아 이어 할 수 있다.
-    fn halt(&mut self, id: &str) {
+    pub(crate) fn halt(&mut self, id: &str) {
         if let Some(live) = self.runs.get_mut(id).filter(|l| !l.run.done()) {
             live.run.halt();
             self.close_seats(id);
@@ -1265,6 +1307,19 @@ impl Jihwi {
         }
     }
 
+    /// 검토가 한 말에 사람의 말을 붙여 고친 단계를 다시 시킨다.
+    pub(crate) fn object_run(&mut self, note: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Mode::Object(id) = std::mem::replace(&mut self.works.mode, Mode::Inbox) else {
+            return;
+        };
+        if self.runs.get_mut(&id).is_some_and(|l| l.run.object(note)) {
+            self.works.calm();
+            self.drive(&id, Vec::new(), cx);
+        }
+        self.clear_input(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn seat_replied(&mut self, place: &Place, model: String) {
         if let Some(live) = self.runs.get_mut(&place.run) {
             live.run.replied(place.seat, place.who, model);
@@ -1343,12 +1398,20 @@ impl Jihwi {
             if let Some(index) = self.selected_index() {
                 self.reveal(index, window, cx);
             }
+        } else if live.run.resting() {
+            if let Some(watch) = &live.run.watch {
+                cx.open_url(&watch.url);
+            }
         } else if live.run.done() {
             let end = main_end(&live.run);
             self.ask_end(end, cx);
         } else if live.run.halted && live.pending > 0 {
             self.works.warning = Some("하던 일을 정리하는 중. 잠시 뒤에 다시".into());
         } else if live.run.halted {
+            // 이슈가 취소돼 멈춘 것도 사람이 이어 하기로 한 것이다.
+            if let Some(origin) = live.run.origin.as_mut().filter(|o| o.dropped.is_some()) {
+                (origin.dropped, origin.kept) = (None, true);
+            }
             live.run.resume();
             self.drive(&id, Vec::new(), cx);
         }
@@ -1364,7 +1427,8 @@ impl Jihwi {
         else {
             return None;
         };
-        self.runs.get(id)?.run.issue()?;
+        let run = &self.runs.get(id)?.run;
+        run.issue().filter(|_| run.watch.is_none())?;
         match end {
             End::Pull => Some(End::Merge),
             End::Merge => Some(End::Pull),
@@ -1384,31 +1448,34 @@ impl Jihwi {
         };
         let (id, repo, results) = (run.id.clone(), run.repo.clone(), run.results());
         let clash = run.clash.clone().filter(|_| end == End::Merge);
+        // PR을 올리다 만난 충돌은 원격에서 난 것이라 내 폴더의 커밋과 견줄 수 없다.
+        let stuck = end == End::Pull && run.clash.is_some();
+        let from = run.rework_start().unwrap_or("HEAD").to_owned();
         cx.spawn(async move |this, cx| {
             let found = repo.clone();
             let (changes, diff_stat, diff, same, slug) = cx
                 .background_spawn(async move {
                     // 그사이 사용자가 커밋했으면 충돌이 없어졌을 수 있어 먼저 다시 합쳐 본다.
                     let now = found.as_ref().and_then(|r| r.head().ok());
-                    let same = clash.is_some_and(|c| Some(c.head) == now);
+                    let same = stuck || clash.is_some_and(|c| Some(c.head) == now);
                     let stat = if matches!(end, End::Merge | End::Pull) {
                         found
                             .as_ref()
-                            .and_then(|r| r.diff_stat(&results).ok().flatten())
+                            .and_then(|r| r.diff_stat(&from, &results).ok().flatten())
                     } else {
                         None
                     };
                     let diff = if matches!(end, End::Merge | End::Pull) {
                         found
                             .as_ref()
-                            .and_then(|r| r.diff_bundle(&results).ok())
+                            .and_then(|r| r.diff_bundle(&from, &results).ok())
                             .filter(|b| !b.is_empty())
                     } else {
                         None
                     };
                     let slug = found.as_ref().filter(|_| end == End::Pull);
                     let slug = slug.map(|r| github::repo_of(&r.top));
-                    let sum = found.map(|r| r.summary(&results)).transpose();
+                    let sum = found.map(|r| r.summary(&from, &results)).transpose();
                     (sum, stat, diff, same, slug)
                 })
                 .await;
@@ -1477,6 +1544,14 @@ impl Jihwi {
                     repo.branch.as_deref().unwrap_or("없음")
                 ));
             }
+            (Some(_), End::Pull) if run.is_some_and(Run::reworked) => {
+                let watch = run.and_then(|r| r.watch.as_ref());
+                detail.extend(watch.map(|w| format!("GitHub: {} PR #{}", w.slug, w.number)));
+                detail.extend(watch.map(|w| format!("브랜치: {}", w.branch)));
+                detail.push(
+                    "이미 올린 PR에 커밋 하나를 더 올립니다. 원래 폴더는 바뀌지 않습니다.".into(),
+                );
+            }
             (Some(repo), End::Pull) => {
                 let branch = run.and_then(Run::pull_text).map(|(branch, ..)| branch);
                 detail.push(format!("GitHub: {}", slug.unwrap_or_default()));
@@ -1489,10 +1564,21 @@ impl Jihwi {
                     "이 저장소를 볼 수 있는 사람 모두에게 보입니다. 원래 폴더는 바뀌지 않습니다."
                         .into(),
                 );
+                detail.push(
+                    "올린 뒤 CI 실패, 충돌, 리뷰가 생기면 새 세션이 고치고 다시 올릴지 묻습니다. 그때 구독 사용량이 듭니다."
+                        .into(),
+                );
             }
             (Some(_), End::Discard) => {
                 detail.push("작업용 폴더와 그 안의 변경을 지웁니다. 되돌릴 수 없습니다.".into());
                 detail.push("원래 폴더는 바뀌지 않습니다.".into());
+                if let Some(watch) = run.and_then(|r| r.watch.as_ref()) {
+                    let text = format!(
+                        "PR #{}은 GitHub에 그대로 두고 더 지켜보지 않습니다.",
+                        watch.number
+                    );
+                    detail.push(text);
+                }
             }
             (Some(_), End::Resolve) => {}
         }
@@ -1504,8 +1590,8 @@ impl Jihwi {
             });
         }
         let unchecked = run.map_or(0, |r| {
-            let unchecked = r.parts.iter().filter(|p| p.phase == Phase::Unchecked);
-            unchecked.count()
+            let unchecked = |&i: &usize| r.parts[i].phase == Phase::Unchecked && !r.told(i);
+            (0..r.parts.len()).filter(unchecked).count()
         });
         let keeps = matches!(end, End::Merge | End::Pull);
         if keeps && unchecked > 0 {
@@ -1528,8 +1614,21 @@ impl Jihwi {
                 "교차 검토를 받지 못한 단계가 {unreviewed}개 있습니다."
             ));
         }
+        let guards = run.map_or(Vec::new(), |r| {
+            r.parts
+                .iter()
+                .flat_map(|p| p.guards.clone())
+                .collect::<Vec<_>>()
+        });
+        if keeps && !guards.is_empty() {
+            detail.push(format!(
+                "검사를 정하는 파일을 고쳤습니다: {}",
+                guards.join(", ")
+            ));
+        }
         let mut notes = Vec::new();
         if end == End::Pull
+            && run.is_some_and(|r| r.watch.is_none())
             && let Some((_, title, body)) = run.and_then(Run::pull_text)
         {
             notes.push(format!("제목: {title}\n\n{body}"));
@@ -1554,6 +1653,7 @@ impl Jihwi {
         let name = run.map(|r| title(&r.plan.task)).unwrap_or_default();
         let (action, word) = match (end, &repo) {
             (End::Merge, Some(_)) => ("작업 합치기", None),
+            (End::Pull, Some(_)) if run.is_some_and(Run::reworked) => ("PR에 더 올리기", None),
             (End::Pull, Some(_)) => ("PR 만들기", None),
             (End::Discard, Some(_)) => ("작업 버리기", Some("삭제")),
             (End::Resolve, _) | (_, None) => ("작업 끝맺기", None),
@@ -1563,7 +1663,11 @@ impl Jihwi {
             detail,
             word,
             end: run.map(|r| (r.id.clone(), end)),
-            go: repo.is_none().then_some("끝맺기"),
+            go: match end {
+                _ if repo.is_none() => Some("끝맺기"),
+                End::Pull if run.is_some_and(Run::reworked) => Some("더 올리기"),
+                _ => None,
+            },
             note,
             diff,
             ..Confirm::default()
@@ -1621,12 +1725,16 @@ impl Jihwi {
         let (id, name) = (run.id.clone(), title(&run.plan.task));
         let folder = self.runs.folder(&id);
         let (text, gh) = (run.pull_text(), self.flows.gh.clone());
+        let more = run.rework_result().zip(run.watch.clone());
+        let parts = run.parts.len();
+        let fresh = run.watch.is_none();
         self.runs.busy = true;
         let mut closing = Vec::new();
         if end == End::Discard {
             closing = self.close_seats(&id);
         }
         self.works.warning = Some(Alert::info(match end {
+            End::Pull if !fresh => "고친 것을 PR에 올리는 중",
             End::Pull => "브랜치를 올리고 PR을 만드는 중",
             _ => "작업을 끝맺는 중",
         }));
@@ -1658,6 +1766,38 @@ impl Jihwi {
                 if stopped.unwrap_or(true) {
                     return;
                 }
+            } else if end == End::Pull && !fresh {
+                let Some((((commit, onto), watch), repo)) = more.zip(repo.clone()) else {
+                    this.update(cx, |this, _| this.runs.busy = false).ok();
+                    return;
+                };
+                let pushed = cx
+                    .background_spawn(async move {
+                        let fixing = watch.fixing.map_or("고치기", |f| f.title());
+                        let message = format!("{fixing} (#{})", watch.number);
+                        repo.offer_more(&commit, &watch.head, &onto, &message, &watch.branch)
+                    })
+                    .await;
+                let stopped = this.update(cx, |this, cx| match pushed {
+                    Ok(head) => {
+                        let live = this.runs.get_mut(&id);
+                        if let Some(watch) = live.and_then(|l| l.run.watch.as_mut()) {
+                            watch.pushed(head, parts);
+                        }
+                        this.save_run(&id);
+                        false
+                    }
+                    Err(e) => {
+                        this.runs.busy = false;
+                        let why = format!("PR에 올리지 못함. {e:#}");
+                        this.works.warning = Some(Alert::failed(why));
+                        cx.notify();
+                        true
+                    }
+                });
+                if stopped.unwrap_or(true) {
+                    return;
+                }
             } else if end == End::Pull
                 && let (Some(repo), Some((branch, name, body))) = (repo.clone(), text)
             {
@@ -1665,29 +1805,41 @@ impl Jihwi {
                 let made = cx
                     .background_spawn(async move {
                         let slug = github::repo_of(&repo.top)?;
-                        let clash = repo.offer(&results, &name, &place, &branch, check)?;
-                        if let Some(clash) = clash {
-                            let why = match clash.files.is_empty() {
-                                true => clash.why,
-                                false => format!(
-                                    "원격에 새로 올라온 변경과 겹침: {}. 내 폴더에 합쳐 겹친 곳을 푼 뒤 직접 올리세요",
-                                    clash.files.join(", ")
-                                ),
-                            };
-                            anyhow::bail!("{why}");
-                        }
+                        let head = match repo.offer(&results, &name, &place, &branch, check)? {
+                            Ok(head) => head,
+                            Err(clash) => return Ok(Err(clash)),
+                        };
                         let base = repo.branch.unwrap_or_default();
-                        gh.pull(&slug, &branch, &base, &name, &body)
+                        let url = gh.pull(&slug, &branch, &base, &name, &body)?;
+                        let watch = crate::pulls::number_of(&url).map(|number| Watch {
+                            slug,
+                            number,
+                            url: url.clone(),
+                            branch,
+                            head,
+                            parts,
+                            ..Watch::default()
+                        });
+                        anyhow::Ok(Ok((url, watch)))
                     })
                     .await;
                 let stopped = this.update(cx, |this, cx| match made {
-                    Ok(url) => {
-                        let live = this.runs.get_mut(&id);
-                        if let Some(origin) = live.and_then(|l| l.run.origin.as_mut()) {
-                            origin.pull = Some(url);
+                    Ok(Ok((url, watch))) => {
+                        if let Some(live) = this.runs.get_mut(&id) {
+                            live.run.watch = watch;
+                            if let Some(origin) = live.run.origin.as_mut() {
+                                origin.pull = Some(url);
+                            }
                         }
                         this.save_run(&id);
                         false
+                    }
+                    Ok(Err(clash)) => {
+                        this.runs.busy = false;
+                        let reason = this.note_clash(&id, clash);
+                        this.works.warning = Some(Alert::failed(reason));
+                        cx.notify();
+                        true
                     }
                     Err(e) => {
                         this.runs.busy = false;
@@ -1707,18 +1859,7 @@ impl Jihwi {
                 };
                 closing = works;
             }
-            // 아직 쓰고 있는 폴더를 지우지 않도록 끝날 때까지 기다린다.
-            let step = Duration::from_millis(100);
-            let mut waited = Duration::ZERO;
-            while waited < EXIT_LIMIT {
-                let pending =
-                    this.read_with(cx, |this, _| this.runs.get(&id).map_or(0, |l| l.pending));
-                if pending.unwrap_or(0) == 0 && closing.iter().all(|w| w.agent.closed()) {
-                    break;
-                }
-                cx.background_executor().timer(step).await;
-                waited += step;
-            }
+            Self::wait_closed(&this, cx, &id, &closing).await;
             let left = folder.clone();
             let removed = cx
                 .background_spawn(async move {
@@ -1730,14 +1871,30 @@ impl Jihwi {
                 this.runs.busy = false;
                 let run = this.runs.get(&id).map(|l| l.run.clone());
                 let run = run.filter(|r| r.origin.is_some());
-                this.forget_run(&id);
-                let closed = this.runs.journal.as_ref().map(|j| j.close(&id));
+                let watched = end == End::Pull && run.as_ref().is_some_and(|r| r.watch.is_some());
+                let closed = if watched {
+                    if let Some(live) = this.runs.get_mut(&id) {
+                        live.run.leave_seats();
+                    }
+                    this.save_run(&id);
+                    // 작업 화면에서 올렸으면 닫는다. 이제 할 일은 승인과 워크플로우 화면에 나온다.
+                    if this.run_now().is_some_and(|r| r.id == id)
+                        && matches!(this.works.mode, Mode::Run)
+                    {
+                        this.runs.shown = None;
+                        this.works.mode = Mode::Browse;
+                    }
+                    Ok(())
+                } else {
+                    this.close_record(&id)
+                };
                 let result = removed
                     .with_context(|| format!("작업용 폴더가 남음: {}", left.display()))
-                    .and(closed.transpose().map(drop));
+                    .and(closed);
                 this.works.warning = Some(match (result, end) {
                     (Err(e), _) => Alert::failed(format!("{e:#}")),
                     (Ok(()), End::Merge) => Alert::info("작업을 끝맺음"),
+                    (Ok(()), End::Pull) if !fresh => Alert::info("고친 것을 PR에 올림"),
                     (Ok(()), End::Pull) => {
                         let url = run.as_ref().and_then(|r| r.origin.as_ref()?.pull.clone());
                         Alert::info(format!("PR을 만듦: {}", url.unwrap_or_default()))
@@ -1747,7 +1904,8 @@ impl Jihwi {
                     }
                     (Ok(()), _) => Alert::info("작업을 버림"),
                 });
-                if let Some(run) = run {
+                // PR을 만든 것은 한 번만 알린다.
+                if let Some(run) = run.filter(|_| end != End::Pull || fresh) {
                     this.flow_ended(&run, end != End::Discard, cx);
                 }
                 this.refresh(cx);
@@ -1774,7 +1932,7 @@ impl Jihwi {
         reason
     }
 
-    fn forget_run(&mut self, id: &str) {
+    pub(crate) fn forget_run(&mut self, id: &str) {
         let shown = self.run_now().is_some_and(|r| r.id == id);
         self.runs.list.retain(|l| l.run.id != id);
         // 보던 작업이 사라진 자리에 다른 작업이 슬쩍 나타나지 않게 한다.
@@ -1814,12 +1972,16 @@ impl Jihwi {
         let tab: Option<ActionOf> = Some(|| Box::new(NextAttention));
         match live.row.checked_sub(1) {
             None => {
-                if run.done() {
+                if run.resting() {
+                    hints.push(hint("↩", "PR 열기", open));
+                } else if run.done() {
                     let clashed = run.clash.is_some();
                     let label = if clashed {
                         "충돌 풀기"
                     } else if run.repo.is_none() {
                         "끝맺기"
+                    } else if run.reworked() {
+                        "PR에 더 올리기"
                     } else if main_end(run) == End::Pull {
                         "PR 만들기"
                     } else {
@@ -1878,11 +2040,15 @@ impl Jihwi {
 
     /// 창 위쪽에 늘 보이는 작업 상태. 누르면 작업 화면이 열린다.
     pub(crate) fn render_run_line(&self, theme: Theme) -> Option<impl IntoElement + use<>> {
-        let (text, need) = match &self.runs.list[..] {
-            [] => return None,
-            [live] => summary(&live.run),
+        let quiet = |r: &&Run| r.resting() && summary(r).1 == Need::None;
+        let pulls = self.all_runs().filter(quiet).count();
+        let list: Vec<&Run> = self.all_runs().filter(|r| !quiet(r)).collect();
+        let (text, need) = match &list[..] {
+            [] if pulls == 0 => return None,
+            [] => (format!("PR {pulls}개 지켜보는 중"), Need::None),
+            [run] => summary(run),
             list => {
-                let needs = || list.iter().map(|l| summary(&l.run).1);
+                let needs = || list.iter().map(|r| summary(r).1);
                 let needy = needs().filter(|n| *n != Need::None).count();
                 let text = match needy {
                     0 => format!("작업 {}개 진행 중", list.len()),
@@ -1955,7 +2121,7 @@ impl Jihwi {
                 Phase::Doubtful(_) => (part.phase.label(), theme.attention),
                 Phase::Passed => (part.phase.label(), theme.active),
                 phase if phase.active() => (phase.label(), theme.active),
-                phase => (phase.label(), theme.muted),
+                _ => (run.state(at), theme.muted),
             };
             let tries = if part.attempts > 0 && !part.phase.done() {
                 format!("{}/{MAX_ATTEMPTS}번 실패", part.attempts)
@@ -2074,6 +2240,10 @@ impl Jihwi {
                         .flex()
                         .flex_col()
                         .child(head)
+                        .children(
+                            self.render_pull(run, theme, cx)
+                                .map(|el| div().px(px(10.0)).py(px(8.0)).child(el)),
+                        )
                         .children(steps),
                 )
                 .child(
@@ -2091,6 +2261,7 @@ impl Jihwi {
                             "끝맺기",
                             "합치기",
                             "PR 만들기",
+                            "PR에 더 올리기",
                         ],
                         &[
                             "받아들이기",
@@ -2099,6 +2270,7 @@ impl Jihwi {
                             "끝맺기",
                             "합치기",
                             "PR 만들기",
+                            "PR에 더 올리기",
                         ],
                         theme,
                     )

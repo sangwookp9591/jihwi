@@ -90,8 +90,11 @@ impl Icon {
     }
 }
 
-pub(crate) fn icon(icon: Icon, size: f32, ink: u32) -> impl IntoElement {
-    let path = icon.path();
+pub(crate) fn icon(icon: Icon, size: f32, ink: u32) -> impl IntoElement + use<> {
+    drawing(icon.path(), size, ink)
+}
+
+pub(crate) fn drawing(path: &str, size: f32, ink: u32) -> impl IntoElement + use<> {
     let data = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>"##
     );
@@ -474,7 +477,7 @@ impl Jihwi {
                     this.menu_of(index, event.position, window, cx)
                 }),
             )
-            .child(self.render_icon(&node.agent, 16.0, theme))
+            .child(self.render_node_icon(node, 16.0, theme))
             .child(
                 div()
                     .flex_1()

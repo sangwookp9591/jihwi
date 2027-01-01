@@ -168,6 +168,7 @@ impl Jihwi {
     /// 세션의 주소가 바뀌거나 새 세션이 일을 이어받으면 정한 것도 따라간다.
     pub(crate) fn move_review(&mut self, old: &str, new: &str) {
         self.move_errands(old, new);
+        self.move_deeds(old, new);
         self.move_handler(old, new);
         if let Some(review) = self.reviews.remove(old) {
             self.reviews.insert(new.to_owned(), review);

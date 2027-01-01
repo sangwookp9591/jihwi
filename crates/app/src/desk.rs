@@ -1,16 +1,19 @@
-//! 봇 화면 안쪽의 두 쪽. 맡은 일의 장부와 기억.
+//! 봇 화면 안쪽의 세 쪽. 맡은 일의 장부, 기억, 활동.
 
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, px};
-use jihwi_core::{errand::Status, memory, workflow::Bot};
+use jihwi_core::{deed::Part, errand::Status, memory, workflow::Bot};
 
 use crate::{
     alert::Alert,
     crew::{line, words},
-    frame::{Icon, icon},
     inbox::{ErrandAct, errand_acts},
     theme::{Theme, color},
+    trace::{PARTS, clock, part_name},
     view::{Jihwi, one_line},
 };
+
+/// 활동에서 한 번에 보일 줄의 수
+const DEEDS: usize = 100;
 
 /// 봇 화면에서 보고 있는 쪽
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -18,6 +21,7 @@ pub(crate) enum Leaf {
     #[default]
     Errands,
     Memory,
+    Activity,
     Setup,
 }
 
@@ -29,6 +33,8 @@ enum Do {
     Forget(i64),
     Keep(String, memory::Status),
     Erase(String),
+    /// 활동의 상대 세션을 연다.
+    Go(String),
 }
 
 struct Entry {
@@ -47,6 +53,7 @@ impl Jihwi {
             Leaf::Setup => Vec::new(),
             Leaf::Errands => self.errand_entries(),
             Leaf::Memory => self.memory_entries(),
+            Leaf::Activity => self.deed_entries(),
         }
     }
 
@@ -154,6 +161,83 @@ impl Jihwi {
         self.memories_of(&bot).into_iter().map(entry).collect()
     }
 
+    fn deed_entries(&self) -> Vec<Entry> {
+        let Some(bot) = self.crew_bot() else {
+            return Vec::new();
+        };
+        let shown = self.deeds_of(&bot, self.crew.part).take(DEEDS).enumerate();
+        let entry = |(i, deed): (usize, &jihwi_core::deed::Entry)| {
+            let detail = deed.detail.trim();
+            Entry {
+                title: format!("{}: {}", deed.deed.name(), deed.about),
+                // 고른 줄만 모두 펼친다.
+                about: match i == self.crew.item {
+                    true => detail.to_owned(),
+                    false => one_line(detail),
+                },
+                state: clock(deed.at),
+                waits: false,
+                acts: match self.node(&deed.target) {
+                    Some(_) if i == self.crew.item => {
+                        vec![("세션 보기", Do::Go(deed.target.clone()))]
+                    }
+                    _ => Vec::new(),
+                },
+            }
+        };
+        shown.map(entry).collect()
+    }
+
+    /// 활동에서 추려 볼 것을 바꾼다.
+    fn pick_part(&mut self, part: Option<Part>, cx: &mut Context<Self>) {
+        self.crew.part = part;
+        self.crew.item = 0;
+        self.reset_desk_act();
+        cx.notify();
+    }
+
+    /// 오늘의 수와 추려 보는 단추
+    pub(crate) fn render_parts(
+        &self,
+        bot: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let chips = PARTS.map(|part| {
+            let on = self.crew.part == part;
+            let name = part_name(part);
+            let count = self.deeds_of(bot, part).count();
+            div()
+                .id(name)
+                .debug_selector(move || format!("part-{name}"))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("{name} {count}개")))
+                .aria_selected(on)
+                .flex_none()
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(color(if on { theme.line } else { theme.border }))
+                .when(on, |el| {
+                    el.bg(color(theme.selection))
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .hover(|el| el.bg(color(theme.selection)))
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_part(part, cx)))
+                .child(format!("{name} {count}"))
+        });
+        div()
+            .mt(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(self.deeds_today(bot))
+            .child(div().flex().flex_wrap().gap(px(6.0)).children(chips))
+    }
+
     fn safe_act(entry: &Entry) -> usize {
         entry
             .acts
@@ -188,6 +272,14 @@ impl Jihwi {
     }
 
     pub(crate) fn step_desk(&mut self, down: isize, right: isize) -> usize {
+        if right != 0 && self.crew.leaf == Leaf::Activity {
+            let at = PARTS.iter().position(|p| *p == self.crew.part).unwrap_or(0);
+            let to = at.saturating_add_signed(right).min(PARTS.len() - 1);
+            self.crew.part = PARTS[to];
+            self.crew.item = 0;
+            self.reset_desk_act();
+            return 0;
+        }
         let entries = self.desk_entries();
         let last = entries.len().saturating_sub(1);
         if down != 0 {
@@ -206,6 +298,10 @@ impl Jihwi {
 
     /// `⌘⌫`. 기억은 지우고, 도는 일은 그만두고, 끝난 일은 기록을 지운다.
     pub(crate) fn delete_desk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 활동은 지난 일이라 지우지 않는다.
+        if self.crew.leaf == Leaf::Activity {
+            return;
+        }
         let entries = self.desk_entries();
         let Some(entry) = entries.get(self.crew.item) else {
             return;
@@ -239,6 +335,7 @@ impl Jihwi {
             }
         };
         match act {
+            Do::Go(address) => return self.show_session(&address, window, cx),
             Do::See(id) => return self.see_errand(id, window, cx),
             Do::Recheck(id) => self.recheck_errand(id, cx),
             Do::Settle(id, to) => self.settle_errand(id, to, cx),
@@ -275,6 +372,7 @@ impl Jihwi {
                 "봇이 끝냈다고 해도 앱과 다른 모델이 확인해야 끝난 것으로 봅니다.\n{}",
                 self.errand_tally(bot)
             ),
+            Leaf::Activity => "지난 30일의 활동입니다. 이 기록은 이 컴퓨터에만 남습니다.".into(),
             Leaf::Memory => {
                 "봇이 일할 때마다 함께 읽는 메모입니다. 봇이 제안한 것은 허락해야 씁니다.".into()
             }
@@ -287,6 +385,10 @@ impl Jihwi {
             let text = match self.crew.leaf {
                 Leaf::Memory => {
                     "아직 기억하는 것이 없습니다. 늘 알아야 할 것을 위에 적거나, 봇이 일하며 제안하면 허락하세요."
+                }
+                Leaf::Activity if self.crew.part.is_some() => "이 종류의 활동이 없습니다.",
+                Leaf::Activity => {
+                    "아직 활동이 없습니다. 봇이 세션의 답을 보거나, 지시하거나, 맡은 일을 하면 여기에 차례로 적힙니다."
                 }
                 _ => {
                     "아직 맡긴 일이 없습니다. 위에 시킬 일을 적으세요. 세션을 돌보게 하거나 정해진 때에 일하게 하려면 설정에서 고르세요."
@@ -350,7 +452,9 @@ impl Jihwi {
                             .flex_col()
                             .gap(px(7.0))
                             .child(words(entry.title, entry.about, theme))
-                            .child(div().flex().flex_wrap().gap(px(6.0)).children(acts)),
+                            .when(!entry.acts.is_empty(), |el| {
+                                el.child(div().flex().flex_wrap().gap(px(6.0)).children(acts))
+                            }),
                     )
                     .child(
                         div()
@@ -378,6 +482,7 @@ impl Jihwi {
         let tabs = [
             (Leaf::Errands, "일"),
             (Leaf::Memory, "기억"),
+            (Leaf::Activity, "활동"),
             (Leaf::Setup, "설정"),
         ];
         let tabs = tabs.map(|(leaf, name)| {
@@ -388,7 +493,7 @@ impl Jihwi {
                     list.any(|e| e.bot == bot.id && e.status == Status::Person)
                 }
                 Leaf::Memory => self.approvals.memories.iter().any(|(b, _)| *b == bot.id),
-                Leaf::Setup => false,
+                Leaf::Setup | Leaf::Activity => false,
             };
             div()
                 .id(name)
@@ -435,7 +540,7 @@ impl Jihwi {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(icon(Icon::Bot, 20.0, theme.text))
+                    .child(self.render_avatar(&bot.id, 40.0, theme))
                     .child(
                         div()
                             .min_w_0()

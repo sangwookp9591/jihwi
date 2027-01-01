@@ -18,6 +18,9 @@ fn news(run: &Run) -> Option<String> {
     let (state, attention) = outcome(run);
     if attention {
         Some(state)
+    } else if let Some(watch) = run.watch.as_ref().filter(|_| run.resting()) {
+        let ready = watch.ready.then(|| watch.status());
+        ready.map(|status| format!("{status}. GitHub에서 확인하세요"))
     } else if run.done() && run.changed() {
         Some("모두 끝남. 바꾼 파일을 확인하고 합치세요".into())
     } else {

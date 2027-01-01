@@ -15,6 +15,7 @@ use anyhow::{Context as _, Result};
 use gpui::{Context, Window, prelude::*};
 use jiff::Zoned;
 use jihwi_core::{
+    deed::Deed,
     errand::{self, Claim, Errand, LEASE, Mark, Status, Task, Verdict},
     keeper, ledger,
     plan::Assigned,
@@ -32,8 +33,7 @@ use crate::{
     alert::Alert,
     crew::last_said,
     progress::Progress,
-    view::{Detail, Jihwi, one_line},
-    work::Mode,
+    view::{Jihwi, one_line},
 };
 
 pub type InspectTask =
@@ -45,7 +45,7 @@ pub type RunsTask = Arc<dyn Fn(&str) -> Result<Runs> + Send + Sync>;
 /// 화면에 보여 줄 끝난 일의 수
 const SHOWN: usize = 100;
 /// 세션을 띄우기 전에 잠깐 쓰는 담당 이름
-const STARTING: &str = "new:start:";
+pub(crate) const STARTING: &str = "new:start:";
 /// 폴더를 쓰는 다른 세션이 끝났는지 다시 볼 때까지(초)
 const BUSY: i64 = 5;
 /// 모델이 없어 시작하지 못한 일을 다시 볼 때까지(초)
@@ -53,6 +53,8 @@ const HOLD: i64 = 60;
 
 pub(crate) struct Errands {
     pub list: Vec<Errand>,
+    /// 장부를 한 번이라도 읽었는지
+    loaded: bool,
     /// 끝났는지 확인하는 중인 일
     judging: HashMap<i64, Arc<AtomicBool>>,
     /// 확인을 통과한 뒤로 세션이 다시 일하지 않은 일
@@ -71,6 +73,7 @@ impl Default for Errands {
     fn default() -> Self {
         Self {
             list: Vec::new(),
+            loaded: false,
             judging: HashMap::new(),
             fresh: HashSet::new(),
             heard: HashMap::new(),
@@ -104,7 +107,13 @@ impl Jihwi {
         let journal = self.runs.journal.as_ref()?;
         let done = edit(journal);
         match journal.errands(SHOWN) {
-            Ok(list) => self.errands.list = list,
+            Ok(list) => {
+                let before = std::mem::replace(&mut self.errands.list, list);
+                // 앱을 켜며 처음 읽은 것은 새로 한 일이 아니다.
+                if std::mem::replace(&mut self.errands.loaded, true) {
+                    self.errands_changed(&before);
+                }
+            }
             Err(e) => self.works.warning = Some(Alert::failed(format!("장부를 읽지 못함. {e:#}"))),
         }
         match done {
@@ -117,6 +126,7 @@ impl Jihwi {
     }
 
     pub(crate) fn load_errands(&mut self) {
+        self.errands.loaded = false;
         self.book(Journal::clear_errand_owners);
     }
 
@@ -561,10 +571,12 @@ impl Jihwi {
         let (ran, wanted) = (self.errands.ran.clone(), address.clone());
         cx.spawn(async move |this, cx| {
             let (cwd, base) = (errand.place().to_owned(), errand.base.clone());
-            let verdict = cx
+            let (used, verdict) = cx
                 .background_spawn(async move {
+                    let mut used = Vec::new();
                     match ran(&wanted) {
                         Ok(runs) => {
+                            used.extend(runs.list.iter().map(|r| r.command.clone()));
                             claim.checked.extend(runs.sent_out());
                             claim.ran = runs.shown();
                         }
@@ -576,13 +588,27 @@ impl Jihwi {
                     claim.checked.extend(base_facts.and_then(Result::ok));
                     // 저장소가 아니면 답과 파일만 보고 판단한다.
                     claim.diff = worktree::changes(&cwd, base.as_deref()).unwrap_or_default();
-                    inspect(&by, cwd, &errand::prompt(&claim), &stop)
+                    let files = claim.diff.lines();
+                    let files = files.filter(|l| l.starts_with("diff --git ")).count();
+                    let verdict = inspect(&by, cwd, &errand::prompt(&claim), &stop);
+                    ((used, files), verdict)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 let now = this.errands.judging.get(&errand.id);
                 if now.is_some_and(|now| Arc::ptr_eq(now, &mine)) {
                     this.errands.judging.remove(&errand.id);
+                    let (commands, files) = used;
+                    if commands.len() + files > 0 {
+                        let about = format!(
+                            "명령 {}개 실행, 파일 {files}개 바꿈: {}",
+                            commands.len(),
+                            errand.title()
+                        );
+                        let last = commands.len().saturating_sub(20);
+                        let detail = commands[last..].join("\n");
+                        this.deed(&errand.bot, Deed::Worked, &address, &about, &detail);
+                    }
                     this.errand_judged(&errand, &address, verdict, &answer, cx);
                 }
             })
@@ -693,16 +719,7 @@ impl Jihwi {
     pub(crate) fn see_errand(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let owner = self.errands.list.iter().find(|e| e.id == id);
         let owner = owner.and_then(|e| e.owner.clone());
-        let mut nodes = self.layout.nodes.iter();
-        let Some(at) = nodes.position(|n| Some(&n.node.address) == owner.as_ref()) else {
-            self.works.warning = Some("맡았던 세션이 닫힘".into());
-            return;
-        };
-        self.works.mode = Mode::Browse;
-        self.clear_input(window, cx);
-        self.select(at, window, cx);
-        self.detail = Detail::Open;
-        cx.notify();
+        self.show_session(&owner.unwrap_or_default(), window, cx);
     }
 
     /// 일을 다시 시키지 않고 완료 명령과 완료 기준만 다시 확인한다.
@@ -803,6 +820,7 @@ impl Jihwi {
 
     pub(crate) fn forget_errands_of(&mut self, bot: &str) {
         self.book(|j| j.forget_errands(bot));
+        self.forget_deeds(bot);
     }
 
     /// 요즘 한 일을 한 줄로

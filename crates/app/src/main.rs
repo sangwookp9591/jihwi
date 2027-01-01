@@ -220,6 +220,7 @@ async fn watch_sessions(home: PathBuf, view: WeakEntity<Jihwi>, cx: &mut AsyncAp
                     provider::scan(&home, with_orca, &skip)?
                 };
                 let vitals = transcript::vitals(&home, &mut batches);
+                let talks = jihwi_core::talk::talks(&home, &batches);
                 for batch in batches {
                     store.record(&batch, now)?;
                 }
@@ -238,15 +239,16 @@ async fn watch_sessions(home: PathBuf, view: WeakEntity<Jihwi>, cx: &mut AsyncAp
                     .as_ref()
                     .map(|m| m.snapshot(&known_pids, wants_processes))
                     .unwrap_or_else(metrics::SystemSnapshot::default);
-                anyhow::Ok((store, meter, facts, vitals, snapshot))
+                anyhow::Ok((store, meter, facts, (vitals, talks), snapshot))
             })
             .await;
         let updated = match result {
-            Ok((returned, returned_meter, facts, vitals, snapshot)) => {
+            Ok((returned, returned_meter, facts, (vitals, talks), snapshot)) => {
                 store = Some(returned);
                 meter = returned_meter;
                 view.update(cx, |view, cx| {
                     view.vitals = vitals;
+                    view.talks = talks;
                     view.set_facts(facts, cx);
                     view.set_metrics(snapshot, cx);
                 })

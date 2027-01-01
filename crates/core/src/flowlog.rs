@@ -111,6 +111,17 @@ pub fn outcome(run: &Run) -> (String, bool) {
         (format!("{title}{FAILED}"), true)
     } else if let Some(title) = find(|p| matches!(p, Phase::Doubtful(_))) {
         (format!("{title}: 사람을 기다림"), true)
+    } else if run.reworked() {
+        ("고침, PR에 올리기 전".into(), true)
+    } else if let Some(watch) = run.watch.as_ref().filter(|_| run.done()) {
+        let over = run.origin.as_ref().is_some_and(|o| o.landed.is_some());
+        match over && watch.over.is_none() {
+            true => (format!("PR #{}을 더 지켜보지 않음", watch.number), false),
+            false => (
+                watch.status(),
+                watch.over.is_none() && watch.trouble().is_some(),
+            ),
+        }
     } else if run.done() {
         let trial = run.origin.as_ref().filter(|o| o.merge == Merging::Trial);
         match trial.filter(|_| run.changed()) {

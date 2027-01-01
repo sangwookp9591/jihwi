@@ -7,6 +7,7 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -407,10 +408,13 @@ fn with_all_staged<T>(
     work: impl FnOnce(&dyn Fn(&[&str]) -> Result<String>) -> Result<T>,
 ) -> Result<T> {
     let index = top.join(ask(top, &["rev-parse", "--git-path", "index"])?);
+    // 시각은 마이크로초까지만 달라지는 기기가 있어 동시에 부르면 이름이 겹친다.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mine = std::env::temp_dir().join(format!(
-        "jihwi-index-{}-{}",
+        "jihwi-index-{}-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     if index.exists() {
         std::fs::copy(&index, &mine).context("git 인덱스를 읽지 못함")?;
@@ -748,13 +752,13 @@ impl Home {
     /// 합칠 것이 있으면 바뀌는 양
     pub fn pending(&self, folder: &Path, title: &str) -> Result<Option<String>> {
         let commit = snapshot(folder, title)?;
-        self.repo().summary(&[commit])
+        self.repo().summary("HEAD", &[commit])
     }
 
     /// 합칠 코드의 파일·줄 단위 diff
     pub fn diff_bundle(&self, folder: &Path, title: &str) -> Result<DiffBundle> {
         let commit = snapshot(folder, title)?;
-        self.repo().diff_bundle(&[commit])
+        self.repo().diff_bundle("HEAD", &[commit])
     }
 
     /// 세션을 끝낸 worktree에 합치지도 올리지도 않은 작업이 있으면 바뀌는 양
@@ -764,7 +768,7 @@ impl Home {
         if !pushed.is_empty() {
             return Ok(None);
         }
-        self.repo().summary(&[commit])
+        self.repo().summary("HEAD", &[commit])
     }
 
     /// 합치지 않은 작업까지 worktree와 그 브랜치를 지운다. 되돌릴 수 없다.
@@ -1074,11 +1078,11 @@ impl Repo {
     }
 
     /// 합치면 바뀌는 양. 바뀐 것이 없으면 None
-    pub fn summary(&self, commits: &[String]) -> Result<Option<String>> {
+    pub fn summary(&self, from: &str, commits: &[String]) -> Result<Option<String>> {
         let mut lines = Vec::new();
         for commit in commits {
             // 충돌을 푼 커밋에는 사용자의 변경도 들어 있어 갈라진 곳부터 잰다.
-            let range = format!("HEAD...{commit}");
+            let range = format!("{from}...{commit}");
             let stat = ask(&self.top, &["diff", "--shortstat", &range])?;
             lines.extend(Some(stat).filter(|s| !s.is_empty()));
         }
@@ -1086,11 +1090,11 @@ impl Repo {
     }
 
     /// 합치면 바뀌는 파일 목록과 증감 요약. 최대 40줄만 남긴다.
-    pub fn diff_stat(&self, commits: &[String]) -> Result<Option<String>> {
+    pub fn diff_stat(&self, from: &str, commits: &[String]) -> Result<Option<String>> {
         const MAX_LINES: usize = 40;
         let mut parts = Vec::new();
         for commit in commits {
-            let range = format!("HEAD...{commit}");
+            let range = format!("{from}...{commit}");
             let stat = ask(
                 &self.top,
                 &[
@@ -1121,10 +1125,10 @@ impl Repo {
     }
 
     /// 합치면 바뀌는 코드의 파일·줄 단위 diff
-    pub fn diff_bundle(&self, commits: &[String]) -> Result<DiffBundle> {
+    pub fn diff_bundle(&self, from: &str, commits: &[String]) -> Result<DiffBundle> {
         let mut raw = String::new();
         for commit in commits {
-            let range = format!("HEAD...{commit}");
+            let range = format!("{from}...{commit}");
             let part = ask(&self.top, &[&DIFF[..], &[&range]].concat())?;
             if !part.is_empty() {
                 if !raw.is_empty() {
@@ -1177,7 +1181,7 @@ impl Repo {
         folder: &Path,
         name: &str,
         check: impl FnOnce(&Path) -> Result<Option<String>>,
-    ) -> Result<Option<Clash>> {
+    ) -> Result<Result<String, Clash>> {
         let base = self.branch.as_deref();
         let base = base.context("브랜치에서 시작하지 않아 어디로 PR을 낼지 알 수 없음")?;
         let onto = format!("refs/remotes/{ORIGIN}/{base}");
@@ -1196,7 +1200,7 @@ impl Repo {
         let head = ask(&self.top, &["rev-parse", &onto])?;
         let ready = match self.stack(&head, commits, folder)? {
             Ok(ready) => ready,
-            Err(clash) => return Ok(Some(clash)),
+            Err(clash) => return Ok(Err(clash)),
         };
         let tree = format!("{ready}^{{tree}}");
         let same = ask(&self.top, &["diff", "--quiet", &head, &ready]).is_ok();
@@ -1204,7 +1208,7 @@ impl Repo {
         if head != self.base {
             link_env(&self.top, folder);
             if let Some(why) = check(&folder.join(&self.prefix))? {
-                return Ok(Some(Clash {
+                return Ok(Err(Clash {
                     head,
                     files: Vec::new(),
                     why,
@@ -1228,7 +1232,7 @@ impl Repo {
                 is(format!("{there}^{{tree}}"))? == is(tree)?,
                 "원격에 내용이 다른 {name} 브랜치가 이미 있음"
             );
-            return Ok(None);
+            return Ok(Ok(there.to_owned()));
         }
         // 단계마다의 커밋에는 나중에 지운 것도 남아 있어 마지막 모습만 올린다.
         let commit = ask(
@@ -1239,7 +1243,86 @@ impl Repo {
             &self.top,
             &["push", "-q", ORIGIN, &format!("{commit}:{to}")],
         )?;
-        Ok(None)
+        Ok(Ok(commit))
+    }
+
+    /// 올린 브랜치 `name`과 그것이 향하는 브랜치의 지금 커밋을 원격에서 읽는다.
+    pub fn fetch_offered(&self, name: &str) -> Result<(String, String)> {
+        let base = self
+            .branch
+            .as_deref()
+            .context("PR이 향하는 브랜치를 알 수 없음")?;
+        let read = |branch: &str| {
+            ask(
+                &self.top,
+                &["fetch", "-q", ORIGIN, &format!("refs/heads/{branch}")],
+            )
+            .with_context(|| format!("원격에서 {branch} 브랜치를 읽지 못함"))?;
+            ask(&self.top, &["rev-parse", "FETCH_HEAD"])
+        };
+        Ok((read(name)?, read(base)?))
+    }
+
+    /// 이미 올린 브랜치 `name`의 `head` 위에 고친 결과를 커밋 하나로 더 올린다.
+    ///
+    /// `onto`는 고칠 때 함께 합친 원격 커밋이다. 그사이 다른 커밋이 올라왔으면 덮어쓰지 않고 실패한다.
+    pub fn offer_more(
+        &self,
+        commit: &str,
+        head: &str,
+        onto: &str,
+        message: &str,
+        name: &str,
+    ) -> Result<String> {
+        let range = [&DIFF[..], &[head, commit]].concat();
+        let diff = ask(&self.top, &range)?;
+        ensure!(!diff.is_empty(), "올린 것과 다른 것이 없음");
+        // 원격에 이미 있는 줄까지 새로 적은 비밀값으로 보지 않는다.
+        let known = leak::leaks(&ask(&self.top, &[&DIFF[..], &[head, onto]].concat())?);
+        let mut leaks = leak::leaks(&format!("{diff}\n{message}"));
+        leaks.retain(|l| !known.contains(l));
+        ensure!(
+            leaks.is_empty(),
+            "비밀값처럼 보이는 줄이 있어 올리지 않음: {}",
+            leaks.join(", ")
+        );
+        let tree = format!("{commit}^{{tree}}");
+        let to = format!("refs/heads/{name}");
+        let there = ask(&self.top, &["ls-remote", ORIGIN, &to])?;
+        let there = there.split_whitespace().next().unwrap_or_default();
+        if there != head {
+            ensure!(!there.is_empty(), "원격에서 {name} 브랜치가 지워짐");
+            ask(&self.top, &["fetch", "-q", ORIGIN, &to])?;
+            let is = |what: &str| ask(&self.top, &["rev-parse", what]);
+            // 올린 뒤 답을 받지 못했다가 다시 눌렀으면 이미 올라가 있다.
+            ensure!(
+                is(&format!("{there}^{{tree}}"))? == is(&tree)?,
+                "그사이 PR에 다른 커밋이 올라와 덮어쓰지 않음"
+            );
+            return Ok(there.to_owned());
+        }
+        let mut args = vec!["commit-tree", &tree, "-p", head];
+        if ask(&self.top, &["merge-base", "--is-ancestor", onto, head]).is_err() {
+            args.extend(["-p", onto]);
+        }
+        args.extend(["-m", message]);
+        let new = ask(&self.top, &args)?;
+        ask(&self.top, &["push", "-q", ORIGIN, &format!("{new}:{to}")])?;
+        Ok(new)
+    }
+
+    /// 원격에 올라간 같은 브랜치의 마지막 커밋에서 시작하게 한다. 읽지 못하면 지금 커밋 그대로다.
+    pub fn from_origin(mut self) -> Self {
+        let Some(branch) = self.branch.clone() else {
+            return self;
+        };
+        let from = format!("refs/heads/{branch}");
+        if ask(&self.top, &["fetch", "-q", ORIGIN, &from]).is_ok()
+            && let Ok(head) = ask(&self.top, &["rev-parse", "FETCH_HEAD"])
+        {
+            self.base = head;
+        }
+        self
     }
 
     /// `folder`에서 합쳐 본다. 합쳐지면 사용자의 지금 커밋과 합친 커밋을 돌려준다.

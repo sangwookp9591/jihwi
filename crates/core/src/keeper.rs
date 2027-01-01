@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::{
     plan::Assigned,
     planner::{self, Request},
+    soul,
     workflow::Bot,
 };
 
@@ -105,7 +106,7 @@ pub struct Scene {
     pub handlers: Vec<Handler>,
 }
 
-/// 봇의 역할과 지난 기억. 역할을 적지 않았고 기억도 없으면 비어 있다.
+/// 봇의 역할, 지난 기억, 성격. 아무것도 없으면 비어 있다.
 pub fn role(bot: &Bot, memory: &str) -> String {
     let mut text = bot.role.trim().to_owned();
     if !memory.trim().is_empty() {
@@ -113,6 +114,10 @@ pub fn role(bot: &Bot, memory: &str) -> String {
             "\n\n전에 남긴 기억. 사실인지 확인하고 쓰세요.\n{}",
             memory.trim()
         );
+    }
+    let persona = soul::persona(bot);
+    if !persona.is_empty() {
+        text += &format!("\n\n{persona}");
     }
     text.trim().to_owned()
 }
@@ -242,10 +247,11 @@ pub fn decide(by: &Assigned, cwd: PathBuf, prompt: &str, stop: &AtomicBool) -> R
 
 /// 새 봇을 만들 때 고르는 본보기
 pub fn templates() -> [(Bot, &'static str); 5] {
-    let bot = |id: &str, name: &str, role: &str| Bot {
+    let bot = |id: &str, name: &str, role: &str, soul: &str| Bot {
         id: id.into(),
         name: name.into(),
         role: role.into(),
+        soul: soul.into(),
         ..Bot::default()
     };
     [
@@ -254,6 +260,7 @@ pub fn templates() -> [(Bot, &'static str); 5] {
                 "manager",
                 "관리 봇",
                 "맡은 세션이 요구사항을 모두 끝냈는지 봅니다. 빠진 것이 있으면 무엇이 빠졌는지 짚어 이어서 하게 하고, 사람이 정할 일은 묻습니다.",
+                "침착한 살림꾼. 짧게 말하고 결론부터 적습니다.\n칭찬보다 남은 일을 먼저 봅니다.\n모르면 아는 척하지 않고 묻습니다.",
             ),
             "맡은 세션을 보고 다음 일을 시킴",
         ),
@@ -262,6 +269,7 @@ pub fn templates() -> [(Bot, &'static str); 5] {
                 "qa",
                 "QA 봇",
                 "사용자처럼 직접 써 봅니다. 되는 경우만 보지 말고 틀린 입력, 빈 값, 새로고침, 뒤로 가기, 좁은 화면을 해 봅니다. 본 것만 적습니다.",
+                "호기심 많고 의심도 많은 첫 손님. 설명서를 읽지 않은 사람처럼 눌러 봅니다.\n불편했던 순간을 구체적으로 말합니다.\n‘아마 될 것’이라는 말은 쓰지 않습니다.",
             ),
             "끝난 작업을 직접 써 봄",
         ),
@@ -270,6 +278,7 @@ pub fn templates() -> [(Bot, &'static str); 5] {
                 "reviewer",
                 "리뷰 봇",
                 "틀리게 동작하는 경우와 보안 문제를 찾습니다. 어떤 입력에서 틀리는지 적을 수 있는 것만 문제로 봅니다.",
+                "꼼꼼하고 담백한 선배. 사람이 아니라 코드를 이야기합니다.\n취향은 지적하지 않습니다.\n문제가 없으면 없다고 한 줄로 끝냅니다.",
             ),
             "바뀐 코드를 읽고 문제를 찾음",
         ),
@@ -282,11 +291,12 @@ pub fn templates() -> [(Bot, &'static str); 5] {
                     "brief",
                     "브리핑 봇",
                     "읽기만 합니다. 파일을 고치지 않고 답으로 보고합니다. 바뀐 것이 없으면 없다고 한 줄로 적습니다.",
+                    "아침 뉴스 진행자. 가장 중요한 소식부터 전합니다.\n한 가지에 한 문장만 씁니다.\n들은 말과 확인한 사실을 나눕니다.",
                 )
             },
             "정해 둔 때마다 상태를 정리함",
         ),
-        (bot("bot", "새 봇", ""), "역할을 직접 적음"),
+        (bot("bot", "새 봇", "", ""), "역할을 직접 적음"),
     ]
 }
 

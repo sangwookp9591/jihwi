@@ -151,6 +151,23 @@ fn codex_command_approval_and_interrupt() {
 }
 
 #[test]
+fn a_command_too_long_to_show_is_never_allowed_lightly() {
+    let mut d = codex();
+    let mut ask = |command: String| {
+        only_ask(updates(
+            &mut *d,
+            json!({"id": 0, "method": "item/commandExecution/requestApproval", "params": {
+                "threadId": "t1", "turnId": "u1", "itemId": "i1", "command": command}}),
+        ))
+    };
+    let whole = ask(format!("echo {}", "a".repeat(9_000)));
+    assert!(whole.detail.chars().count() > 9_000 && whole.risk.is_none());
+    let cut = ask(format!("echo {}", "a".repeat(30_000)));
+    assert!(cut.detail.ends_with("자 더 있음)"));
+    assert!(cut.risk.is_some(), "낱말을 적어야 허용된다");
+}
+
+#[test]
 fn codex_file_approval_shows_the_change() {
     let mut d = codex();
     d.receive(
@@ -283,6 +300,9 @@ fn risky_words_are_found_as_whole_words() {
     assert_eq!(risk("cd a && rm -rf b").as_deref(), Some("rm"));
     assert_eq!(risk("mcp__x__delete_file").as_deref(), Some("delete"));
     assert_eq!(risk("cargo test --format pretty"), None);
+    assert_eq!(risk("docker run --rm app make check"), None);
+    assert_eq!(risk("docker run --rm app rm a").as_deref(), Some("rm"));
+    assert_eq!(risk("rsync --delete a b").as_deref(), Some("delete"));
 }
 
 #[test]

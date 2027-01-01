@@ -114,7 +114,7 @@ fn links_only_ignored_env_and_deps_and_keeps_originals_on_remove() {
     assert!(!sealed.diff.contains("node_modules"));
 
     let stat = repo
-        .diff_stat(std::slice::from_ref(&sealed.commit))
+        .diff_stat("HEAD", std::slice::from_ref(&sealed.commit))
         .unwrap()
         .expect("diff_stat should exist");
     assert!(stat.contains("app.txt"), "{stat}");
@@ -645,14 +645,79 @@ fn work_is_offered_as_one_commit_on_a_new_branch() {
             |_| panic!("시작한 곳 그대로면 다시 확인하지 않는다"),
         )
     };
-    assert!(offer().unwrap().is_none());
+    let head = offer().unwrap().unwrap();
+    assert_eq!(said(&far, &["rev-parse", "jihwi/issue-3-1"]), head);
     let log = ["log", "--format=%s", "main..jihwi/issue-3-1"];
     assert_eq!(said(&far, &log), "제목 (#3)");
     assert_eq!(said(&far, &["show", "jihwi/issue-3-1:a.txt"]), "a");
     // PR을 만들지 못해 다시 눌러도 같은 브랜치를 쓴다.
-    assert!(offer().unwrap().is_none());
+    assert_eq!(offer().unwrap().unwrap(), head);
     assert_eq!(said(&dir, &["rev-parse", "HEAD"]), before);
     assert!(!dir.join("a.txt").exists());
+}
+
+#[test]
+fn a_fix_is_added_to_the_offered_branch_without_overwriting() {
+    let root = TempDir::new("offer-more");
+    let (dir, far) = with_remote(&root.0);
+    let repo = Repo::find(&dir).unwrap();
+    let pass = |_: &Path| Ok(None);
+    let first = step(&repo, &root.0.join("w/a"), "a.txt", "a\n");
+    let place = root.0.join("w/offer");
+    let head = repo.offer(&[first], "처음", &place, "jihwi/x", pass);
+    let head = head.unwrap().unwrap();
+
+    // 그사이 원격의 main이 앞서 나갔다.
+    let other = root.0.join("other");
+    git(&root.0, &["clone", "-q", "far.git", "other"]);
+    fs::write(other.join("theirs.txt"), "남의 것\n").unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-qm", "다른 사람"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+    let (now, base) = repo.fetch_offered("jihwi/x").unwrap();
+    assert_eq!(now, head);
+
+    let folder = root.0.join("w/fix");
+    let ground = repo
+        .prepare(&folder, &[base.clone(), head.clone()])
+        .unwrap();
+    assert!(ground.conflicts.is_empty() && folder.join("theirs.txt").exists());
+    fs::write(folder.join("a.txt"), "고침\n").unwrap();
+    let wanted = [base.clone(), head.clone()];
+    let start = ground.start.as_deref();
+    let sealed = repo.seal(&folder, "고치기", &wanted, start, &Hush::default());
+    let sealed = sealed.unwrap();
+    assert!(!sealed.diff.contains("theirs"), "세션이 바꾼 것만 검토한다");
+    let more = || repo.offer_more(&sealed.commit, &head, &base, "고침", "jihwi/x");
+    let new = more().unwrap();
+    assert_eq!(said(&far, &["rev-parse", "jihwi/x"]), new);
+    assert_eq!(said(&far, &["show", "jihwi/x:a.txt"]), "고침");
+    let parents = said(&far, &["log", "-1", "--format=%P", "jihwi/x"]);
+    assert_eq!(parents, format!("{head} {base}"), "앞 커밋을 남기고 더한다");
+    assert_eq!(more().unwrap(), new, "답을 받지 못해 다시 눌러도 같다");
+
+    // 사람이 더 올린 커밋은 덮어쓰지 않는다.
+    git(&other, &["fetch", "-q"]);
+    git(&other, &["checkout", "-q", "jihwi/x"]);
+    fs::write(other.join("a.txt"), "사람\n").unwrap();
+    git(&other, &["commit", "-qam", "사람"]);
+    git(&other, &["push", "-q", "origin", "jihwi/x"]);
+    let why = format!("{:#}", more().unwrap_err());
+    assert!(why.contains("덮어쓰지 않음"), "{why}");
+    assert_eq!(said(&far, &["show", "jihwi/x:a.txt"]), "사람");
+}
+
+#[test]
+fn work_for_a_pull_request_starts_from_the_remote() {
+    let root = TempDir::new("from-origin");
+    let (dir, far) = with_remote(&root.0);
+    let pushed = said(&far, &["rev-parse", "main"]);
+    fs::write(dir.join("mine.txt"), "아직\n").unwrap();
+    git(&dir, &["add", "mine.txt"]);
+    git(&dir, &["commit", "-qm", "올리지 않은 것"]);
+    let repo = Repo::find(&dir).unwrap();
+    assert_ne!(repo.base, pushed);
+    assert_eq!(repo.from_origin().base, pushed);
 }
 
 #[test]
@@ -679,10 +744,10 @@ fn work_is_not_offered_when_something_else_would_go_out() {
         assert_eq!(fs::read_to_string(at.join("app.txt")).unwrap(), "바뀜\n");
         Ok(Some("실패".into()))
     });
-    assert_eq!(clash.unwrap().unwrap().why, "실패");
+    assert_eq!(clash.unwrap().unwrap_err().why, "실패");
     let same = step(&repo, &root.0.join("w/same"), "app.txt", "겹침\n");
     let clash = repo.offer(&[same], "제목", &place, "jihwi/x", pass);
-    assert_eq!(clash.unwrap().unwrap().files, ["app.txt"]);
+    assert_eq!(clash.unwrap().unwrap_err().files, ["app.txt"]);
 
     // 올리지 않은 커밋 위에서 한 작업은 그 커밋까지 나가므로 막는다.
     fs::write(dir.join("mine.txt"), "아직\n").unwrap();
@@ -718,7 +783,7 @@ fn diff_bundle_reads_repo_home_and_live_cwd_changes() {
         "app.rs",
         "fn main() {\n    println!(\"new\");\n}\n",
     );
-    let bundle = repo.diff_bundle(&[commit]).unwrap();
+    let bundle = repo.diff_bundle("HEAD", &[commit]).unwrap();
     assert_eq!(bundle.files.len(), 1);
     assert_eq!(bundle.files[0].path, "app.rs");
     assert_eq!(bundle.total_added, 1);
@@ -791,4 +856,20 @@ fn a_worktree_shares_the_qa_guide_of_its_project() {
     let own = folder.canonicalize().unwrap().display().to_string();
     guides.insert(own.clone(), "앞에 적은 것".into());
     assert_eq!(key(&folder, &guides), own);
+}
+
+#[test]
+fn changes_can_be_read_by_many_at_once() {
+    let dir = TempDir::new("many");
+    init_repo(&dir.0);
+    fs::write(dir.0.join("app.txt"), "bye\n").unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..5 {
+                    assert!(changes(&dir.0, None).unwrap().contains("+bye"));
+                }
+            });
+        }
+    });
 }

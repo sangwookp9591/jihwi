@@ -96,6 +96,8 @@ enum Do {
     Open,
     /// 지도에서 고른 봇의 화면
     BotPage(Leaf),
+    /// 하위 세션과 주고받은 말을 펼치거나 접는다.
+    Talk,
     Grant(Grant),
     Model(String),
     Effort(String),
@@ -348,6 +350,7 @@ impl Jihwi {
                 Item::new("일 시키기와 설정", Do::BotPage(Leaf::Setup)).value("↩"),
                 Item::new("맡은 일", Do::BotPage(Leaf::Errands)),
                 Item::new("기억", Do::BotPage(Leaf::Memory)),
+                Item::new("활동", Do::BotPage(Leaf::Activity)),
             ];
         }
         let mut list = Vec::new();
@@ -357,6 +360,13 @@ impl Jihwi {
         let node = self.selected_node();
         if node.is_none_or(is_group) {
             return list;
+        }
+        if let Some((talk, _)) = node.and_then(|n| self.talk_badge(&n.address)) {
+            let name = match self.traces.open && self.detail == Detail::Open {
+                true => "소통 내용 접기",
+                false => "소통 내용 보기",
+            };
+            list.push(Item::new(name, Do::Talk).value(talk));
         }
         let grant = work.map(|w| w.record.spec.grant.name());
         let effort = work.and_then(|w| w.record.spec.effort.clone());
@@ -785,6 +795,15 @@ impl Jihwi {
             Do::BotPage(leaf) => {
                 self.menu = None;
                 self.open_map_bot(leaf, window, cx);
+            }
+            Do::Talk => {
+                let shut = self.detail != Detail::Open;
+                self.detail = Detail::Open;
+                self.load_history(cx);
+                if shut {
+                    self.traces.open = false;
+                }
+                self.toggle_talk(cx);
             }
             Do::Open => {
                 self.detail = Detail::Open;

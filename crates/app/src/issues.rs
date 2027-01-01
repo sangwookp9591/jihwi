@@ -53,9 +53,11 @@ impl Jihwi {
             let label = label_of(flow).filter(|_| !wait)?;
             // 하나씩 한다. 쌓아 두면 밀린 이슈가 한꺼번에 돈다.
             let queued = self.flows.queue.iter().any(|(_, f)| f.workflow == flow.id);
-            let full = self.runs_of(&flow.id).count() >= OPEN_RUNS;
-            let free = !queued && !full && !self.flow_busy(&flow.id) && self.flow_quota(flow);
-            free.then(|| (flow.id.clone(), flow.folder.clone(), label.to_owned()))
+            let full = self.open_runs_of(&flow.id) >= OPEN_RUNS;
+            let busy = self.flow_busy(&flow.id);
+            let free = !queued && !full && !busy && self.flow_quota(flow);
+            // 도는 중에도 읽어야 그 이슈가 취소된 것을 안다.
+            (free || busy).then(|| (flow.id.clone(), flow.folder.clone(), label.to_owned()))
         });
         let due: Vec<_> = due.collect();
         for (id, folder, label) in due {
@@ -115,6 +117,16 @@ impl Jihwi {
         if whole {
             journal.forget_issues(id, &open).ok();
         }
+        if whole {
+            self.check_dropped(id, &open, cx);
+        }
+        let flow = self.flows.list.iter().find(|f| f.id == id);
+        if self.flow_busy(id) || self.pull_waits(id) || !flow.is_some_and(|f| self.flow_quota(f)) {
+            return;
+        }
+        let Some(journal) = &self.runs.journal else {
+            return;
+        };
         let mark = |number: u64| format!("issue:{id}:{number}");
         // 기록을 읽지 못하면 같은 이슈를 되풀이하지 않게 시작하지 않는다.
         let mut new = found.into_iter();
@@ -216,6 +228,9 @@ impl Jihwi {
         let held = label.to_owned();
         let on = self.flows.flow().is_some_and(|f| f.enabled);
         let on = on && self.flows.proposal.is_none();
+        let id = self.flows.flow().map(|f| f.id.clone());
+        let pulls = self.render_pulls(&id.unwrap_or_default(), theme, cx);
+        rows.extend(pulls.into_iter().map(|pull| part("올린 PR", theme, pull)));
         rows.push(
             row()
                 .child(press_with(

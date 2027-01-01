@@ -43,6 +43,10 @@ pub(crate) enum Wait {
     Step(String, usize),
     /// 끝났지만 아직 합치지 않은 작업
     Merge(String),
+    /// 앱이 더 고치지 못하거나 읽지 못하는 PR
+    Pull(String),
+    /// 맡은 이슈가 취소돼 멈춘 작업
+    Dropped(String),
     /// 봇이 돌보는 세션에 대해 제안하거나 물은 것
     Care(String),
     /// 봇이 끝내지 못한 일
@@ -79,6 +83,8 @@ enum Do {
     Again,
     /// 실패한 단계를 다시 한다.
     Redo,
+    /// 검토가 한 말을 붙여 고친 단계를 다시 한다.
+    Object,
     Merge,
     /// 새 브랜치로 올려 PR을 만든다.
     Pull,
@@ -94,6 +100,8 @@ enum Do {
 struct Request {
     wait: Wait,
     shape: Icon,
+    /// 봇이 물었으면 그 봇의 ID
+    bot: Option<String>,
     /// 물은 세션, 봇, 작업의 이름
     who: String,
     /// 폴더처럼 어디 일인지 알 수 있는 말
@@ -109,6 +117,12 @@ struct Request {
     leak: Option<String>,
     /// 마지막 것이 받아들이는 단추다.
     acts: Vec<(&'static str, Do)>,
+}
+
+/// 줄인 상자에 다 들어가지 않을 만큼 긴지. 폭은 어림한다.
+fn tall(text: &str) -> bool {
+    let rows = text.trim().lines().map(|l| l.chars().count() / 90 + 1);
+    rows.sum::<usize>() > 10
 }
 
 impl Request {
@@ -138,6 +152,7 @@ impl Request {
             Do::Settle(Status::Dropped),
             Do::Keep(memory::Status::Archived),
             Do::Again,
+            Do::Object,
             Do::Drop,
         ])
     }
@@ -170,7 +185,9 @@ impl Wait {
     pub(crate) fn bucket(&self) -> InboxTab {
         match self {
             Self::Ask(..) | Self::Step(..) | Self::Undo(_) => InboxTab::Urgent,
-            Self::Merge(_) | Self::Land(_) | Self::Later(_) => InboxTab::Merge,
+            Self::Merge(_) | Self::Pull(_) | Self::Dropped(_) | Self::Land(_) | Self::Later(_) => {
+                InboxTab::Merge
+            }
             Self::Care(_) | Self::Errand(_) | Self::Memory(..) | Self::Tip(..) | Self::Offer(_) => {
                 InboxTab::Bots
             }
@@ -195,6 +212,11 @@ pub(crate) struct Approvals {
 }
 
 impl Jihwi {
+    /// 사람의 답을 기다리는 것의 수
+    pub fn waiting(&self) -> usize {
+        self.waits().len()
+    }
+
     /// 사람이 정할 것을 급한 순서로. 세션을 멈춰 세운 것이 앞에 온다.
     pub(crate) fn waits(&self) -> Vec<Wait> {
         let mut waits = Vec::new();
@@ -206,7 +228,13 @@ impl Jihwi {
         }
         for run in self.all_runs() {
             let held = |p: &Phase| matches!(p, Phase::Doubtful(_) | Phase::Failed(_));
-            if let Some(part) = run.parts.iter().position(|p| held(&p.phase)) {
+            let origin = run.origin.as_ref();
+            if origin.is_some_and(|o| o.dropped.is_some()) {
+                waits.push(Wait::Dropped(run.id.clone()));
+            } else if run.resting() {
+                let trouble = run.watch.as_ref().and_then(|w| w.trouble());
+                waits.extend(trouble.map(|_| Wait::Pull(run.id.clone())));
+            } else if let Some(part) = run.parts.iter().position(|p| held(&p.phase)) {
                 waits.push(Wait::Step(run.id.clone(), part));
             } else if run.done() {
                 waits.push(Wait::Merge(run.id.clone()));
@@ -282,7 +310,7 @@ impl Jihwi {
         self.approvals.memories = found;
     }
 
-    fn session_name(&self, address: &str) -> String {
+    pub(crate) fn session_name(&self, address: &str) -> String {
         let label = self.node(address).map(|n| one_line(&n.label));
         label.unwrap_or_else(|| address.to_owned())
     }
@@ -296,6 +324,7 @@ impl Jihwi {
         let mut made = Request {
             wait: wait.clone(),
             shape: Icon::Chat,
+            bot: None,
             who: String::new(),
             place: String::new(),
             kind: "",
@@ -353,6 +382,7 @@ impl Jihwi {
                         made.title = format!("‘{}’ 단계를 받아들일까요?", step.title);
                         made.detail = why.clone();
                         made.acts.push(match by_agent(run, part) {
+                            _ if run.objection() == Some(part) => ("다시 고치기", Do::Object),
                             true => ("다시 맡기기", Do::Again),
                             false => ("거절", Do::Again),
                         });
@@ -371,8 +401,54 @@ impl Jihwi {
                     _ => return None,
                 }
             }
+            Wait::Pull(id) => {
+                let run = self.all_runs().find(|r| r.id == id)?;
+                let watch = run.watch.as_ref()?;
+                made.shape = Icon::Merge;
+                made.who = one_line(&run.plan.task);
+                made.place = watch.slug.clone();
+                made.kind = "PR 확인";
+                made.title = format!("PR #{}을 직접 봐 주세요", watch.number);
+                made.detail = watch.trouble()?;
+                made.acts = vec![("내가 맡기", Do::Pass), ("PR 열기", Do::See)];
+                // 읽지 못하는 동안에는 다시 맡겨도 할 수 있는 것이 없다.
+                if watch.held.is_some() {
+                    made.acts.push(("다시 맡기기", Do::Redo));
+                }
+            }
+            Wait::Dropped(id) => {
+                let run = self.all_runs().find(|r| r.id == id)?;
+                made.shape = Icon::Split;
+                made.who = one_line(&run.plan.task);
+                let folder = run.root.file_name().unwrap_or_default();
+                made.place = folder.to_string_lossy().into_owned();
+                made.kind = "이슈 취소";
+                made.title = "맡은 이슈가 취소돼 멈췄습니다. 하던 작업을 버릴까요?".into();
+                made.detail = run.origin.as_ref()?.dropped.clone()?;
+                made.acts = vec![
+                    ("작업 보기", Do::See),
+                    ("이어 하기", Do::Redo),
+                    ("버리기", Do::Drop),
+                ];
+            }
             Wait::Merge(id) => {
                 let run = self.all_runs().find(|r| r.id == id)?;
+                if let Some(watch) = run.watch.as_ref() {
+                    made.shape = Icon::Merge;
+                    made.who = one_line(&run.plan.task);
+                    made.place = watch.slug.clone();
+                    made.kind = "PR에 더 올리기";
+                    made.title = format!("PR #{}을 고쳤습니다. 더 올릴까요?", watch.number);
+                    let fixing = watch.fixing.map_or("고치기", |f| f.title());
+                    let last = run.parts.last().map(|p| p.result.as_str());
+                    made.detail = format!("{fixing}\n\n{}", last.unwrap_or_default());
+                    made.acts = vec![
+                        ("내가 맡기", Do::Pass),
+                        ("작업 보기", Do::See),
+                        ("PR에 더 올리기", Do::Pull),
+                    ];
+                    return Some(made);
+                }
                 made.shape = Icon::Merge;
                 made.who = one_line(&run.plan.task);
                 let folder = run.root.file_name().unwrap_or_default();
@@ -386,6 +462,9 @@ impl Jihwi {
                     "{}단계를 마쳤습니다. 무엇이 바뀌는지 다음 창에서 보고 정합니다.",
                     run.parts.len()
                 );
+                for (title, said) in run.judgments() {
+                    made.detail += &format!("\n\n{title}\n{said}");
+                }
                 if let Some(issue) = run.issue().filter(|_| run.changed()) {
                     made.kind = "PR 만들기";
                     made.title =
@@ -396,6 +475,9 @@ impl Jihwi {
                         ("내 폴더에 합치기", Do::Merge),
                         ("PR 만들기", Do::Pull),
                     ];
+                    if run.objection().is_some() {
+                        made.acts.insert(1, ("다시 고치기", Do::Object));
+                    }
                     return Some(made);
                 }
                 let merging = run.origin.as_ref().map(|o| o.merge).unwrap_or_default();
@@ -420,12 +502,15 @@ impl Jihwi {
                         false => ("끝맺기", Do::Merge),
                     },
                 ];
+                if run.objection().is_some() {
+                    made.acts.insert(1, ("다시 고치기", Do::Object));
+                }
             }
             Wait::Care(address) => {
                 let Care::Said { bot, order, .. } = &self.reviews.get(&address)?.care else {
                     return None;
                 };
-                made.shape = Icon::Bot;
+                made.bot = Some(bot.clone());
                 made.who = self.bot_name(bot);
                 made.place = self.session_name(&address);
                 let (kind, title, go) = match order.act {
@@ -460,7 +545,7 @@ impl Jihwi {
             Wait::Errand(id) => {
                 let errand = self.errands.list.iter().find(|e| e.id == id)?;
                 let (state, note) = self.errand_state(errand);
-                made.shape = Icon::Bot;
+                made.bot = Some(errand.bot.clone());
                 made.who = self.bot_name(&errand.bot);
                 let folder = errand.folder.file_name().unwrap_or_default();
                 made.place = folder.to_string_lossy().into_owned();
@@ -487,7 +572,7 @@ impl Jihwi {
             Wait::Memory(bot, text) => {
                 let mut list = self.approvals.memories.iter();
                 let (_, found) = list.find(|(b, m)| *b == bot && m.text == text)?;
-                made.shape = Icon::Bot;
+                made.bot = Some(bot.clone());
                 made.who = self.bot_name(&bot);
                 made.place = format!("일한 곳: {}", one_line(&found.source));
                 made.kind = "기억";
@@ -880,9 +965,15 @@ impl Jihwi {
         };
         // 고르던 요청이 그사이 사라졌으면 옆의 것에 답하지 않고 먼저 보여 준다.
         if self.approvals.picked.as_ref() != Some(&request.wait) {
-            let list = self.requests();
-            self.pick_request(self.place_in(&list), window, cx);
-            return;
+            let at = self.place_in(&self.requests());
+            // 바뀐 목록을 이미 읽을 만큼 보였으면 골라진 것으로 보이는 그 카드에 답한다.
+            let read = self.requests_read(cx);
+            let shown = self.approvals.shown.take();
+            self.pick_request(at, window, cx);
+            if !read {
+                return;
+            }
+            self.approvals.shown = shown;
         }
         let act = if yes { request.yes() } else { request.no() };
         match act {
@@ -963,6 +1054,20 @@ impl Jihwi {
                     End::Merge
                 };
                 self.ask_end(end, cx);
+                return;
+            }
+            (Wait::Merge(id) | Wait::Step(id, _), Do::Object) => {
+                self.works.mode = Mode::Object(id.clone());
+                self.clear_input(window, cx);
+                cx.notify();
+                return;
+            }
+            (Wait::Merge(id) | Wait::Pull(id), Do::Pass) => self.take_pull(id, cx),
+            (Wait::Pull(id), Do::Redo) => self.give_pull(id, cx),
+            (Wait::Dropped(id), Do::Redo) => self.keep_dropped(id, cx),
+            (Wait::Dropped(id), Do::Drop) => {
+                self.open_run_at(&id.clone(), 0, window, cx);
+                self.ask_end(End::Discard, cx);
                 return;
             }
             (Wait::Care(address), Do::Carry) => {
@@ -1046,7 +1151,13 @@ impl Jihwi {
         match wait {
             Wait::Ask(address, _) | Wait::Care(address) => self.show_session(address, window, cx),
             Wait::Step(id, part) => self.open_run_at(id, part + 1, window, cx),
-            Wait::Merge(id) => self.open_run_at(id, 0, window, cx),
+            Wait::Merge(id) | Wait::Dropped(id) => self.open_run_at(id, 0, window, cx),
+            Wait::Pull(id) => {
+                let watch = self.all_runs().find(|r| r.id == *id);
+                if let Some(watch) = watch.and_then(|r| r.watch.as_ref()) {
+                    cx.open_url(&watch.url);
+                }
+            }
             Wait::Errand(id) => self.see_errand(*id, window, cx),
             Wait::Offer(name) => {
                 self.works.mode = Mode::Browse;
@@ -1323,6 +1434,7 @@ impl Jihwi {
             Wait::Ask(..) if request.risk.is_some() || request.leak.is_some() => theme.danger,
             Wait::Step(..) if request.kind == "단계 실패" => theme.danger,
             Wait::Ask(..) | Wait::Step(..) => theme.attention,
+            Wait::Pull(_) | Wait::Dropped(_) => theme.attention,
             Wait::Merge(_) | Wait::Land(_) => theme.message,
             Wait::Care(_) | Wait::Errand(_) => theme.attention,
             Wait::Memory(..) | Wait::Tip(..) | Wait::Offer(_) | Wait::Later(_) => theme.muted,
@@ -1472,7 +1584,10 @@ impl Jihwi {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(12.0))
-                    .child(icon(request.shape, 15.0, theme.muted))
+                    .child(match &request.bot {
+                        Some(bot) => self.render_avatar(bot, 20.0, theme),
+                        None => icon(request.shape, 15.0, theme.muted).into_any_element(),
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -1513,11 +1628,13 @@ impl Jihwi {
                     .into_any_element(),
             })
             .when(!request.detail.trim().is_empty(), |el| {
+                // 허락할 명령은 끝까지 보인다. 고르지 않은 카드만 줄이고 줄였다고 적는다.
+                let whole = request.code && on;
+                let cut = !whole && tall(&request.detail);
                 el.child(
                     div()
                         .id(("ask-detail", at))
-                        .max_h(px(220.0))
-                        .overflow_y_scroll()
+                        .when(!whole, |el| el.max_h(px(220.0)).overflow_y_scroll())
                         .px(px(12.0))
                         .py(px(9.0))
                         .rounded(px(8.0))
@@ -1527,6 +1644,18 @@ impl Jihwi {
                         .when(request.code, |el| el.font_family(MONO).text_size(px(12.0)))
                         .child(request.detail.trim().to_owned()),
                 )
+                .when(cut, |el| {
+                    el.child(
+                        div()
+                            .debug_selector(move || format!("ask-{at}-cut"))
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .child(match request.code {
+                                true => "뒤가 더 있습니다. 이 카드를 고르면 모두 보입니다.",
+                                false => "뒤가 더 있습니다. 상자를 내리면 보입니다.",
+                            }),
+                    )
+                })
             })
             .children(land_diff_view)
             .when_some(request.leak.clone(), |el, leak| {

@@ -162,7 +162,7 @@ fn file(address: &str) -> Result<(Provider, PathBuf)> {
     Ok((provider, path))
 }
 
-fn locate(home: &Path, claude: &Path, provider: Provider, id: &str) -> Option<PathBuf> {
+pub(crate) fn locate(home: &Path, claude: &Path, provider: Provider, id: &str) -> Option<PathBuf> {
     match provider {
         Provider::Claude => std::fs::read_dir(claude.join("projects"))
             .ok()?
@@ -183,7 +183,7 @@ fn locate(home: &Path, claude: &Path, provider: Provider, id: &str) -> Option<Pa
     }
 }
 
-fn locate_sub(claude: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn locate_sub(claude: &Path, id: &str) -> Option<PathBuf> {
     let folders = |path: PathBuf| std::fs::read_dir(path).into_iter().flatten().flatten();
     folders(claude.join("projects"))
         .flat_map(|project| folders(project.path()))

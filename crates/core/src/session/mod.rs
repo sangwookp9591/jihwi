@@ -5,6 +5,7 @@
 
 mod models;
 pub mod protocol;
+mod reads;
 
 use std::{
     collections::VecDeque,
@@ -322,85 +323,17 @@ impl Ask {
     /// 폴더 안을 읽기만 하는 명령인지. agy는 `git log`도 묻기 때문에, 이것까지 막으면 조사를 할 수 없다.
     /// 조금이라도 모르겠으면 아니라고 한다.
     pub fn only_reads(&self, folder: &Path) -> bool {
-        self.wants == Wants::Command && self.risk.is_none() && only_reads(&self.detail, folder)
+        self.wants == Wants::Command
+            && self.risk.is_none()
+            && reads::only_reads(&self.detail, folder)
     }
-}
 
-fn only_reads(command: &str, folder: &Path) -> bool {
-    const LONGEST: usize = 1000;
-    let command = command.replace("2>/dev/null", "").replace("2>&1", "");
-    let odd = |c: char| "$`<>(){}\n\r".contains(c);
-    if command.len() > LONGEST || command.contains(odd) {
-        return false;
+    /// 사람이 정한 완료 명령 `check`를 세션이 미리 돌려 보려는 것인지
+    pub fn is_check(&self, check: &str, folder: &Path) -> bool {
+        self.wants == Wants::Command
+            && self.risk.is_none()
+            && reads::fits_check(&self.detail, check, folder)
     }
-    let command = command.replace("&&", ";").replace('|', ";");
-    // 하나만 남은 `&`는 뒤에서 돌리는 명령이다.
-    if command.contains('&') {
-        return false;
-    }
-    let mut parts = command.split(';').map(str::trim).filter(|p| !p.is_empty());
-    let mut any = false;
-    parts.all(|part| {
-        any = true;
-        // 따옴표와 `\\`로 옵션을 숨기지 못하게 떼고 본다.
-        let words = part.split_whitespace();
-        let words: Vec<String> = words.map(|w| w.replace(['"', '\'', '\\'], "")).collect();
-        let Some((name, args)) = words.split_first() else {
-            return false;
-        };
-        let (denied, args): (&[&str], &[String]) = match name.as_str() {
-            "ls" | "cat" | "head" | "wc" | "pwd" | "cd" | "echo" | "nl" | "cut" | "stat" => {
-                (&[], args)
-            }
-            "grep" => (&[], args),
-            "tail" => (&["-f", "-F", "--f", "--retry"], args),
-            "rg" => (&["--pre", "--hostname-bin"], args),
-            "find" => (&["-exec", "-ok", "-delete", "-fprint", "-fls"], args),
-            "git" => {
-                const READS: [&str; 9] = [
-                    "log",
-                    "show",
-                    "diff",
-                    "status",
-                    "blame",
-                    "ls-files",
-                    "grep",
-                    "shortlog",
-                    "rev-parse",
-                ];
-                match args.split_first() {
-                    Some((sub, rest)) if READS.contains(&sub.as_str()) => {
-                        (&["--ou", "--op", "--ext", "--textc", "-O"], rest)
-                    }
-                    _ => return false,
-                }
-            }
-            _ => return false,
-        };
-        args.iter()
-            .all(|a| !denied.iter().any(|d| a.starts_with(d)) && near(a, folder))
-    }) && any
-}
-
-/// 명령에 적은 말이 폴더 밖이나 비밀값 파일을 가리키지 않는지
-fn near(word: &str, folder: &Path) -> bool {
-    let value = match word.strip_prefix('-') {
-        Some(option) => option
-            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-')
-            .trim_start_matches('='),
-        None => word,
-    };
-    let up = value == ".." || value.contains("../") || value.ends_with("/..");
-    let glob = value.starts_with('.') && value.contains(['*', '?', '[']);
-    if up || glob || value.starts_with('~') || value.contains(".env") {
-        return false;
-    }
-    // `HEAD:/x`처럼 저장소 안을 가리키는 말은 `/`로 시작하지 않는다.
-    !value.starts_with('/')
-        || Path::new(value).starts_with(folder)
-        || folder
-            .canonicalize()
-            .is_ok_and(|real| Path::new(value).starts_with(real))
 }
 
 /// 심볼릭 링크를 따라가도 폴더 안인지. git이 쓰는 파일은 훅으로 명령을 실행할 수 있어 뺀다.
@@ -794,7 +727,9 @@ pub fn risk(command: &str) -> Option<String> {
         "rm", "rmdir", "unlink", "delete", "drop", "truncate", "sudo", "kill", "pkill", "killall",
         "dd", "mkfs", "push", "deploy", "publish", "login", "logout", "reset", "clean", "pay",
     ];
+    // `docker run --rm`은 끝난 컨테이너만 치운다.
     command
+        .replace("--rm ", " ")
         .split(|c: char| !c.is_alphanumeric())
         .find(|word| WORDS.contains(&word.to_lowercase().as_str()))
         .map(str::to_owned)

@@ -25,6 +25,7 @@ use crate::{
     routing::{Duty, Rules, Topic},
     run::{Auto, Merging, Origin, Phase, Run, clip},
     session::{Choice, Grant, Provider, risk},
+    soul,
 };
 
 /// 사람이 직접 시작하지 않은 실행의 하루 상한. 잘못 만든 발동이 구독을 다 쓰지 않게 한다.
@@ -339,6 +340,11 @@ pub struct Bot {
     /// 맡은 세션에서 문제를 찾으면 시작할 수 있는 워크플로우의 ID
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub workflows: BTreeSet<String>,
+    /// `SOUL.md`에 적은 성격. 이 파일에는 적지 않는다.
+    #[serde(skip)]
+    pub soul: String,
+    #[serde(skip)]
+    pub avatar: Option<PathBuf>,
 }
 
 fn is_ask(grant: &Grant) -> bool {
@@ -484,6 +490,18 @@ impl Workflow {
         Ok(())
     }
 
+    /// 앞 단계의 변경을 검토해, 문제를 찾으면 돌려보내는 단계인지
+    pub fn sends_back(&self, node: &Node) -> bool {
+        let made = self.steps.iter().filter(|s| node.reviews.contains(&s.key));
+        node.kind == Kind::Agent
+            && node.read_only
+            && node.choices.is_empty()
+            && !node.debate
+            && made
+                .into_iter()
+                .any(|s| s.kind == Kind::Agent && !s.read_only)
+    }
+
     pub fn webhook(&self) -> Option<&Trigger> {
         let mut triggers = self.triggers.iter();
         triggers.find(|t| matches!(t, Trigger::Webhook { .. }))
@@ -536,6 +554,10 @@ impl Workflow {
             let mut role = String::new();
             if let Some((bot, memory)) = bot {
                 role = format!("이름: {}\n{}", bot.name, bot.role.trim());
+                let persona = soul::persona(bot);
+                if !persona.is_empty() {
+                    role += &format!("\n\n{persona}");
+                }
                 if !memory.trim().is_empty() {
                     role += &format!(
                         "\n\n지난 실행에서 남긴 기억. 사실인지 확인하고 쓰세요.\n{}",
@@ -662,6 +684,8 @@ impl Workflow {
             back: fire.back.clone(),
             issue: fire.issue.clone(),
             pull: None,
+            dropped: None,
+            kept: false,
         }
     }
 
@@ -810,6 +834,7 @@ impl Library {
             let mut bot: Bot = toml::from_str(text).context("봇을 해석할 수 없음")?;
             ensure!(valid_id(id), "ID는 영어 소문자, 숫자, `-`로 40자까지: {id}");
             bot.id = id.to_owned();
+            self.read_soul(&mut bot);
             Ok(bot)
         })
     }
@@ -864,6 +889,7 @@ impl Library {
 
     pub fn remove_bot(&self, id: &str) -> Result<()> {
         std::fs::remove_file(self.bot_file(id))?;
+        self.forget_soul(id)?;
         self.forget_memory(id)
     }
 
@@ -1057,8 +1083,13 @@ impl Library {
     pub fn stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hash = std::hash::DefaultHasher::new();
-        for folder in ["workflows", "bots", "proposals"] {
-            let mut files: Vec<_> = std::fs::read_dir(self.root.join(folder))
+        let bots = std::fs::read_dir(self.bots_folder()).into_iter().flatten();
+        let mut souls: Vec<_> = bots.flatten().map(|f| f.path()).collect();
+        souls.retain(|p| p.is_dir());
+        souls.sort();
+        let folders = ["workflows", "bots", "proposals"].map(|f| self.root.join(f));
+        for folder in folders.into_iter().chain(souls) {
+            let mut files: Vec<_> = std::fs::read_dir(folder)
                 .into_iter()
                 .flatten()
                 .flatten()
@@ -1249,7 +1280,7 @@ pub fn guide() -> String {
          - debate: 서로 다른 구독의 세 세션이 토론해야 하면 true. choices와 함께 쓸 수 없습니다.\n\
          - keep: 앞 단계 하나와 같은 대화를 이어야 하면 true\n\
          - check: 파일을 고치는 단계가 끝났는지 확인할 명령. 이 폴더에서 실제로 쓸 수 있는 것만\n\
-         - reviews: 이 단계가 검토하는 앞 단계\n\
+         - reviews: 이 단계가 검토하는 앞 단계. read_only면 앱이 `통과`나 `고치기`를 고르게 하고, `고치기`면 그 앞 단계로 돌려보냅니다. 이때 choices는 비우세요.\n\
          - 쓰지 않는 칸은 빈 글이나 빈 목록으로 둡니다. 단계는 {MAX_PIECES}개까지입니다.\n\
          - 삭제, 배포, 푸시처럼 되돌리기 어려운 명령은 넣지 마세요. 사람이 직접 넣습니다.\n\n\
          발동(triggers)\n\

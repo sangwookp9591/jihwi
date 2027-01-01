@@ -423,6 +423,35 @@ fn only_edits_inside_the_folder_are_allowed_for_a_person() {
 }
 
 #[test]
+fn the_check_a_person_chose_is_not_asked_again() {
+    let folder = Folder::new("check");
+    const CHECK: &str = "cargo fmt --check && cargo test --locked -p 'jihwi-core'";
+    let fits = |command: &str| {
+        let ask = Ask {
+            id: "1".into(),
+            title: String::new(),
+            detail: command.into(),
+            risk: jihwi_core::session::risk(command),
+            wants: Wants::Command,
+        };
+        ask.is_check(CHECK, &folder.0)
+    };
+    assert!(fits(CHECK));
+    assert!(fits(
+        r#"/bin/zsh -lc "cargo test --locked -p jihwi-core 2>&1 | tail -n 20""#
+    ));
+    for other in [
+        "cargo test",
+        "cargo test --locked -p jihwi-core --config a",
+        "X=1 cargo fmt --check",
+        "cargo fmt --check > a",
+        "cargo fmt --check; touch a",
+    ] {
+        assert!(!fits(other), "{other}");
+    }
+}
+
+#[test]
 fn a_reading_step_may_look_but_not_touch() {
     let folder = Folder::new("look");
     let reads = |command: &str| {
@@ -443,6 +472,16 @@ fn a_reading_step_may_look_but_not_touch() {
         "grep -rn \"initials\" . 2>/dev/null",
         "find . -name '*.py'",
         &format!("cat {}/a.py", folder.0.display()),
+        // codex는 모든 명령을 셸로 감싸서 묻는다.
+        r#"/bin/zsh -lc "sed -n '1,350p' src/audit.rs && sed -n '1,300p' tests/audit.rs""#,
+        r#"/bin/zsh -lc "git status --short && rg --files -g 'AGENTS.md' -g '*audit.rs'""#,
+        r#"/bin/zsh -lc 'rg -n "turns_check|doubts\(" src'"#,
+        r#"/bin/zsh -lc "rg -n \"a|b\" src | head -5""#,
+        "/bin/zsh -lc pwd",
+        "rg -n 'a|b;c' src",
+        "sed -n '1,5p;9,$p' a.rs",
+        "ls -a && command -v cargo",
+        "git status\nls",
     ] {
         assert!(reads(good), "{good}");
     }
@@ -471,6 +510,22 @@ fn a_reading_step_may_look_but_not_touch() {
         "git checkout .",
         "rg --pre touch a",
         "X=1 ls",
+        r#"/bin/zsh -lc "ls; touch a""#,
+        r#"/bin/zsh -lc "cat /etc/hosts""#,
+        r#"/bin/zsh -lc "echo \$(touch a)""#,
+        r#"/bin/zsh -lc "ls" ; touch a"#,
+        r#"/bin/zsh -lc "zsh -c 'touch a'""#,
+        r#"/bin/zsh -ic "ls""#,
+        "ls 2>&1a",
+        "ls 2>/dev/null/../a",
+        "ls |& touch a",
+        "sed -i '' 's/a/b/' a",
+        "sed -n '1w b' a",
+        "command rm a",
+        "command -v cargo -p rm",
+        "sed -n '1,5p' -i a",
+        "sed -n -e '1,5p' a",
+        "ls 'a",
         "tail -f a",
     ] {
         assert!(!reads(bad), "{bad}");

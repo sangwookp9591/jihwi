@@ -4,10 +4,24 @@
 
 ## 지금 상태
 
-- **코드:** 아래의 일까지 모두 `main`에 푸시되어 있다.
-- **검사:** 로컬과 GitHub Actions(`테스트` 워크플로우 `53114328183`, `54740b4`, macOS arm64) 모두 `cargo fmt --check`, clippy(`-D warnings`), 테스트 **497개**를 통과했다.
-- **설치된 앱:** `/Applications/Jihwi.app`은 `54740b4`의 릴리스 빌드다. 켜져서 세션 지도가 나오고 세션 목록이 되살아나는 것까지 확인했다. 아래 47~48번 기능은 이 앱 창에서 아직 써 보지 않았다.
-- **가장 최근에 푸시한 일(까닭은 [DECISIONS.md](DECISIONS.md) 47~48번):** 설치된 앱에 들어 있다.
+- **코드:** 49~53번까지 모두 `main`에 푸시되어 있다.
+- **검사:** 로컬에서 `cargo fmt --check`, clippy(`-D warnings`), 테스트 **529개**를 통과했다. GitHub Actions는 `f9094b7`까지 통과했다.
+- **설치된 앱:** `/Applications/Jihwi.app`은 `54740b4`의 릴리스 빌드다. 49~52번 기능은 들어 있지 않다.
+- **이번에 한 일(까닭은 [DECISIONS.md](DECISIONS.md) 49~53번, 팩토리의 전체 그림은 [FACTORY.md](FACTORY.md)):**
+
+| 기능 | 확인한 것 | 확인하지 못한 것 |
+| --- | --- | --- |
+| 봇 목록을 카드로, 봇마다 얼굴과 아바타 | GPUI 테스트, 견본 그림(카드, 설정), 실제 `sips`와 `qlmanage` | 실제 앱 창에서 그림 고르기, 지도·승인·워크플로우에 나오는 얼굴 |
+| 봇의 성격(`SOUL.md`) | 단위 테스트, 실제 claude(sonnet, haiku)의 판단이 그대로인 것 | codex, agy, 직접 하는 긴 일 |
+| 올린 PR을 지켜보고 CI 실패·충돌·리뷰를 돌려보내기 | 단위·GPUI 테스트(가짜 `gh`), 견본 그림 | 진짜 PR |
+| 세션과 하위 세션의 명령·보고 횟수 | 단위·GPUI 테스트, 견본 그림, 이 컴퓨터의 실제 claude와 codex 기록(`cargo run -p jihwi-core --example talk`) | 실제 앱 창, agy와 Orca의 살아 있는 하위 세션 |
+| 봇의 `활동` 탭과 카드의 마지막 활동 | 단위·GPUI 테스트, 견본 그림 | 실제 앱 창 |
+| 읽기만 하는 명령과 정해 둔 완료 명령은 다시 묻지 않기 | 단위 테스트, 실제 codex가 보낸 명령의 꼴 | — |
+| 검토 단계가 찾은 문제를 고친 단계로 돌려보내기, 사람의 말을 붙여 `다시 고치기` | 단위·GPUI 테스트, 실제 codex와 claude로 이 저장소의 이슈 #1을 처리 | 실제 앱 창 |
+| 고른 승인 카드에서 긴 명령을 끝까지 보이기, 동시에 변경을 읽어도 임시 인덱스가 겹치지 않기, 샌드박스에 막히면 우회하지 말라는 지시 | 단위·GPUI 테스트 | 실제 앱 창 |
+| 승인 화면에서 새로 온 요청에 `⌘Y` 한 번으로 답하기, 어느 화면에서나 `⌘P` | GPUI 테스트 | 실제 앱 창 |
+
+- **47~48번으로 한 일(까닭은 [DECISIONS.md](DECISIONS.md) 47~48번):** 설치된 앱에 들어 있다.
 
 | 기능 | 확인한 것 | 확인하지 못한 것 |
 | --- | --- | --- |
@@ -38,7 +52,8 @@
 
 ### A. 사용자의 답을 기다리는 것 (먼저 묻고 진행)
 
-1. **진짜 저장소에서 GitHub 이슈 → PR까지 시험하기.** 시험해도 되는 저장소를 사용자가 알려 줘야 한다. 그 전에는 실제 저장소에 시험용 이슈, 브랜치, PR을 만들지 않는다.
+1. **이 저장소로 이슈 → PR까지 돌려 보기(진행 중).** 사용자가 이 프로젝트를 만드는 데 이 앱을 쓰자고 했다. 라벨 `jihwi`와 이슈 #1을 만들었다. PR을 합치는 것은 사용자가 정한다. 다른 저장소에는 시험용 이슈, 브랜치, PR을 만들지 않는다.
+2. **커밋과 푸시, 앱 바꾸기.** 49~52번을 올리고 앱을 바꿀지 묻는다.
 
 ### B. 다음 세션에서 바로 이어 갈 수 있는 작업 후보
 
@@ -49,7 +64,7 @@
 3. **세션 지도 대형 환경 대응:** 세션이 많아질 때를 위한 폴더/프로젝트별 그룹 접기·필터링, `⌘+스크롤` 줌 또는 미니맵.
 4. **미검증 실전 항목 정리:** 아래 "남은 일 → 1. 아직 확인하지 못한 것" 항목(워크플로우 마우스 드래그 연결, `agy` MCP 도구 호출, 물리 한글 키보드 멀티라인 조합, 도는 세션이 있는 상태에서 Dock `종료` 확인 등).
 
-5. **`marshal-factory-v2`에서 더 가져올 것:** QA 화면 캡처를 확인 기록에 남기기, 합친 뒤 실패가 합치기 전부터 있던 것인지 구분하기, PR을 올린 뒤 CI 실패·리뷰·충돌을 세션에 돌려보내기(A의 1번을 마친 뒤).
+5. **`marshal-factory-v2`에서 더 가져올 것:** QA 화면 캡처를 확인 기록에 남기기, 합친 뒤 실패가 합치기 전부터 있던 것인지 구분하기.
 
 ### 앱을 바꾸는 방법
 
@@ -71,7 +86,8 @@
 2. [DECISIONS.md](DECISIONS.md): 그렇게 정한 이유. 바꾸기 전에 확인한다
 3. [PLAN.md](PLAN.md): 단계별 완료 조건과 남은 한계
 4. [DESIGN.md](DESIGN.md): 키, 상태 표시, 움직임. [SPEC.md](SPEC.md)는 처음 정한 요구사항
-5. [RULES.md](RULES.md): SQLite `rules` 테이블과 동기화되는 현재 적용 규칙 및 작업 기록 기준
+5. [FACTORY.md](FACTORY.md): 참고한 소프트웨어 팩토리의 처리, 제어, 감시와, 거기서 가져와 만든 것
+6. [RULES.md](RULES.md): SQLite `rules` 테이블과 동기화되는 현재 적용 규칙 및 작업 기록 기준
 
 ## 사용자가 정한 것
 
@@ -118,7 +134,7 @@
 | 오른쪽 클릭 메뉴 | `crates/app/src/menu.rs` |
 | 끝나면 리뷰와 돌려보내기 | `crates/app/src/after.rs`. 변경 읽기는 `worktree.rs`의 `changes`, 글과 판정은 `core/src/review.rs` |
 | 끝나면 QA | 도구와 글은 `crates/core/src/qa.rs`, 띄우기와 판정은 `after.rs`. 실제 CLI로는 `cargo run -p jihwi-core --example qa`. 안내에 더할 것은 `qa::Tip`, 묻는 곳은 `inbox.rs`의 `Wait::Tip` |
-| 봇 화면, 세션 돌보기, 직접 일하기 | `crates/app/src/crew.rs`. 판단의 글과 답, 본보기는 `crates/core/src/keeper.rs`, 봇의 저장은 `workflow.rs`의 `Library` |
+| 봇 화면, 세션 돌보기, 직접 일하기 | `crates/app/src/crew.rs`. 판단의 글과 답, 본보기는 `crates/core/src/keeper.rs`, 성격과 아바타는 `soul.rs`와 `app/src/face.rs`, 봇의 저장은 `workflow.rs`의 `Library` |
 | 봇이 맡은 일의 장부와 완료 판정 | 규칙과 글은 `crates/core/src/errand.rs`, 세션과 잇기는 `crates/app/src/errand.rs`. 실제 CLI로는 `cargo run -p jihwi-core --example errand` |
 | 승인 화면(`⌘I`) | `crates/app/src/inbox.rs`. 무엇이 사람을 기다리는지는 `waits` |
 | 확인창과 승인 단추 | `crates/app/src/dialog.rs` |
@@ -128,6 +144,9 @@
 | 세션이 선택지로 묻는 것 | `crates/app/src/choose.rs`. CLI별 모양은 `session/protocol.rs` |
 | GitHub 이슈와 PR | `crates/core/src/github.rs`, `crates/app/src/issues.rs`. 올리기는 `worktree.rs`의 `offer` |
 | 세션 지도의 봇 | `crates/app/src/crew_map.rs`. 자리 정하기는 `core/src/layout.rs` |
+| 명령·보고 횟수와 봇의 활동 | `crates/core/src/talk.rs`, `crates/core/src/deed.rs`. 화면과 적는 곳은 `crates/app/src/trace.rs` |
+| 다시 묻지 않는 읽기 명령 | `crates/core/src/session/reads.rs` |
+| 창 없이 진짜 앱 돌리기 | `crates/app/examples/operate.rs`. 쓰는 법은 파일 맨 위 |
 | 봇의 기억 | `crates/core/src/memory.rs`. 장부와 기억 화면은 `crates/app/src/desk.rs` |
 | 노드에 보이는 상태 | `crates/app/src/progress.rs` |
 | 왼쪽 메뉴, 머리말, 입력 카드, 아이콘 | `crates/app/src/frame.rs` |
@@ -258,7 +277,7 @@ cargo run -p jihwi-core --example review -- <claude|codex|agy> <모델> <빈 폴
   - 처음 실행에서 읽기 전용 agy 봇이 `git log`와 앞 결과 패킷을 읽지 못해 판정이 `사람`으로 끝났다. 읽기 명령 허용(`Ask::only_reads`)과 지시 원문 전달로 고쳤다.
 - 워크플로우와 진행 표시는 `f92f1c1`까지 `main`에 푸시했다. 그 앞의 일도 모두 `main`에 올렸다(`f608e57` 이후 실전 검증 중 고친 `provider/command.rs` 고아 프로세스 수정, 멀티라인 한글 IME 단위 테스트, 이 문서 갱신 포함).
 - **마지막에 더한 것(2026-12-30):** 워크플로우 직접 조립 고르기(`flow_make.rs`), 새 작업의 처리 방식·권한과 설정의 기본값(`manner.rs`), claude 자동 압축 설정, agy 파일 수정 요청 알아보기. 권한 단계는 세 CLI로 실제 확인했다.
-- **화면을 새로 그렸다(2026-12-30).** 배치는 [DESIGN.md](DESIGN.md)에 있다. 그림은 `preview <폴더> <graph|works|trust|flows|guide|frames> [dark|light]`로 나눠 동시에 만들 수 있다. 릴리스 빌드의 CPU 프레임 시간은 중앙값 5.8~7.2ms다.
+- **화면을 새로 그렸다(2026-12-30).** 배치는 [DESIGN.md](DESIGN.md)에 있다. 그림은 `preview <폴더> <graph|works|trust|flows|guide|bots|frames> [dark|light]`로 나눠 동시에 만들 수 있다. 릴리스 빌드의 CPU 프레임 시간은 중앙값 5.8~7.2ms다.
 - **T3 Code 설정에서 골라 넣은 것(2026-12-30):** 나중에 보기(`⌘⇧L`), 일하는 동안 잠들지 않기, 끊긴 세션 저절로 잇기, 사용량이 떨어지면 다른 모델, 새 워크트리에서 시작, 원격의 최신 커밋에서 시작, 다 쓴 워크트리 지우기. 모두 처음에는 꺼져 있다. CLI 새 버전 확인, 브랜치 이름 방식, 프로젝트별 기본값, PR 합치기 설정은 넣지 않았다.
 - **세션 메뉴와 끝나면 리뷰(2026-12-30):** 세션을 오른쪽 클릭하거나 `세션 설정`을 눌러 권한, 모델, 리뷰, 결과 넘기기, 나누기를 바꾼다. 리뷰 프롬프트는 `claude`(haiku)와 `codex`(gpt-6-luna)로 한 번씩 불러 심어 둔 버그를 찾는 것을 봤다. 앱 창에서 끝까지 돌려 보지는 않았다.
 - **끝나면 QA와 봇(2026-12-31):** 세션마다 QA와 도구를 정하고, `봇`(`⌘⇧B`) 화면에서 봇을 만들어 세션 묶음을 맡기거나 직접 시킨다. 앱이 판단해 세션을 더 띄우는 일은 봇의 `묻지 않고 시키기`로 정하며 처음에는 꺼져 있다. `qa` 예제로 확인한 것: claude(sonnet)가 `ego-browser`로 시험 페이지를 눌러 심어 둔 버그 2개를 찾았고, 봇의 판단도 한 번 맞았다. codex는 `명령까지 허용`에서 서버와 브라우저를 띄우지 못했다. 앱 창에서 끝까지 돌려 보지는 않았다. 앱을 끄면 돌던 QA와 세션을 돌보던 봇의 판단은 결과를 잃는다.

@@ -151,7 +151,7 @@ impl Jihwi {
     pub(crate) fn in_dialog(&self) -> bool {
         matches!(
             self.works.mode,
-            Mode::Confirm(_) | Mode::Check { .. } | Mode::Guide(..)
+            Mode::Confirm(_) | Mode::Check { .. } | Mode::Guide(..) | Mode::Object(_)
         )
     }
 
@@ -288,6 +288,13 @@ impl Jihwi {
                 ],
                 Some("실행 방법, 열 주소, 꼭 볼 화면".to_owned()),
                 vec![press("저장", Look::Main, true, theme, open)],
+            ),
+            Mode::Object(_) => (
+                Role::Dialog,
+                "다시 고치게 할까요?".to_owned(),
+                vec!["검토가 한 말을 붙여 고친 단계를 다시 하고, 끝나면 다시 검토합니다.".into()],
+                Some("덧붙일 말 (없으면 비워 두세요)".to_owned()),
+                vec![press("다시 고치기", Look::Main, true, theme, open)],
             ),
             _ => return None,
         };

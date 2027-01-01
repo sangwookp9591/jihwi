@@ -16,6 +16,7 @@ use gpui::{
 };
 use jihwi_core::{
     cron::{self, Cron},
+    deed::Deed,
     errand::{Status, Task, schedule_mark},
     keeper::{self, Act, Handler, MAX_ORDERS, Order, Scene},
     plan::Assigned,
@@ -23,7 +24,7 @@ use jihwi_core::{
     routing::{Duty, Need},
     run::{Proof, Run},
     session::{Grant, Line, State, outbound},
-    verify,
+    soul, verify,
     workflow::{Bot, Fire, PER_DAY, valid_id},
     worktree,
 };
@@ -37,7 +38,7 @@ use crate::{
     dialog::{Look, press_with},
     flow_edit::Act as Todo,
     flows::Gone,
-    frame::{COLUMN, Icon, card, icon},
+    frame::{COLUMN, card},
     menu::Page,
     plan::{turn_effort, turn_model},
     settings::switch,
@@ -58,12 +59,18 @@ enum Want {
     #[default]
     Work,
     Name,
+    Soul,
     Role,
     Done,
     Check,
     Duty,
     When,
 }
+
+/// 성격을 처음 적을 때 채워 두는 글
+const SOUL_START: &str = "말투: \n중요하게 보는 것: \n하지 않는 것: ";
+/// 봇 카드의 가장 좁은 폭
+const CARD: f32 = 220.0;
 
 /// 봇 화면에서 보고 있는 자리
 #[derive(Debug, Default)]
@@ -80,6 +87,8 @@ pub(crate) struct Crew {
     /// 장부나 기억에서 고른 줄과 단추
     pub item: usize,
     pub act: usize,
+    /// 활동에서 추려 보는 것
+    pub part: Option<jihwi_core::deed::Part>,
     pub scroll: ScrollHandle,
     rows: ScrollHandle,
     /// 지우기를 묻는 중이면 끝난 뒤 이 화면으로 돌아온다.
@@ -89,6 +98,8 @@ pub(crate) struct Crew {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
     Name,
+    Avatar,
+    Soul,
     Role,
     Done,
     Check,
@@ -105,8 +116,10 @@ enum Row {
     Remove,
 }
 
-const ROWS: [Row; 15] = [
+const ROWS: [Row; 17] = [
     Row::Name,
+    Row::Avatar,
+    Row::Soul,
     Row::Role,
     Row::Done,
     Row::Check,
@@ -129,6 +142,7 @@ impl Want {
         Some(match self {
             Self::Work => return None,
             Self::Name => Row::Name,
+            Self::Soul => Row::Soul,
             Self::Role => Row::Role,
             Self::Done => Row::Done,
             Self::Check => Row::Check,
@@ -142,7 +156,8 @@ impl Row {
     /// 이 줄에서 시작하는 묶음의 이름
     fn head(self) -> Option<&'static str> {
         Some(match self {
-            Self::Name => "하는 일",
+            Self::Name => "누구인지",
+            Self::Role => "하는 일",
             Self::Group => "세션 돌보기",
             Self::Duty => "정해 둔 일",
             Self::Model => "직접 일할 때",
@@ -264,6 +279,7 @@ impl Jihwi {
             return;
         }
         let lines = own.map(|w| w.record.lines.clone());
+        self.heard_from(&bot.id, address);
         let by = match self.assigned_to(&bot, Duty::T1Judge) {
             Ok(by) => by,
             Err(e) => {
@@ -379,6 +395,7 @@ impl Jihwi {
             // 멈춘 것도 사람이 이어 할 수 있으므로 끝난 것이 아니다.
             let state = match r.halted {
                 true => "멈춤",
+                false if r.resting() => "PR을 지켜보는 중",
                 false if r.done() => "합치기를 기다림",
                 false => "진행 중",
             };
@@ -539,6 +556,7 @@ impl Jihwi {
             Ok(order) => order,
             Err(e) => {
                 let why = format!("{e:#}");
+                self.deed(&bot.id, Deed::Failed, address, &task, &why);
                 let review = self.reviews.entry(address.to_owned()).or_default();
                 review.care = Care::Broken {
                     bot: bot.name.clone(),
@@ -572,12 +590,23 @@ impl Jihwi {
             order: order.clone(),
             acted: free || order.act == Act::Done,
         };
+        let decided = match order.act {
+            Act::Done => Some(Deed::Closed),
+            Act::Person => Some(Deed::Asked),
+            _ if !free => Some(Deed::Offered),
+            // 실제로 하면서 적는다.
+            _ => None,
+        };
+        if let Some(deed) = decided {
+            self.deed(&bot.id, deed, address, &task, &said_of(&order));
+        }
         match order.act {
             Act::Done => {}
             Act::Person => {
                 self.call_person(address, format!("{}이 물음: {}", bot.name, order.text), cx);
             }
             Act::Tell | Act::Job | Act::Flow if free => {
+                let review = self.reviews.entry(address.to_owned()).or_default();
                 review.orders += 1;
                 self.carry_out(address, cx);
             }
@@ -613,6 +642,8 @@ impl Jihwi {
             (Act::Tell, None) => return false,
             (Act::Tell, Some(_)) => {
                 self.send_back(address, &format!("{}이 시킴", bot.name), &order.text, cx);
+                let about = self.session_name(address);
+                self.deed(&bot.id, Deed::Ordered, address, &about, &said_of(&order));
                 Ok(())
             }
             (Act::Job, own) => {
@@ -691,6 +722,8 @@ impl Jihwi {
             pressed: self.works.settings.hold,
             ..Fire::default()
         })?;
+        let name = self.flows.name(&order.flow).to_owned();
+        self.deed(&bot.id, Deed::Launched, address, &name, &said_of(order));
         // 바로 시작하지 못하면 `handler_failed`가 되돌리므로 먼저 적는다.
         self.set_acted(address, true);
         self.start_flows(cx);
@@ -994,7 +1027,8 @@ impl Jihwi {
         }
         let next = match self.crew.leaf {
             Leaf::Errands => Leaf::Memory,
-            Leaf::Memory => Leaf::Setup,
+            Leaf::Memory => Leaf::Activity,
+            Leaf::Activity => Leaf::Setup,
             Leaf::Setup => Leaf::Errands,
         };
         self.open_desk(next, window, cx);
@@ -1083,8 +1117,15 @@ impl Jihwi {
         }
         let at = if self.crew.roster {
             let last = self.flows.bots.len().saturating_sub(1);
-            self.crew.row = self.crew.row.saturating_add_signed(down).min(last);
-            self.crew.row
+            let (row, wide) = (self.crew.row, self.roster_columns());
+            let to = match (down, right) {
+                (1.., _) if row / wide < last / wide => (row + wide).min(last),
+                (..0, _) if row >= wide => row - wide,
+                (0, _) => row.saturating_add_signed(right).min(last),
+                _ => row,
+            };
+            self.crew.row = to;
+            to
         } else if self.shown_bot().is_some() && self.crew.leaf != Leaf::Setup {
             self.step_desk(down, right)
         } else {
@@ -1205,7 +1246,7 @@ impl Jihwi {
             self.make_bot(self.crew.row, window, cx);
             return;
         };
-        if self.crew.leaf != Leaf::Setup && text.is_empty() {
+        if self.crew.leaf == Leaf::Activity || self.crew.leaf != Leaf::Setup && text.is_empty() {
             self.press_desk(window, cx);
             return;
         }
@@ -1237,7 +1278,11 @@ impl Jihwi {
     }
 
     pub(crate) fn crew_takes_lines(&self) -> bool {
-        self.in_crew() && matches!(self.crew.want, Want::Role | Want::Done | Want::Duty)
+        self.in_crew()
+            && matches!(
+                self.crew.want,
+                Want::Soul | Want::Role | Want::Done | Want::Duty
+            )
     }
 
     /// 다른 곳을 누르면 적던 것을 저장한다. 저장할 수 없는 글이면 `false`
@@ -1267,6 +1312,21 @@ impl Jihwi {
                 return false;
             }
             Want::Name => self.change_bot(|bot| bot.name = one_line(text)),
+            Want::Soul => {
+                // 예시를 그대로 두었으면 적지 않은 것으로 본다.
+                let text = if text == SOUL_START.trim() { "" } else { text };
+                let saved = self
+                    .flows
+                    .library()
+                    .and_then(|l| l.save_soul(&bot.id, text));
+                if let Err(e) = saved {
+                    self.works.warning = Some(Alert::failed(format!("{e:#}")));
+                    cx.notify();
+                    self.crew.refused = true;
+                    return false;
+                }
+                self.reload_flows();
+            }
             Want::Role => self.change_bot(|bot| bot.role = text.to_owned()),
             Want::Done => self.change_bot(|bot| bot.done_when = text.to_owned()),
             Want::Check => {
@@ -1328,7 +1388,11 @@ impl Jihwi {
         (bot.id, bot.name) = (id, name);
         debug_assert!(valid_id(&bot.id));
         let blank = bot.role.is_empty();
-        if let Err(e) = self.flows.library().and_then(|l| l.save_bot(&bot)) {
+        let made = self.flows.library().and_then(|l| {
+            l.save_bot(&bot)?;
+            l.save_soul(&bot.id, &bot.soul)
+        });
+        if let Err(e) = made {
             self.works.warning = Some(Alert::failed(format!("봇을 만들지 못함. {e:#}")));
             cx.notify();
             return;
@@ -1356,6 +1420,15 @@ impl Jihwi {
             Row::Name => {
                 self.crew.want = Want::Name;
                 self.type_text(&bot.name, window, cx);
+            }
+            Row::Avatar => self.find_avatar(cx),
+            Row::Soul => {
+                self.crew.want = Want::Soul;
+                let soul = match bot.soul.as_str() {
+                    "" => SOUL_START,
+                    soul => soul,
+                };
+                self.type_text(soul, window, cx);
             }
             Row::Role => {
                 self.crew.want = Want::Role;
@@ -1418,7 +1491,7 @@ impl Jihwi {
         self.works.mode = Mode::Confirm(Confirm {
             title: format!("봇 지우기: {}", bot.name),
             detail: vec![
-                "역할, 기억, 맡은 일의 장부, 맡은 세션 목록을 지웁니다. 도는 세션은 그대로 둡니다."
+                "역할, 성격, 아바타, 기억, 맡은 일의 장부, 맡은 세션 목록을 지웁니다. 도는 세션은 그대로 둡니다."
                     .into(),
                 "되돌릴 수 없습니다.".into(),
             ],
@@ -1456,6 +1529,7 @@ impl Jihwi {
         match (self.shown_bot(), self.crew.want) {
             (None, _) => String::new(),
             (Some(_), Want::Name) => "봇 이름".into(),
+            (Some(_), Want::Soul) => "말투와 중요하게 보는 것. 비우면 지웁니다".into(),
             (Some(_), Want::Done) => "끝났다고 볼 수 있는 상태. 비우면 맡긴 일이 기준".into(),
             (Some(bot), Want::Check) => {
                 let folder = bot.folder.as_deref();
@@ -1474,7 +1548,12 @@ impl Jihwi {
     }
 
     pub(crate) fn crew_takes_text(&self) -> bool {
-        self.shown_bot().is_some() && (self.crew.leaf != Leaf::Setup || self.crew_editing())
+        self.shown_bot().is_some()
+            && match self.crew.leaf {
+                Leaf::Setup => self.crew_editing(),
+                Leaf::Activity => false,
+                _ => true,
+            }
     }
 
     /// 봇 목록의 제목과 단추
@@ -1507,70 +1586,90 @@ impl Jihwi {
             .child(new)
     }
 
-    /// 만든 봇의 목록. 무엇을 맡았고 지금 무엇을 하는지 한눈에 본다.
+    /// 한 줄에 놓을 카드의 수. 처음 그릴 때는 폭을 몰라 가장 많이 놓는다.
+    fn roster_columns(&self) -> usize {
+        let wide = f32::from(self.crew.scroll.bounds().size.width) - 64.0;
+        if wide <= 0.0 {
+            return 3;
+        }
+        ((wide.min(COLUMN) / CARD) as usize).clamp(1, 3)
+    }
+
+    /// 만든 봇의 카드. 누구이고 지금 무엇을 하는지만 보인다.
     fn render_roster(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let muted = color(theme.muted);
-        let end = self.flows.bots.len();
         let bots = self.flows.bots.iter().enumerate();
         bots.map(|(i, bot)| {
             let (state, waits) = self.bot_state(&bot.id);
-            let group = self.works.settings.groups.get(&bot.id);
-            let mut does = Vec::new();
-            if let Some(group) = group.filter(|g| !g.is_empty()) {
-                let count = group.folders.len();
-                does.extend((count > 0).then(|| format!("폴더 {count}개 돌봄")));
-                let count = group.sessions.iter().filter(|a| self.node(a).is_some());
-                let count = count.count();
-                does.extend((count > 0).then(|| format!("세션 {count}개 돌봄")));
-            }
-            if let Some(cron) = bot.cron.as_deref().filter(|_| bot.on) {
-                does.push(Cron::describe(cron));
-            }
-            does.push(bot.model.clone().unwrap_or_else(|| "모델 자동".into()));
-            let role = match bot.role.lines().find(|l| !l.trim().is_empty()) {
-                Some(role) => role.trim().to_owned(),
-                None => "아직 역할을 적지 않음".into(),
+            let mut busy = self.errands.list.iter();
+            let busy = busy.any(|e| e.bot == bot.id && e.status == Status::Running);
+            let ink = match (waits, busy) {
+                (true, _) => theme.attention,
+                (_, true) => theme.active,
+                _ => theme.muted,
             };
+            let about = soul::tagline(bot);
+            let about = about.unwrap_or_else(|| "아직 성격과 역할이 없음".into());
+            let last = self.last_deed(&bot.id);
+            let last = last.unwrap_or_else(|| "아직 활동이 없음".into());
+            let on = self.crew.row == i;
             let name = bot.name.clone();
-            line(i, end, self.crew.row == i, format!("{name} {state}"), theme)
+            card(theme)
+                .id(("crew-row", i))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!(
+                    "{name}. {state}. {about}. {last}"
+                )))
                 .debug_selector(move || format!("crew-{name}"))
+                .min_w_0()
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .when(on, |el| el.border_color(color(theme.line)))
+                .hover(|el| el.bg(color(theme.selection).opacity(0.5)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show_crew(i, window, cx);
                 }))
-                .child(icon(Icon::Bot, 20.0, theme.muted))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(self.render_avatar(&bot.id, 40.0, theme))
                         .child(
                             div()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(bot.name.clone()),
-                        )
-                        .child(div().truncate().child(role))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(muted)
-                                .child(does.join(" · ")),
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(bot.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(color(ink))
+                                        .child(state),
+                                ),
                         ),
                 )
                 .child(
                     div()
-                        .flex_none()
+                        .truncate()
                         .text_size(px(12.0))
-                        .text_color(color(match waits {
-                            true => theme.attention,
-                            false => theme.muted,
-                        }))
-                        .child(state),
+                        .text_color(color(theme.muted))
+                        .child(about),
                 )
-                .child(div().flex_none().text_color(muted).child("›"))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(color(theme.muted))
+                        .child(last),
+                )
                 .into_any_element()
         })
         .collect()
@@ -1603,7 +1702,21 @@ impl Jihwi {
                 self.render_templates(theme, cx),
             ),
         };
-        let top = self.render_top_field(theme);
+        let rows = if self.crew.roster {
+            div()
+                .grid()
+                .grid_cols(self.roster_columns() as u16)
+                .gap(px(12.0))
+        } else {
+            card(theme).overflow_hidden()
+        };
+        let top = match (shown, self.crew.leaf) {
+            (Some(bot), Leaf::Activity) => div()
+                .child(self.render_top_field(theme))
+                .child(self.render_parts(&bot.id, theme, cx))
+                .into_any_element(),
+            _ => self.render_top_field(theme),
+        };
         let about = shown.map(|b| self.desk_about(&b.id));
         let about = about.filter(|t| !t.is_empty());
         Some(
@@ -1628,11 +1741,9 @@ impl Jihwi {
                         .child(head)
                         .child(top)
                         .child(
-                            card(theme)
-                                .id("crew-rows")
+                            rows.id("crew-rows")
                                 .track_scroll(&self.crew.rows)
                                 .mt(px(14.0))
-                                .overflow_hidden()
                                 .children(body),
                         )
                         .children(about.map(|text| {
@@ -1675,6 +1786,7 @@ impl Jihwi {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.make_bot(i, window, cx);
                     }))
+                    .child(self.render_avatar(&bot.id, 32.0, theme))
                     .child(words(bot.name, about.to_owned(), theme))
                     .child(div().text_color(color(theme.muted)).child("만들기"))
                     .into_any_element()
@@ -1692,6 +1804,25 @@ impl Jihwi {
             let row = *row;
             let (name, about, value) = match row {
                 Row::Name => ("이름", bot.name.clone(), "고치기".to_owned()),
+                Row::Avatar => (
+                    "아바타",
+                    match bot.avatar {
+                        Some(_) => "고른 그림을 가운데에 맞춰 잘라 씁니다.".into(),
+                        None => "그림을 고르지 않으면 앱이 그린 얼굴을 씁니다.".into(),
+                    },
+                    "그림 고르기".into(),
+                ),
+                Row::Soul => (
+                    "성격",
+                    match bot.soul.as_str() {
+                        "" => format!(
+                            "아직 적지 않음. 말투와 중요하게 보는 것을 적으면 이 봇이 하는 모든 일에 함께 보냅니다. ~/.jihwi/bots/{}/SOUL.md를 직접 고쳐도 됩니다.",
+                            bot.id
+                        ),
+                        soul => soul.to_owned(),
+                    },
+                    "고치기".into(),
+                ),
                 Row::Role => (
                     "역할",
                     match bot.role.trim() {
@@ -1835,7 +1966,25 @@ impl Jihwi {
                     .into_any_element(),
                 _ => div()
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
                     .text_color(muted)
+                    .when(row == Row::Avatar && bot.avatar.is_some(), |el| {
+                        el.child(
+                            div()
+                                .id("avatar-reset")
+                                .debug_selector(|| "avatar-reset".into())
+                                .role(Role::Button)
+                                .aria_label("기본 얼굴로")
+                                .hover(|el| el.underline())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.reset_avatar(cx);
+                                }))
+                                .child("기본 얼굴로"),
+                        )
+                    })
                     .child(value.clone())
                     .into_any_element(),
             };
@@ -1845,6 +1994,9 @@ impl Jihwi {
                 .map(|el| match editing {
                     true => el.child(self.render_edit(name, theme)),
                     false => el
+                        .when(row == Row::Avatar, |el| {
+                            el.child(self.render_avatar(&bot.id, 40.0, theme))
+                        })
                         .on_click(
                             cx.listener(move |this, _, window, cx| this.press_row(row, window, cx)),
                         )
@@ -1855,7 +2007,7 @@ impl Jihwi {
             div()
                 .children(row.head().map(|head| {
                     div()
-                        .border_t_1()
+                        .when(i > 0, |el| el.border_t_1())
                         .border_color(color(theme.border))
                         .px(px(18.0))
                         .pt(px(16.0))
@@ -2106,6 +2258,11 @@ pub(crate) fn follow(scroll: &ScrollHandle, rows: &ScrollHandle, at: usize) {
     }
 }
 
+/// 봇이 정한 까닭과 보낸 글
+fn said_of(order: &Order) -> String {
+    format!("{}\n{}", order.why.trim(), order.text.trim())
+}
+
 pub(crate) fn line(
     at: usize,
     end: usize,
@@ -2141,11 +2298,13 @@ pub(crate) fn words(name: String, about: String, theme: Theme) -> impl IntoEleme
         .flex_col()
         .gap(px(3.0))
         .child(div().font_weight(FontWeight::MEDIUM).child(name))
-        .child(
-            div()
-                .text_size(px(12.0))
-                .line_height(px(17.0))
-                .text_color(color(theme.muted))
-                .child(about),
-        )
+        .when(!about.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(color(theme.muted))
+                    .child(about),
+            )
+        })
 }

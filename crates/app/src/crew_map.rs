@@ -20,6 +20,10 @@ pub(crate) fn is_group(node: &Node) -> bool {
     matches!(node.agent.as_str(), "orca-run" | "bot")
 }
 
+pub(crate) fn bot_address(id: &str) -> String {
+    format!("{HEAD}{id}")
+}
+
 pub(crate) fn bot_id(address: &str) -> Option<&str> {
     address.strip_prefix(HEAD)
 }
@@ -30,7 +34,7 @@ impl Jihwi {
         let settings = &self.works.settings;
         let mut made = Vec::new();
         for bot in self.flows.bots.iter().filter(|b| self.on_map(b)) {
-            let home = format!("{HEAD}{}", bot.id);
+            let home = bot_address(&bot.id);
             let doing = self.errands_in(&bot.id, Status::Running);
             made.push(Fact::Node {
                 address: home.clone(),

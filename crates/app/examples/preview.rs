@@ -29,6 +29,7 @@ use jihwi_core::{
     routing::Rules,
     run::{Journal, Phase, Run},
     session::{self, Agent, Ask, Choice, Pick, Provider, Question, Update, Wants},
+    talk::{Note, Talk, Talks},
     transcript::{Usage, Vital},
     verify::Outcome,
     workflow::{Fire, Library, Trigger, Workflow, example},
@@ -88,6 +89,60 @@ fn sample() -> Vec<Fact> {
         link(7, "w3", "lead", Messaged, Confirmed, old),
         link(8, "w3", "gone", Messaged, Confirmed, old),
     ]
+}
+
+/// 하위 세션, 시킨 쪽, 명령인지와 그 글
+type Pair = (&'static str, &'static str, &'static [(bool, &'static str)]);
+
+/// 총괄이 하위 세션과 주고받은 것
+fn talks() -> Talks {
+    let pairs: [Pair; 4] = [
+        (
+            "w1",
+            "lead",
+            &[
+                (true, "환불 API를 새 결제 모듈로 옮기고 테스트를 더하세요"),
+                (false, "옮겼고 테스트 12개가 통과함"),
+                (true, "부분 환불에서 금액이 음수가 되는 경우도 막으세요"),
+                (false, "막았고 테스트 2개를 더함"),
+                (true, "오류 문구를 용어집에 맞추세요"),
+            ],
+        ),
+        ("w2", "lead", &[(true, "환불 회귀 테스트를 작성하세요")]),
+        (
+            "w3",
+            "lead",
+            &[
+                (true, "환불 화면 문구를 검토하세요"),
+                (false, "고칠 문구 3개를 찾음"),
+            ],
+        ),
+        (
+            "sub",
+            "w1",
+            &[
+                (true, "환불 함수를 부르는 곳을 모두 찾으세요"),
+                (false, "7곳을 찾음"),
+            ],
+        ),
+    ];
+    let start = jiff::Timestamp::now().as_second() - 3000;
+    let talk = |(child, parent, notes): Pair| {
+        let mut talk = Talk {
+            parent: parent.into(),
+            ..Talk::default()
+        };
+        for (i, (order, text)) in notes.iter().enumerate() {
+            let at = jiff::Timestamp::from_second(start + i as i64 * 600).unwrap_or_default();
+            talk.push(Note {
+                order: *order,
+                at: Some(at.to_string()),
+                text: (*text).into(),
+            });
+        }
+        (child.to_owned(), talk)
+    };
+    pairs.into_iter().map(talk).collect()
 }
 
 /// 주소, 모델, effort, 쓴 토큰, 전체 토큰
@@ -160,6 +215,7 @@ fn show(
                 };
                 view.vitals.insert(address.into(), vital);
             }
+            view.talks = talks();
             view.set_facts(facts.to_vec(), cx);
             let budget = |name: &str, state, note: &str| BudgetLine {
                 name: name.into(),
@@ -920,6 +976,62 @@ fn errands(file: &Path, home: &Path, shop: &Path) -> anyhow::Result<()> {
             _ => {}
         }
     }
+    use jihwi_core::deed::Deed;
+    let deeds = [
+        (90_000, Deed::Heard, "문서 사이트 정리", "목차를 새로 나눔"),
+        (
+            89_900,
+            Deed::Closed,
+            "문서 사이트 정리",
+            "목차와 링크를 모두 확인함",
+        ),
+        (
+            3_000,
+            Deed::Took,
+            "환불 화면의 문구를 새 용어집에 맞추기",
+            "",
+        ),
+        (
+            2_990,
+            Deed::Began,
+            "환불 화면의 문구를 새 용어집에 맞추기",
+            "",
+        ),
+        (
+            2_400,
+            Deed::Worked,
+            "명령 9개 실행, 파일 3개 바꿈: 환불 화면의 문구를 새 용어집에 맞추기",
+            "rg -n 환불 web\nmake test",
+        ),
+        (
+            2_380,
+            Deed::Again,
+            "환불 화면의 문구를 새 용어집에 맞추기",
+            "- 문제: 영어 문구 2개가 옛 용어임",
+        ),
+        (
+            1_500,
+            Deed::Finished,
+            "환불 화면의 문구를 새 용어집에 맞추기",
+            "- 통과: 문구 12개를 바꿈",
+        ),
+        (900, Deed::Heard, "문서 사이트 정리", "오류 코드 쪽을 더함"),
+        (
+            880,
+            Deed::Ordered,
+            "문서 사이트 정리",
+            "오류 코드마다 예시가 없어 읽는 사람이 고칠 방법을 알 수 없음\n오류 코드마다 요청과 응답의 예시를 하나씩 더하세요.",
+        ),
+        (
+            300,
+            Deed::Asked,
+            "결제 실패 알림을 메일로도 보내기",
+            "메일이 실제로 도착했는지 확인하지 못함",
+        ),
+    ];
+    for (before, deed, about, detail) in deeds {
+        journal.add_deed(now - before, "manager", deed, "claude:c", about, detail)?;
+    }
     let library = Library::new(home.to_owned());
     library.remember(
         "manager",
@@ -971,6 +1083,8 @@ fn issues(
 case "$1 $2" in
 "issue list") echo '[{"number":128,"title":"쿠폰을 쓰면 합계가 0원으로 보임","url":"https://github.com/acme/shop/issues/128","body":"쿠폰 코드를 넣으면 합계가 0원이 됩니다.","author":{"login":"buyer"}},{"number":131,"title":"주문 내역 날짜가 하루 늦음","url":"https://github.com/acme/shop/issues/131","body":"","author":{"login":"buyer"}}]';;
 "pr create") echo https://github.com/acme/shop/pull/140;;
+"pr view") sed "s/HEAD/$(git -C "$(dirname "$0")/far.git" rev-parse jihwi/issue-128-1)/" "$(dirname "$0")/pr.json";;
+"api --hostname=github.com") case "$3" in *check-runs*) echo '{"check_runs":[{"name":"audit","conclusion":"failure"}]}';; *) echo '[]';; esac;;
 esac
 "#,
     )?;
@@ -1014,6 +1128,7 @@ check = "cargo test"
                 })
             }),
         );
+        view.replace_review(Arc::new(|_, _, _, _| Ok(Default::default())));
         view.replace_gh(jihwi_core::github::Gh(gh.clone()));
         view.set_models(models(), cx);
         view.load_runs(&home.join("runs.sqlite"), home.join("grounds"));
@@ -1086,6 +1201,36 @@ check = "cargo test"
     press(cx, Box::new(Open))?;
     tick(cx)?;
     shot(cx, "issue-done")?;
+    // 올린 PR을 GitHub이 어떻게 보는지 바꿔 가며 지켜보는 화면을 찍는다.
+    let look = |cx: &mut HeadlessAppContext, check: &str, end: &str, page: &str| {
+        let text = format!(
+            r#"{{"state":"OPEN","mergeable":"MERGEABLE","headRefOid":"HEAD","statusCheckRollup":[{{"name":"{check}","status":"COMPLETED","conclusion":"{end}","detailsUrl":"{page}"}}]}}"#
+        );
+        std::fs::write(home.join("pr.json"), text)?;
+        cx.advance_clock(std::time::Duration::from_secs(61));
+        cx.run_until_parked();
+        tick(cx)
+    };
+    look(
+        cx,
+        "test",
+        "SUCCESS",
+        "https://github.com/acme/shop/actions/runs/1/job/2",
+    )?;
+    press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(command::Flows))?;
+    press(cx, Box::new(command::MoveRight))?;
+    for _ in 0..5 {
+        press(cx, Box::new(MoveUp))?;
+    }
+    shot(cx, "pull-ready")?;
+    // 기록을 읽을 수 없는 밖의 검사는 사람에게 넘긴다.
+    look(cx, "license/cla", "FAILURE", "https://cla.example.com/140")?;
+    press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(Dismiss))?;
+    press(cx, Box::new(command::Inbox))?;
+    tick(cx)?;
+    shot(cx, "pull-inbox")?;
     std::fs::remove_dir_all(&home).ok();
     Ok(())
 }
@@ -1198,7 +1343,7 @@ fn flows(
     let up: fn() -> Box<dyn gpui::Action> = || Box::new(MoveUp);
     let back: fn() -> Box<dyn gpui::Action> = || Box::new(command::Dismiss);
     crew(
-        &[go, next, next, next, next, go, go, next, go],
+        &[go, next, next, next, next, next, next, go, go, next, go],
         "bots-group",
     )?;
     crew(&[back], "bots")?;
@@ -1221,7 +1366,8 @@ fn flows(
         Ok(())
     };
     crew(&[tab], "bots-memory")?;
-    crew(&[tab, next, go], "bots-edit")?;
+    crew(&[tab, next], "bots-activity")?;
+    crew(&[tab, next, next, next, go], "bots-edit")?;
     crew(&[back, next, next, go], "bots-check")?;
     window.update(cx, |view, window, cx| {
         view.type_text("npm test && git push", window, cx)
@@ -1345,6 +1491,54 @@ fn flows(
 }
 
 /// 통과한 QA가 안내에 더하자고 한 것
+/// 봇 카드, 성격을 적는 칸, 지도에 놓인 봇의 얼굴
+fn bots(
+    cx: &mut HeadlessAppContext,
+    out: &Path,
+    (name, theme): (&str, Theme),
+) -> anyhow::Result<()> {
+    let home = Path::new("/tmp/jihwi-preview/bots").join(name);
+    let library = Library::new(home.clone());
+    for (bot, _) in jihwi_core::keeper::templates() {
+        library.save_bot(&bot)?;
+        library.save_soul(&bot.id, &bot.soul)?;
+    }
+    let mine = jihwi_core::workflow::Bot {
+        id: "gardener".into(),
+        name: "문서 정원사".into(),
+        ..Default::default()
+    };
+    library.save_bot(&mine)?;
+    library.save_soul("gardener", "느긋하지만 낡은 문장은 그냥 두지 않는 정원사")?;
+    let picture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/images/flows.png");
+    library.set_avatar("gardener", Path::new(picture))?;
+    let window = show(cx, &sample(), theme)?;
+    let any = window.into();
+    window.update(cx, |view, _, cx| view.load_flows(home, None, cx))?;
+    let tab: fn() -> Box<dyn gpui::Action> = || Box::new(command::NextAttention);
+    let next: fn() -> Box<dyn gpui::Action> = || Box::new(MoveDown);
+    type Key = fn() -> Box<dyn gpui::Action>;
+    let scenes: [(&[Key], &str); 3] = [
+        (&[|| Box::new(command::Crew)], "cards"),
+        (&[|| Box::new(Open), tab, tab], "setup"),
+        (&[next, next, || Box::new(Open)], "soul"),
+    ];
+    for (keys, file) in scenes {
+        for key in keys {
+            cx.update_window(any, |_, window, cx| window.dispatch_action(key(), cx))?;
+            cx.run_until_parked();
+        }
+        // 그림은 뒤에서 읽으므로 한 번 더 그린다.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update_window(any, |_, window, _| window.refresh())?;
+        cx.run_until_parked();
+        cx.capture_screenshot(any)?
+            .save(out.join(format!("{name}-bots-{file}.png")))?;
+    }
+    Ok(())
+}
+
 fn guide(
     cx: &mut HeadlessAppContext,
     out: &Path,
@@ -1535,9 +1729,23 @@ fn main() -> anyhow::Result<()> {
             cx.run_until_parked();
             cx.capture_screenshot(window)?
                 .save(out.join(format!("{name}-providers.png")))?;
-            let window = show(&mut cx, &sample(), theme)?.into();
+            let map = show(&mut cx, &sample(), theme)?;
+            let window = map.into();
             cx.capture_screenshot(window)?
                 .save(out.join(format!("{name}-graph.png")))?;
+            // 총괄의 상세에서 하위 세션과 주고받은 말을 펼친다.
+            for file in ["talk", "talk-open"] {
+                cx.update_window(window, |_, window, cx| {
+                    window.dispatch_action(Box::new(Open), cx);
+                })?;
+                if file == "talk-open" {
+                    map.update(&mut cx, |view, _, cx| view.open_talk(cx))?;
+                }
+                cx.run_until_parked();
+                cx.capture_screenshot(window)?
+                    .save(out.join(format!("{name}-{file}.png")))?;
+            }
+            let window = show(&mut cx, &sample(), theme)?.into();
             cx.update_window(window, |_, window, cx| {
                 window.dispatch_action(Box::new(MoveRight), cx);
                 window.dispatch_action(Box::new(MoveRight), cx);
@@ -1564,6 +1772,9 @@ fn main() -> anyhow::Result<()> {
         }
         if wants("guide") {
             guide(&mut cx, &out, (name, theme))?;
+        }
+        if wants("bots") {
+            bots(&mut cx, &out, (name, theme))?;
         }
         if wants("issues") {
             issues(&mut cx, theme, &out, name)?;
