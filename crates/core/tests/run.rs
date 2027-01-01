@@ -11,7 +11,7 @@ use jihwi_core::{
     plan::{Assigned, DEBATERS, Kind, Pattern, Piece, Plan},
     review::Verdict,
     routing::{Duty, Rules, Topic},
-    run::{Action, Journal, MAX_ATTEMPTS, Phase, ROUNDS, Run},
+    run::{Action, Journal, MAX_ATTEMPTS, Merging, Phase, ROUNDS, Run, STUCK},
     session::{Choice, Provider},
     verify,
     workflow::{Fire, Workflow, example},
@@ -201,13 +201,14 @@ impl<'a> World<'a> {
                 title,
                 wanted,
                 start,
+                hush,
             } => {
                 let folder = self.grounds.join(seat.to_string());
                 let commit = self
                     .run
                     .repo
                     .as_ref()
-                    .map(|r| r.seal(&folder, &title, &wanted, start.as_deref()));
+                    .map(|r| r.seal(&folder, &title, &wanted, start.as_deref(), &hush));
                 self.run.sealed(part, turn, commit.transpose())
             }
             Action::Review {
@@ -381,11 +382,12 @@ fn false_completion_is_sent_back_with_evidence_and_stops() {
     let top = repo(&folder);
     let mut turns: Vec<(Provider, String)> = Vec::new();
     let steps = plan(vec![
-        piece("a", &[], "echo 증거; test -f never"),
+        piece("a", &[], "echo 증거; cat tries; test -f never"),
         piece("b", &[1], ""),
     ]);
     let mut world = World::new(steps, &top, |turn| {
         turns.push((turn.provider, turn.prompt.to_owned()));
+        std::fs::write(turn.cwd.join("tries"), format!("{}번째", turns.len())).unwrap();
         Some(Ok("모두 완료했습니다".into()))
     });
     world.go();
@@ -1301,4 +1303,92 @@ fn a_merge_never_repeats_a_command_step() {
     let mut steps = plan(vec![piece("a", &[], "make test"), piece("b", &[1], "배포")]);
     steps.steps[1].flow.kind = Kind::Command;
     assert_eq!(steps.check().as_deref(), Some("make test"));
+}
+
+#[test]
+fn the_same_result_after_a_fix_stops_for_a_person() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut turns = 0;
+    let steps = plan(vec![piece(
+        "a",
+        &[],
+        "echo 1 failed in 0.$$s; test -f never",
+    )]);
+    let mut world = World::new(steps, &top, |turn| {
+        turns += 1;
+        // 고치긴 했지만 결과는 그대로다.
+        std::fs::write(turn.cwd.join("tries"), turns.to_string()).unwrap();
+        Some(Ok("고쳤습니다".into()))
+    });
+    world.go();
+    assert!(matches!(world.phases()[0], Phase::Failed(why) if why.starts_with(STUCK)));
+    assert!(world.run.retry(0), "사람이 다시 맡길 수 있다");
+    world.go();
+    drop(world);
+    assert_eq!(turns, 4, "다시 맡기면 처음부터 센다");
+}
+
+fn fake_key() -> String {
+    format!("key = \"{}{}\"\n", "sk-", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4")
+}
+
+#[test]
+fn a_secret_is_sent_back_before_it_is_committed() {
+    let folder = folder();
+    let top = repo(&folder);
+    let mut asked = Vec::new();
+    let steps = plan(vec![piece("a", &[], "true")]);
+    let mut world = World::new(steps, &top, |turn| {
+        let text = if asked.is_empty() {
+            fake_key()
+        } else {
+            "key = env".into()
+        };
+        asked.push(turn.prompt.to_owned());
+        std::fs::write(turn.cwd.join("a.rs"), text).unwrap();
+        Some(Ok("끝".into()))
+    });
+    world.go();
+    assert_eq!(world.phases(), [&Phase::Passed]);
+    let commit = world.run.parts[0].commit.clone().unwrap();
+    let past = git(&top, &["log", "-p", &format!("main..{commit}")]);
+    assert!(
+        past.contains("key = env") && !past.contains("a1B2"),
+        "{past}"
+    );
+    drop(world);
+    assert!(asked[1].contains("a.rs") && !asked[1].contains("a1B2"));
+}
+
+#[test]
+fn a_person_can_accept_what_only_looks_like_a_secret() {
+    let folder = folder();
+    let top = repo(&folder);
+    let steps = plan(vec![piece("a", &[], "true"), piece("b", &[1], "true")]);
+    let mut world = World::new(steps, &top, |turn| {
+        if title(turn) != "b" {
+            std::fs::write(turn.cwd.join("a.rs"), fake_key()).unwrap();
+        }
+        Some(Ok("견본입니다".into()))
+    });
+    world.go();
+    assert!(matches!(world.phases()[0], Phase::Doubtful(why) if why.contains("a.rs")));
+    assert!(world.run.accept(0));
+    world.go();
+    assert!(world.run.done(), "{:?}", world.phases());
+    assert!(world.run.changed() && !world.run.clean());
+}
+
+#[test]
+fn older_merge_settings_are_still_read() {
+    for (text, merging) in [
+        ("true", Merging::App),
+        ("false", Merging::Person),
+        ("\"trial\"", Merging::Trial),
+    ] {
+        assert_eq!(serde_json::from_str::<Merging>(text).unwrap(), merging);
+        assert_eq!(serde_json::to_string(&merging).unwrap(), text);
+    }
+    assert!(serde_json::from_str::<Merging>("\"auto\"").is_err());
 }

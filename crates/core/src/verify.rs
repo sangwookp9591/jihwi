@@ -40,6 +40,34 @@ impl Outcome {
     }
 }
 
+/// 걸린 시간과 시각을 빼면 같은 결과인지. 실패한 테스트의 수가 달라졌으면 나아진 것이다.
+pub fn same_result(a: &str, b: &str) -> bool {
+    timeless(a) == timeless(b)
+}
+
+fn timeless(text: &str) -> String {
+    const UNITS: [&str; 9] = ["ms", "µs", "us", "ns", "s", "sec", "secs", "seconds", "초"];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
+        out += &rest[..at];
+        rest = &rest[at..];
+        // 줄 끝의 마침표는 수에 넣지 않는다.
+        let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ':'));
+        let number = rest[..end.unwrap_or(rest.len())].trim_end_matches(['.', ':']);
+        let after = &rest[number.len()..];
+        let unit = after.strip_prefix(' ').unwrap_or(after);
+        let end = unit.find(|c: char| !c.is_alphabetic());
+        let clock = number.matches(':').count() == 2;
+        out += match clock || UNITS.contains(&&unit[..end.unwrap_or(unit.len())]) {
+            true => "#",
+            false => number,
+        };
+        rest = after;
+    }
+    out + rest
+}
+
 pub fn run(command: &str, cwd: &Path, stop: &AtomicBool) -> Result<Outcome> {
     // 사람이 터미널에 치던 명령을 그대로 쓰도록 로그인 셸의 PATH로 실행한다.
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
@@ -126,4 +154,21 @@ pub fn suggest(cwd: &Path) -> Option<String> {
         return Some(found.map_or("npm test", |(_, command)| command).into());
     }
     has("pyproject.toml").then(|| "python3 -m pytest".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_result;
+
+    #[test]
+    fn only_the_time_may_differ() {
+        assert!(same_result(
+            "12:03:55 1 failed in 0.52s",
+            "12:04:10 1 failed in 1.3s"
+        ));
+        assert!(same_result("끝남. 3 ms", "끝남. 12 ms"));
+        assert!(!same_result("3 failed in 1s", "1 failed in 1s"));
+        assert!(!same_result("a.rs:3:10 틀림", "a.rs:9:10 틀림"));
+        assert!(!same_result("3 suites", "4 suites"));
+    }
 }

@@ -20,11 +20,11 @@ use jihwi_core::{
     ledger::{self, HandoffRecord, LedgerSummary, Packet, WorkEvent},
     metrics::effective_session_limit,
     model::{Certainty, Fact, LinkKind},
-    plan::Pattern,
+    plan::{Kind, Pattern},
     run::{Action, Journal, MAX_ATTEMPTS, Phase, Proof, Run},
-    session::{Line, Provider, Spec},
+    session::{Line, Provider, Spec, outbound},
     verify::Outcome,
-    worktree::{Clash, Ground, Repo},
+    worktree::{self, Clash, Ground, Repo},
 };
 
 use crate::{
@@ -183,9 +183,8 @@ impl Runs {
         if !self.grounds.as_os_str().is_empty() {
             self.grounds.clone()
         } else {
-            std::env::home_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join(".jihwi/worktrees")
+            // 앱은 켤 때 자리를 정한다. 정하지 않은 테스트가 사용자의 폴더를 건드리지 않게 한다.
+            std::env::temp_dir().join("jihwi-worktrees")
         }
     }
 
@@ -659,7 +658,14 @@ impl Jihwi {
                 queue.extend(more);
                 continue;
             };
-            let more = self.act(&id, action, cx);
+            let more = match self.keep_before(&id, &action) {
+                Ok(()) => self.act(&id, action, cx),
+                Err((part, why)) => {
+                    let live = self.runs.get_mut(&id);
+                    live.map(|l| l.run.checked(part, Err(why)))
+                        .unwrap_or_default()
+                }
+            };
             queue.extend(more.into_iter().map(|a| (id.clone(), a)));
             touched.insert(id);
         }
@@ -667,6 +673,25 @@ impl Jihwi {
             self.save_run(id);
         }
         self.refresh(cx);
+    }
+
+    /// 명령 단계는 배포처럼 두 번 하면 안 되는 일일 수 있다. 시작했다고 먼저 적어 두어, 그사이
+    /// 앱이 꺼져도 다시 켰을 때 저절로 되풀이하지 않게 한다. 적지 못하면 실행하지 않는다.
+    fn keep_before(&self, id: &str, action: &Action) -> Result<(), (usize, String)> {
+        let Action::Check { part, .. } = action else {
+            return Ok(());
+        };
+        let (Some(journal), Some(live)) = (&self.runs.journal, self.runs.get(id)) else {
+            return Ok(());
+        };
+        if live.run.plan.steps[*part].flow.kind != Kind::Command {
+            return Ok(());
+        }
+        let saved = journal.save(&live.run);
+        saved.map_err(|e| {
+            let why = format!("시작했다고 적어 두지 못해 명령을 실행하지 않음. {e:#}");
+            (*part, why)
+        })
     }
 
     /// 자리가 났을 때 기다리던 단계를 시작한다.
@@ -769,6 +794,7 @@ impl Jihwi {
                 title,
                 wanted,
                 start,
+                hush,
             } => {
                 let folder = self.runs.folder(&id).join(seat.to_string());
                 self.in_background(
@@ -776,7 +802,7 @@ impl Jihwi {
                     cx,
                     move || {
                         let repo = repo.as_ref();
-                        repo.map(|r| r.seal(&folder, &title, &wanted, start.as_deref()))
+                        repo.map(|r| r.seal(&folder, &title, &wanted, start.as_deref(), &hush))
                             .transpose()
                     },
                     move |run, commit| run.sealed(part, turn, commit),
@@ -865,8 +891,14 @@ impl Jihwi {
                 let address =
                     work.map_or_else(|| format!("run:{id}:{part}"), |w| w.record.address.clone());
                 live.checking.insert(address.clone(), part);
-                self.set_check(&address, &command, cwd);
-                self.run_check(&address, cx);
+                let sends = live.run.plan.steps[part].flow.kind == Kind::Command
+                    && outbound(&command).is_some();
+                self.set_check(&address, &command, cwd.clone());
+                if !sends {
+                    self.run_check(&address, cx);
+                    return Vec::new();
+                }
+                self.look_before_sending(id, part, address, command, cwd, cx);
                 Vec::new()
             }
             Action::Close { seat, who } => {
@@ -874,6 +906,44 @@ impl Jihwi {
                 Vec::new()
             }
         }
+    }
+
+    /// 밖으로 나간 비밀값은 되돌릴 수 없으므로 올리는 명령을 실행하기 전에 커밋을 본다.
+    fn look_before_sending(
+        &mut self,
+        id: String,
+        part: usize,
+        address: String,
+        command: String,
+        cwd: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move { worktree::leaks_to_push(&cwd, &command) })
+                .await;
+            this.update(cx, |this, cx| {
+                // 그사이 멈췄거나 버렸으면 실행하지 않는다.
+                let Some(live) = this.runs.get_mut(&id) else {
+                    return;
+                };
+                if live.checking.get(&address) != Some(&part) {
+                    return;
+                }
+                // 저장소가 아니면 올릴 커밋이 없다.
+                let leaks = live.run.unseen(found.unwrap_or_default());
+                if leaks.is_empty() {
+                    this.run_check(&address, cx);
+                    return;
+                }
+                live.checking.remove(&address);
+                let actions = live.run.leaked(part, leaks);
+                this.drop_check(&address);
+                this.drive(&id, actions, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 느린 git 명령을 뒤에서 실행하고 결과를 엔진에 알린다.

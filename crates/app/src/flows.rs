@@ -24,7 +24,7 @@ use jihwi_core::{
     planner::{Request, Tell},
     rehearse::{Rehearsal, rehearse, sends_out},
     routing::{Duty, Need},
-    run::{Origin, Phase, Run},
+    run::{Merging, Origin, Phase, Run},
     session::Ask,
     workflow::{self, Bot, Drafted, Fire, Library, MAX_DEPTH, Trigger, Workflow},
     worktree,
@@ -900,8 +900,12 @@ impl Jihwi {
             return;
         };
         let at = ended.map(|_| jiff::Timestamp::now().as_second());
+        let mut kept = run.clone();
+        if let Some(origin) = &mut kept.origin {
+            origin.landed = ended;
+        }
         if let Some(journal) = &self.runs.journal
-            && let Err(e) = journal.save_flow(run, origin.trigger == BY_HAND, at)
+            && let Err(e) = journal.save_flow(&kept, origin.trigger == BY_HAND, at)
         {
             self.works.warning = Some(Alert::failed(format!("실행 기록을 남기지 못함. {e:#}")));
         }
@@ -1012,7 +1016,7 @@ impl Jihwi {
                 None
             } else if !r.changed() {
                 Some((r.id.clone(), End::Discard))
-            } else if origin.merge
+            } else if origin.merge == Merging::App
                 && r.clean()
                 && let Some(repo) = &r.repo
                 && self.busy_in(&repo.top).is_none()
@@ -1419,7 +1423,7 @@ impl Jihwi {
         }
         match self.spot() {
             Some(Spot::Auto) => self.change_flow(|f| f.auto = f.auto.next()),
-            Some(Spot::Merge) => self.change_flow(|f| f.merge = !f.merge),
+            Some(Spot::Merge) => self.change_flow(|f| f.merge = f.merge.next()),
             Some(Spot::Trigger(i)) => {
                 let flow = self.flows.flow().context("고른 워크플로우가 없음")?;
                 match &flow.triggers[i] {

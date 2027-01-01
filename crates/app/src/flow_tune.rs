@@ -7,8 +7,9 @@ use gpui::{
 };
 use jihwi_core::{
     cron::Often,
+    flowlog::Trials,
     hook::Auth,
-    run::Auto,
+    run::{Auto, Merging},
     workflow::{Ending, Trigger, Workflow},
 };
 
@@ -473,6 +474,23 @@ impl Jihwi {
         )
     }
 
+    /// 시험 운영이 무엇인지와 지금까지의 결과
+    fn trial_text(&self) -> String {
+        let about = "합치기는 사람이 하고, 앱이라면 합쳤을지를 실행 기록에 남깁니다. 앱에 맡기기 전에 써 보세요.";
+        let made = Trials::count(&self.flows.entries);
+        if made == Trials::default() {
+            return about.into();
+        }
+        let dropped = match made.dropped {
+            0 => String::new(),
+            dropped => format!("(그 가운데 사람이 버린 것 {dropped}번)"),
+        };
+        format!(
+            "{about} 지금까지 합쳤을 것 {}번{dropped}, 사람에게 넘겼을 것 {}번.",
+            made.would, made.held
+        )
+    }
+
     /// 고른 설정을 눌러서 고치는 것들
     pub(crate) fn render_setting(&self, theme: Theme, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(flow) = self.flows.flow() else {
@@ -498,20 +516,21 @@ impl Jihwi {
                 .collect(),
             Some(Spot::Merge) => [
                 (
-                    false,
+                    Merging::Person,
                     "사람이 합침",
-                    "모두 끝나면 바뀐 것을 보고 사람이 합칩니다.",
+                    "모두 끝나면 바뀐 것을 보고 사람이 합칩니다.".to_owned(),
                 ),
+                (Merging::Trial, "시험 운영", self.trial_text()),
                 (
-                    true,
+                    Merging::App,
                     "모두 확인되면 앱이 합침",
-                    "완료 명령이 성공하고 필요한 검토를 받은 결과만 원래 브랜치에 합칩니다. 하나라도 확인하지 못하면 사람을 기다립니다.",
+                    "완료 명령이 성공하고 필요한 검토를 받은 결과만 원래 브랜치에 합칩니다. 하나라도 확인하지 못했거나 `.github`처럼 검사를 정하는 파일을 고쳤으면 사람을 기다립니다.".to_owned(),
                 ),
             ]
             .into_iter()
             .map(|(merge, name, about)| {
                 let on = merge == flow.merge;
-                choice(name, about, on, theme, cx, move |t, _, cx| {
+                choice(name, &about, on, theme, cx, move |t, _, cx| {
                     t.tune(cx, |f| f.merge = merge)
                 })
             })

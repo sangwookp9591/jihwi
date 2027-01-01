@@ -6,8 +6,8 @@ use std::{
 };
 
 use jihwi_core::worktree::{
-    Repo, Swept, changes, create_session_worktree, fetch, home_of, latest, list_branches, overlap,
-    project_of, same_ground, same_project, sweep,
+    Hush, Repo, Swept, changes, create_session_worktree, fetch, home_of, latest, list_branches,
+    overlap, project_of, same_ground, same_project, sweep,
 };
 
 struct TempDir(PathBuf);
@@ -101,7 +101,13 @@ fn links_only_ignored_env_and_deps_and_keeps_originals_on_remove() {
 
     fs::write(ground.cwd.join("app.txt"), "hello\nworld\n").unwrap();
     let sealed = repo
-        .seal(&wt_dir, "step 1", &[], ground.start.as_deref())
+        .seal(
+            &wt_dir,
+            "step 1",
+            &[],
+            ground.start.as_deref(),
+            &Hush::default(),
+        )
         .unwrap();
     assert!(sealed.diff.contains("app.txt"));
     assert!(!sealed.diff.contains("SECRET=1"));
@@ -468,4 +474,30 @@ fn worktrees_are_apart_but_report_the_same_edited_files() {
     fs::write(two.join("app.txt"), "둘\n").unwrap();
     git(&two, &["commit", "-qam", "two"]);
     assert_eq!(overlap(&one, &two).unwrap(), ["app.txt"]);
+}
+
+#[test]
+fn uncommitted_work_on_the_same_file_is_named_before_merging() {
+    let root = TempDir::new("land-dirty");
+    let (repo, grounds, mine) = session(&root);
+    let (folder, home) = home_of(&mine, &grounds).unwrap();
+    fs::write(mine.join("app.txt"), "세션\n").unwrap();
+    fs::write(mine.join("새 파일.txt"), "세션\n").unwrap();
+    fs::write(repo.join("app.txt"), "사람\n").unwrap();
+    fs::write(repo.join("새 파일.txt"), "사람\n").unwrap();
+    let place = grounds.join("landing");
+    let why = home.land(&folder, "일", &place, |_| Ok(None)).unwrap_err();
+    let why = why.to_string();
+    assert!(
+        why.contains("app.txt, 새 파일.txt") && why.contains("커밋하지 않은"),
+        "{why}"
+    );
+    assert_eq!(read(repo.join("app.txt")), "사람\n");
+    // 겹치지 않는 변경은 막지 않는다.
+    fs::remove_file(repo.join("새 파일.txt")).unwrap();
+    git(&repo, &["checkout", "-q", "app.txt"]);
+    fs::write(repo.join("mine.txt"), "사람\n").unwrap();
+    let done = home.land(&folder, "일", &place, |_| Ok(None)).unwrap();
+    assert_eq!(done, None);
+    assert_eq!(read(repo.join("app.txt")), "세션\n");
 }

@@ -12,6 +12,7 @@ pub mod hook;
 pub mod host;
 pub mod keeper;
 pub mod layout;
+pub mod leak;
 pub mod ledger;
 pub mod living;
 pub mod mcp;

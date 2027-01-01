@@ -3,20 +3,31 @@
 //! 정당한 변경일 수도 있으므로 실패로 정하지 않고 사람이 볼 이유만 돌려준다.
 
 #[derive(Default)]
-struct File<'a> {
-    path: &'a str,
+pub(crate) struct File<'a> {
+    pub(crate) path: &'a str,
+    /// 옮긴 파일이면 앞 이름
+    from: Option<&'a str>,
     /// 새로 만든 파일
     fresh: bool,
     gone: bool,
-    added: Vec<&'a str>,
+    pub(crate) added: Vec<&'a str>,
     removed: Vec<&'a str>,
 }
 
 /// `git diff`의 출력을 파일별로 나눈다.
-fn files(diff: &str) -> Vec<File<'_>> {
+pub(crate) fn files(diff: &str) -> Vec<File<'_>> {
     let mut files: Vec<File> = Vec::new();
     let mut inside = false;
     for line in diff.lines() {
+        // 이름에 따옴표나 탭이 들었으면 git이 이름을 따옴표로 묶는다.
+        if let Some(names) = line.strip_prefix("diff --git \"a/") {
+            inside = false;
+            files.push(File {
+                path: names.split("\" ").next().unwrap_or(names),
+                ..File::default()
+            });
+            continue;
+        }
         if let Some(names) = line.strip_prefix("diff --git a/") {
             inside = false;
             // 이름이 그대로면 `이름 b/이름`이다. 바뀌었으면 아래 줄에서 다시 읽는다.
@@ -42,6 +53,8 @@ fn files(diff: &str) -> Vec<File<'_>> {
             file.fresh = true;
         } else if line.starts_with("deleted file mode") {
             file.gone = true;
+        } else if let Some(path) = line.strip_prefix("rename from ") {
+            file.from = Some(path);
         } else if let Some(path) = line.strip_prefix("rename to ") {
             file.path = path;
         }
@@ -148,6 +161,40 @@ fn turns_check(file: &File, check: &str) -> bool {
         _ => false,
     };
     runner || script(first) || words.any(|w| w.ends_with(".sh") && script(w))
+}
+
+/// 커밋하거나 올릴 때 무엇을 검사할지 정하는 파일인지
+fn is_guard(path: &str) -> bool {
+    const FOLDERS: [&str; 6] = [
+        ".github/",
+        ".circleci/",
+        ".buildkite/",
+        ".husky/",
+        ".gitlab/",
+        ".forgejo/",
+    ];
+    const FILES: [&str; 10] = [
+        ".gitlab-ci.yml",
+        ".travis.yml",
+        "Jenkinsfile",
+        "azure-pipelines.yml",
+        "bitbucket-pipelines.yml",
+        ".pre-commit-config.yaml",
+        "lefthook.yml",
+        "lefthook.yaml",
+        "CODEOWNERS",
+        ".gitmodules",
+    ];
+    let name = path.rsplit('/').next().unwrap_or_default();
+    FOLDERS.iter().any(|f| path.starts_with(f)) || FILES.contains(&name)
+}
+
+/// 바꾼 파일 가운데 검사를 정하는 것. 새로 만들거나 지우거나 옮긴 것도 든다.
+pub fn guards(diff: &str) -> Vec<String> {
+    let files = files(diff);
+    let changed = files.iter().flat_map(|f| [Some(f.path), f.from]);
+    let guards = changed.flatten().filter(|p| is_guard(p));
+    guards.map(str::to_owned).collect()
 }
 
 /// 사람이 봐야 할 이유. 없으면 비어 있다.

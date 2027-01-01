@@ -22,7 +22,7 @@ use crate::{
     plan::{Assigned, Flow, Kind, MAX_PIECES, Plan, Step, When},
     planner::{self, Request, object},
     routing::{Duty, Rules, Topic},
-    run::{Auto, Origin, Phase, Run, clip},
+    run::{Auto, Merging, Origin, Phase, Run, clip},
     session::{Choice, Grant, Provider, risk},
 };
 
@@ -51,7 +51,7 @@ pub struct Workflow {
     pub auto: Auto,
     /// 문제없이 끝나면 묻지 않고 합친다.
     #[serde(default)]
-    pub merge: bool,
+    pub merge: Merging,
     #[serde(default = "per_day")]
     pub per_day: u32,
     /// 시작할 때 받는 글의 설명
@@ -617,6 +617,7 @@ impl Workflow {
                 auto => auto,
             },
             merge: self.merge,
+            landed: None,
             at: jiff::Timestamp::now().as_second(),
             told: false,
             reply: fire.reply.clone(),
@@ -1388,7 +1389,7 @@ pub fn accept(
         version: now.map_or(1, |f| f.version + 1),
         enabled: now.is_some_and(|f| f.enabled),
         auto: now.map_or(Auto::Ask, |f| f.auto),
-        merge: now.is_some_and(|f| f.merge),
+        merge: now.map_or(Merging::Person, |f| f.merge),
         per_day: now.map_or(PER_DAY, |f| f.per_day),
         input: answer.input,
         triggers,
@@ -1537,7 +1538,7 @@ pub fn example(folder: PathBuf, check: &str) -> Drafted {
             version: 1,
             enabled: false,
             auto: Auto::Edits,
-            merge: false,
+            merge: Merging::Person,
             per_day: PER_DAY,
             input: "에러 이름, 메시지, 스택".into(),
             triggers: Trigger::from_words("웹훅 sentry").into_iter().collect(),

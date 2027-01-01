@@ -63,7 +63,7 @@ fn main() -> Result<()> {
     let library = Library::new(folder.join("home"));
     let mut made = example(repo.clone(), CHECK);
     made.flow.enabled = true;
-    made.flow.merge = true;
+    made.flow.merge = jihwi_core::run::Merging::App;
     made.flow.triggers = Trigger::from_words("웹훅").into_iter().collect();
     for bot in &made.bots {
         library.save_bot(bot)?;

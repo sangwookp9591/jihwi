@@ -13,6 +13,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::leak;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repo {
     pub top: PathBuf,
@@ -38,6 +40,8 @@ pub struct Ground {
 /// 단계가 남긴 커밋과 그 내용
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sealed {
+    /// 비밀값처럼 보이는 것이 든 파일. `commit`이 비어 있으면 커밋하지 않고 멈춘 것이다.
+    pub leaks: Vec<String>,
     pub commit: String,
     pub diff: String,
 }
@@ -322,6 +326,51 @@ pub fn since(cwd: &Path, base: &str) -> Result<String> {
     Ok(text)
 }
 
+/// 사용자의 git 설정이 출력 형식을 바꾸지 못하게 한다.
+const DIFF: [&str; 9] = [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--find-renames",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+const LOG: [&str; 9] = [
+    "-c",
+    "core.quotePath=false",
+    "log",
+    "-p",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// 커밋하기 전에 비밀값을 어떻게 볼지
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hush {
+    /// 사람이 이미 받아들인 것
+    pub allowed: Vec<String>,
+    /// 더 돌려보내지 않는다. 사람이 받아들일 수 있게 커밋하고 알린다.
+    pub last: bool,
+}
+
+/// `git push`로 올라갈 커밋에서 비밀값처럼 보이는 것을 찾는다. 같은 명령에서 커밋도 하면 지금 변경도 본다.
+pub fn leaks_to_push(cwd: &Path, command: &str) -> Result<Vec<String>> {
+    // 처음 올리는 저장소의 긴 기록을 모두 읽느라 멈추지 않게 한다.
+    const MOST: &str = "-n200";
+    let range = [MOST, "--format=", "HEAD", "--not", "--remotes"];
+    let mut text = ask(cwd, &[&LOG[..], &range].concat())?;
+    if command.contains("commit") {
+        text = format!("{text}\n{}", changes(cwd, None)?);
+    }
+    Ok(leak::leaks(&text))
+}
+
 /// `base` 뒤의 커밋, 커밋하지 않은 변경, 새 파일을 모두 담은 변경. 사용자의 인덱스는 건드리지 않는다.
 pub fn changes(cwd: &Path, base: Option<&str>) -> Result<String> {
     let repo = Repo::find(cwd).context("git 저장소가 아니라 변경을 읽지 못함")?;
@@ -329,17 +378,7 @@ pub fn changes(cwd: &Path, base: Option<&str>) -> Result<String> {
     let start = base.and_then(|b| ask(&repo.top, &["merge-base", b, "HEAD"]).ok());
     let start = start.unwrap_or_else(|| repo.base.clone());
     with_all_staged(&repo.top, |run| {
-        run(&[
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--find-renames",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            &start,
-        ])
+        run(&[&DIFF[..], &["--cached", &start]].concat())
     })
 }
 
@@ -778,6 +817,7 @@ impl Repo {
         title: &str,
         wanted: &[String],
         start: Option<&str>,
+        hush: &Hush,
     ) -> Result<Sealed> {
         let open = ask(folder, &["diff", "--name-only", "--diff-filter=U"])?;
         ensure!(open.is_empty(), "충돌을 해결하지 않은 파일이 있음: {open}");
@@ -787,6 +827,21 @@ impl Repo {
                 folder,
                 &["rm", "--cached", "-q", "--ignore-unmatch", "--", &name],
             );
+        }
+        let start = start.unwrap_or(&self.base);
+        // 커밋한 뒤에 지우면 기록에 남는다. 세션이 스스로 한 커밋도 본다.
+        let staged = ask(folder, &[&DIFF[..], &["--cached"]].concat())?;
+        let own = format!("{start}..HEAD");
+        let past = ["--first-parent", "--no-merges", "--format=", &own];
+        let past = ask(folder, &[&LOG[..], &past].concat())?;
+        let mut leaks = leak::leaks(&format!("{staged}\n{past}"));
+        leaks.retain(|l| !hush.allowed.contains(l));
+        if !leaks.is_empty() && !hush.last {
+            return Ok(Sealed {
+                leaks,
+                commit: String::new(),
+                diff: String::new(),
+            });
         }
         let merging = ask(folder, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok();
         let changed = !git(folder, &["diff", "--cached", "--quiet"])?
@@ -802,25 +857,12 @@ impl Repo {
             );
         }
         let commit = ask(folder, &["rev-parse", "HEAD"])?;
-        let start = start.unwrap_or(&self.base);
-        // 사용자의 git 설정이 출력 형식을 바꾸지 못하게 한다.
-        let diff = ask(
-            folder,
-            &[
-                "-c",
-                "core.quotePath=false",
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--find-renames",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                start,
-                &commit,
-            ],
-        )?;
-        Ok(Sealed { commit, diff })
+        let diff = ask(folder, &[&DIFF[..], &[start, &commit]].concat())?;
+        Ok(Sealed {
+            leaks,
+            commit,
+            diff,
+        })
     }
 
     /// 사용자의 폴더가 지금 가리키는 커밋
@@ -956,6 +998,20 @@ impl Repo {
             "합쳐 보는 사이 원래 폴더에 새 커밋이 생김. 다시 합치세요"
         );
         if ready != head {
+            let names = |args: &[&str]| -> Result<BTreeSet<String>> {
+                let quiet = ["-c", "core.quotePath=false"];
+                let names = ask(&self.top, &[&quiet[..], args].concat())?;
+                Ok(names.lines().map(str::to_owned).collect())
+            };
+            let mut mine = names(&["diff", "--name-only", "HEAD"])?;
+            mine.extend(names(&["ls-files", "--others", "--exclude-standard"])?);
+            let coming = names(&["diff", "--name-only", "--no-renames", head, ready])?;
+            let both: Vec<String> = mine.intersection(&coming).cloned().collect();
+            ensure!(
+                both.is_empty(),
+                "원래 폴더에 커밋하지 않은 변경이 있는 파일과 겹칩니다: {}. 그 변경을 커밋하거나 치운 뒤 다시 합치세요",
+                few(&both)
+            );
             ask(&self.top, &["merge", "--no-ff", "-m", message, ready])?;
         }
         Ok(())

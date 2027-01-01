@@ -20,8 +20,8 @@ use crate::{
     review::{self, Verdict},
     routing::{BUSY_PROVIDER_THRESHOLD, Duty, Need, ResourceContext, Rules, Topic},
     session::{Choice, Grant, Provider, answers_as},
-    verify::Outcome,
-    worktree::{Clash, Ground, Repo, Sealed},
+    verify::{Outcome, same_result},
+    worktree::{Clash, Ground, Hush, Repo, Sealed},
 };
 
 /// 한 단계를 맡기는 횟수. 이만큼 실패하면 사람에게 넘긴다.
@@ -31,6 +31,9 @@ pub const ROUNDS: u32 = 2;
 /// 한 단계를 다른 모델에게 검토시키는 횟수. 그래도 문제가 남으면 사람이 정한다.
 pub const MAX_REVIEWS: u32 = 2;
 const RESULT_LIMIT: usize = 6000;
+/// 같은 결과가 되풀이돼 멈춘 까닭
+pub const STUCK: &str =
+    "고친 뒤에도 앞과 같은 결과라 멈췄습니다. 지시나 모델을 바꿔 다시 맡기거나 직접 확인하세요.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
@@ -149,6 +152,9 @@ pub struct Part {
     /// 이 단계가 파일을 바꿨는지
     #[serde(default)]
     pub changed: bool,
+    /// 바꾼 파일 가운데 검사를 정하는 것
+    #[serde(default)]
+    pub guards: Vec<String>,
     #[serde(default)]
     pub began: Option<i64>,
     #[serde(default)]
@@ -179,6 +185,7 @@ impl Part {
             onto: None,
             choice: None,
             changed: false,
+            guards: Vec::new(),
             began: None,
             ended: None,
         }
@@ -207,8 +214,10 @@ pub struct Origin {
     /// 다른 워크플로우가 끝나서 시작한 횟수
     pub depth: u32,
     pub auto: Auto,
-    /// 문제없이 끝나면 묻지 않고 합치는지
-    pub merge: bool,
+    /// 문제없이 끝나면 누가 합치는지
+    pub merge: Merging,
+    /// 끝맺은 뒤, 바꾼 것을 합쳤는지
+    pub landed: Option<bool>,
     pub at: i64,
     /// 실패했다고 뒤따르는 워크플로우에 이미 알렸는지
     pub told: bool,
@@ -216,6 +225,59 @@ pub struct Origin {
     pub reply: Option<String>,
     /// 봇이 문제를 찾은 세션
     pub back: Option<String>,
+}
+
+/// 문제없이 끝난 결과를 누가 합치는지. 앞 버전이 쓴 `true`와 `false`도 읽는다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Merged", into = "Merged")]
+pub enum Merging {
+    #[default]
+    Person,
+    /// 사람이 합치되, 앱이라면 어떻게 했을지 남긴다.
+    Trial,
+    App,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Merged {
+    Plain(bool),
+    Word(String),
+}
+
+impl From<Merging> for Merged {
+    fn from(merging: Merging) -> Self {
+        match merging {
+            Merging::Person => Self::Plain(false),
+            Merging::App => Self::Plain(true),
+            Merging::Trial => Self::Word("trial".into()),
+        }
+    }
+}
+
+impl TryFrom<Merged> for Merging {
+    type Error = String;
+
+    fn try_from(merged: Merged) -> Result<Self, String> {
+        match merged {
+            Merged::Plain(false) => Ok(Self::Person),
+            Merged::Plain(true) => Ok(Self::App),
+            Merged::Word(word) if word == "trial" => Ok(Self::Trial),
+            Merged::Word(word) => Err(format!(
+                "`merge`에는 true, false, \"trial\"만 쓸 수 있음: {word}"
+            )),
+        }
+    }
+}
+
+impl Merging {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Person => Self::Trial,
+            Self::Trial => Self::App,
+            Self::App => Self::Person,
+        }
+    }
 }
 
 /// 세션의 승인 요청을 앱이 대신 받아 주는 범위
@@ -322,6 +384,8 @@ pub enum Action {
         title: String,
         wanted: Vec<String>,
         start: Option<String>,
+        /// 비밀값을 보는 기준
+        hush: Hush,
     },
     /// 파일을 고칠 수 없는 다른 모델에게 한 번 묻는다.
     Review {
@@ -392,7 +456,7 @@ impl Run {
     /// 지난 실행의 `from` 앞 결과를 그대로 쓰고 그 단계부터 다시 한다.
     pub fn again(&self, id: String, from: usize, repo: Option<Repo>) -> Self {
         let mut run = Self::new(id, self.plan.clone(), self.root.clone(), repo);
-        run.origin = self.origin.clone();
+        run.origin = self.origin.clone().map(|o| Origin { landed: None, ..o });
         let mut redo = BTreeSet::from([from]);
         for (at, step) in self.plan.steps.iter().enumerate() {
             if !redo.is_disjoint(&step.after) {
@@ -415,14 +479,33 @@ impl Run {
         self.parts.iter().any(|p| p.changed)
     }
 
-    /// 사람이 보지 않고 합쳐도 되는지. 파일을 바꾼 단계는 모두 명령으로 확인했고,
-    /// 받지 못한 검토와 요청과 다른 모델이 없어야 한다.
+    /// 사람이 보지 않고 합쳐도 되는지
     pub fn clean(&self) -> bool {
-        let sound = |p: &Part| {
-            let checked = !p.changed || p.phase == Phase::Passed;
-            checked && !p.unreviewed && p.answered_by.is_none()
-        };
-        self.done() && self.clash.is_none() && self.parts.iter().all(sound)
+        self.done() && self.unfit().is_empty()
+    }
+
+    /// 앱이 스스로 합치지 않는 까닭. 파일을 바꾼 단계는 모두 명령으로 확인했고, 받지 못한 검토와
+    /// 요청과 다른 모델이 없고, 검사를 정하는 파일을 고치지 않았어야 한다.
+    pub fn unfit(&self) -> Vec<String> {
+        let mut why: Vec<String> = self.clash.iter().map(Clash::reason).collect();
+        for (step, part) in self.plan.steps.iter().zip(&self.parts) {
+            let title = &step.title;
+            if part.changed && part.phase != Phase::Passed {
+                why.push(format!("완료 명령으로 확인하지 못한 단계: {title}"));
+            }
+            if part.unreviewed {
+                why.push(format!("검토를 받지 못한 단계: {title}"));
+            }
+            if part.answered_by.is_some() {
+                why.push(format!("요청과 다른 모델이 답한 단계: {title}"));
+            }
+            if !part.guards.is_empty() {
+                let files = part.guards.join(", ");
+                why.push(format!("검사를 정하는 파일을 고침: {files}"));
+            }
+        }
+        why.dedup();
+        why
     }
 
     /// 앞 단계 가운데 실제로 결과를 낸 단계. 승인과 건너뛴 단계는 그 앞을 본다.
@@ -949,6 +1032,10 @@ impl Run {
             title: self.plan.steps[part].title.clone(),
             wanted: self.wanted(part),
             start: self.parts[part].start.clone(),
+            hush: Hush {
+                allowed: self.accepted.clone(),
+                last: self.parts[part].warned || self.parts[part].attempts + 1 >= MAX_ATTEMPTS,
+            },
         }]
     }
 
@@ -1046,7 +1133,7 @@ impl Run {
                 if outcome.passed() {
                     self.seal(part)
                 } else {
-                    self.retry_or_fail(part, evidence, false)
+                    self.again_or_stop(part, evidence)
                 }
             }
             Err(reason) => {
@@ -1069,23 +1156,33 @@ impl Run {
             Ok(sealed) => sealed,
             Err(e) => return self.retry_or_fail(part, format!("{e:#}"), false),
         };
-        let Some(Sealed { commit, diff }) = sealed else {
+        let Some(Sealed {
+            commit,
+            diff,
+            leaks,
+        }) = sealed
+        else {
             // 저장소가 아니면 무엇이 바뀌었는지 알 수 없다.
             self.parts[part].review =
                 Some("git 저장소가 아니라 테스트를 약하게 바꿨는지 확인하지 못함".into());
             return self.finish(part);
         };
+        if commit.is_empty() {
+            return self.doubt(part, leaks);
+        }
         // 파일을 `git add`만 해도 git은 풀린 충돌로 본다.
         let marked = |l: &str| l.starts_with("+<<<<<<< ") || l.starts_with("+>>>>>>> ");
         if !self.parts[part].conflicts.is_empty() && diff.lines().any(marked) {
             let reason = "충돌 표시(`<<<<<<<`, `>>>>>>>`)가 파일에 남아 있습니다. 내용을 합치고 표시를 지우세요.";
-            return self.retry_or_fail(part, reason.into(), false);
+            return self.again_or_stop(part, reason.into());
         }
         self.prove(part, "커밋", true, commit.clone());
         self.parts[part].commit = Some(commit);
         self.parts[part].changed |= !diff.is_empty();
+        self.parts[part].guards = audit::guards(&diff);
         let check = self.plan.steps[part].check.clone().unwrap_or_default();
-        let mut doubts = audit::doubts(&diff, &check);
+        let mut doubts = leaks;
+        doubts.extend(audit::doubts(&diff, &check));
         doubts.retain(|d| !self.accepted.contains(d));
         if !doubts.is_empty() {
             return self.doubt(part, doubts);
@@ -1119,18 +1216,18 @@ impl Run {
         matters && !self.debates(part) && !self.plan.steps.iter().any(|s| s.reviews.contains(&part))
     }
 
-    /// 테스트를 약하게 만든 듯한 변경. 처음에는 돌려보내고, 그래도 남으면 사람이 정한다.
+    /// 비밀값을 적었거나 테스트를 약하게 만든 듯한 변경. 처음에는 돌려보내고, 그래도 남으면 사람이 정한다.
     fn doubt(&mut self, part: usize, doubts: Vec<String>) -> Vec<Action> {
         let list = format!("- {}", doubts.join("\n- "));
         self.prove(part, "변경 확인", false, list.clone());
         self.parts[part].doubts = doubts;
-        let reason = format!("완료 명령을 믿기 어렵게 만드는 변경이 있습니다.\n{list}");
+        let reason = format!("그대로 받아들이기 어려운 변경이 있습니다.\n{list}");
         let last = self.parts[part].attempts + 1 >= MAX_ATTEMPTS;
         if self.parts[part].warned || last {
             return self.hold(part, reason);
         }
         self.parts[part].warned = true;
-        let ask = "되돌리고 원래 테스트로 통과시키세요. 이번 단계에 꼭 필요한 변경이면 그대로 두고 이유를 답하세요. 그러면 사람이 정합니다.";
+        let ask = "비밀값은 파일에서 지우고 환경 변수처럼 저장소 밖에서 읽게 하세요. 테스트는 되돌리고 원래 테스트로 통과시키세요. 이번 단계에 꼭 필요한 변경이면 그대로 두고 이유를 답하세요. 그러면 사람이 정합니다.";
         self.retry_or_fail(part, format!("{reason}\n\n{ask}"), false)
     }
 
@@ -1258,6 +1355,42 @@ impl Run {
         if let Some(seat) = self.parts[part].seat {
             self.seats[seat].busy = None;
         }
+    }
+
+    /// 고쳤는데도 바로 앞과 같은 까닭으로 실패했으면 구독을 더 쓰지 않고 사람에게 넘긴다.
+    fn again_or_stop(&mut self, part: usize, evidence: String) -> Vec<Action> {
+        let now = &self.parts[part];
+        let stuck = now.attempts > 0
+            && now
+                .evidence
+                .as_ref()
+                .is_some_and(|old| same_result(old, &clip(&evidence, RESULT_LIMIT)));
+        if stuck {
+            self.parts[part].attempts += 1;
+            return self.fail(part, format!("{STUCK}\n\n{evidence}"));
+        }
+        self.retry_or_fail(part, evidence, false)
+    }
+
+    /// 밖으로 올릴 커밋에서 비밀값처럼 보이는 것을 찾아 명령을 실행하지 않았다.
+    /// 사람이 보고 다시 하기를 누르면 이미 본 것은 막지 않는다.
+    pub fn leaked(&mut self, part: usize, leaks: Vec<String>) -> Vec<Action> {
+        if self.parts[part].phase != Phase::Checking {
+            return Vec::new();
+        }
+        let reason = format!(
+            "올릴 커밋에 비밀값처럼 보이는 것이 있어 명령을 실행하지 않았습니다. 비밀값이 아니면 다시 실행하세요. 그러면 막지 않습니다.\n- {}",
+            leaks.join("\n- ")
+        );
+        self.prove(part, "비밀값 확인", false, reason.clone());
+        self.accepted.extend(leaks);
+        self.fail(part, reason)
+    }
+
+    /// 사람이 이미 본 것은 뺀다.
+    pub fn unseen(&self, mut leaks: Vec<String>) -> Vec<String> {
+        leaks.retain(|l| !self.accepted.contains(l));
+        leaks
     }
 
     /// 실패한 증거를 붙여 돌려보낸다. 두 번 실패했거나 답을 못 했으면 다른 구독에 넘긴다.

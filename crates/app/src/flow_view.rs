@@ -11,7 +11,7 @@ use jihwi_core::{
     edit::Field,
     metrics::format_duration,
     plan::Kind,
-    run::{Auto, MAX_ATTEMPTS, Phase, Run},
+    run::{Auto, MAX_ATTEMPTS, Merging, Phase, Run},
     workflow::{Trigger, Workflow},
 };
 
@@ -930,10 +930,10 @@ impl Jihwi {
                 theme.muted,
             ));
             rows.push(group("시작", starts));
-            let merge = if flow.merge {
-                "모두 확인되면 앱이"
-            } else {
-                "사람이"
+            let merge = match flow.merge {
+                Merging::Person => "사람이",
+                Merging::Trial => "사람이 · 시험 운영",
+                Merging::App => "모두 확인되면 앱이",
             };
             let bots = self
                 .flows
@@ -991,8 +991,8 @@ impl Jihwi {
                     }
                 },
                 match flow.merge {
-                    true => "끝 · 확인되면 앱이 합침".to_owned(),
-                    false => "끝 · 사람이 합침".to_owned(),
+                    Merging::App => "끝 · 확인되면 앱이 합침".to_owned(),
+                    _ => "끝 · 사람이 합침".to_owned(),
                 },
             ));
             shapes = self.drawn(flow, theme);

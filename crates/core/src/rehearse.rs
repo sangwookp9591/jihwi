@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 
 use crate::{
     plan::{Kind, Plan},
-    run::{Action, Phase, Run},
+    run::{Action, Merging, Phase, Run},
     session::outbound,
     verify::Outcome,
     workflow::{Node, Workflow},
@@ -110,7 +110,7 @@ pub fn rehearse(flow: &Workflow, plan: &Plan) -> Result<Rehearsal> {
         }
         let writes = node.kind == Kind::Agent && !node.read_only && !node.debate;
         let reviewed = flow.steps.iter().any(|s| s.reviews.contains(&node.key));
-        if flow.merge && writes && node.check.is_empty() && !reviewed {
+        if flow.merge != Merging::Person && writes && node.check.is_empty() && !reviewed {
             made.notes.push((
                 at,
                 "완료 명령이 없어 앱이 합치지 못하고 사람을 기다립니다.".into(),

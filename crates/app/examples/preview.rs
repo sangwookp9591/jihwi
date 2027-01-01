@@ -553,6 +553,27 @@ fn ground(
     cx.run_until_parked();
     press(cx, Box::new(command::Approve))?;
     shot(cx, "ground-failed")?;
+    // 지어낸 열쇠를 커밋한 세션이 올려도 되는지 묻는다.
+    {
+        let seats = seats.lock().unwrap();
+        let (cwd, sink) = &seats[0];
+        let key = format!("{}{}", "sk-", "a1B2c3D4e5F6g7H8i9J0k1L2");
+        std::fs::write(
+            cwd.join("src/pay.rs"),
+            format!("const KEY: &str = \"{key}\";\n"),
+        )?;
+        sink(Update::Working);
+        sink(Update::Ask(Ask {
+            id: "push".into(),
+            title: "Bash".into(),
+            detail: "git add -A && git commit -m \"쿠폰 할인\" && git push".into(),
+            risk: Some("push".into()),
+            wants: Wants::Command,
+        }));
+    }
+    cx.run_until_parked();
+    tick(cx)?;
+    shot(cx, "ground-push")?;
     std::fs::remove_dir_all(&home).ok();
     Ok(())
 }
@@ -994,7 +1015,9 @@ fn flows(
     shot(&[esc, esc], "flows")?;
     let up: fn() -> Box<dyn gpui::Action> = || Box::new(MoveUp);
     shot(&[right, up], "flow-bots")?;
-    shot(&[up, up], "flow-auto")?;
+    let open: fn() -> Box<dyn gpui::Action> = || Box::new(Open);
+    shot(&[up, open], "flow-trial")?;
+    shot(&[open, open, up], "flow-auto")?;
     shot(&[up], "flow-add")?;
     shot(&[up], "flow-when")?;
     shot(&[up], "flow-hook")?;

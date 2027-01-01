@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    leak,
     plan::{Assigned, Step},
     planner::{self, Request},
     session::Provider,
@@ -134,10 +135,14 @@ const ANSWER: &str = "답\n\
      - notes: 고치지 않아도 되지만 사람이 알아야 할 것";
 
 pub(crate) fn shown(diff: &str) -> String {
+    let (diff, hid) = leak::redact(diff);
     let end = diff.char_indices().nth(DIFF_LIMIT).map(|(end, _)| end);
     let mut text = format!("\n변경 내용\n{}\n", &diff[..end.unwrap_or(diff.len())]);
     if end.is_some() {
         text += "\n(변경이 길어 뒤를 줄였습니다. 나머지는 폴더의 파일을 읽어 확인하세요.)\n";
+    }
+    if hid {
+        text += "\n(비밀값처럼 보이는 줄은 뺐습니다. 그 값을 파일에서 찾아 읽거나 답에 적지 마세요. 진짜 비밀값을 파일에 적은 것으로 보이면 문제로 알리세요.)\n";
     }
     text
 }

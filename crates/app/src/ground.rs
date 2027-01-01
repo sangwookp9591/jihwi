@@ -16,7 +16,7 @@ use jihwi_core::{
     graph::Node,
     keeper,
     run::Proof,
-    session::State,
+    session::{Ask, State, Wants, outbound},
     settings::Later,
     worktree::{self, Clash, Home},
 };
@@ -83,6 +83,8 @@ pub(crate) struct Grounds {
     /// 알린 두 세션과 파일. 같은 폴더면 파일이 비어 있다.
     told: HashSet<(String, String, String)>,
     comparing: bool,
+    /// 허락을 기다리는 올리기 명령과 그 커밋에서 찾은 비밀값. 찾는 중이면 `None`
+    sends: HashMap<(String, String), Option<Vec<String>>>,
     ticks: u64,
 }
 
@@ -120,7 +122,49 @@ impl Jihwi {
         self.start_later(cx);
         self.watch_lands(cx);
         self.watch_overlaps(cx);
+        self.watch_sends(cx);
         self.grounds.ticks += 1;
+    }
+
+    /// 커밋을 밖으로 올리는 명령을 허락하기 전에 비밀값이 들었는지 찾아 둔다.
+    fn watch_sends(&mut self, cx: &mut Context<Self>) {
+        let mut asked = HashMap::new();
+        for work in &self.works.list {
+            for ask in &work.record.asks {
+                if ask.wants == Wants::Command && outbound(&ask.detail).is_some() {
+                    let key = (work.record.address.clone(), ask.detail.clone());
+                    asked.insert(key, work.record.spec.cwd.clone());
+                }
+            }
+        }
+        self.grounds.sends.retain(|key, _| asked.contains_key(key));
+        for (key, cwd) in asked {
+            if self.grounds.sends.contains_key(&key) {
+                continue;
+            }
+            self.grounds.sends.insert(key.clone(), None);
+            let command = key.1.clone();
+            cx.spawn(async move |this, cx| {
+                let found = cx
+                    .background_spawn(async move { worktree::leaks_to_push(&cwd, &command) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if let Some(kept) = this.grounds.sends.get_mut(&key) {
+                        *kept = Some(found.unwrap_or_default());
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// 승인 카드에 적을, 올릴 커밋에서 찾은 비밀값
+    pub(crate) fn leak_note(&self, address: &str, ask: &Ask) -> Option<String> {
+        let key = (address.to_owned(), ask.detail.clone());
+        let found = self.grounds.sends.get(&key)?.as_ref()?;
+        (!found.is_empty()).then(|| format!("올릴 커밋을 확인하세요. {}", found.join(", ")))
     }
 
     /// 세션용 worktree면 갈라져 나온 폴더, 아니면 그대로

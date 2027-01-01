@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
 use crate::{
-    run::{Journal, Phase, Run},
+    run::{Journal, Merging, Phase, Run},
     workflow::Fire,
 };
 
@@ -60,6 +60,46 @@ impl Entry {
 }
 
 const FAILED: &str = " 실패";
+const WOULD: &str = "앱이라면 합침";
+const WOULD_NOT: &str = "앱이라면 사람에게 넘김";
+const LANDED: &str = "사람이 합침";
+const DROPPED: &str = "사람이 버림";
+
+/// 시험 운영에서 앱이 했을 일과 사람이 한 일
+fn judged(would: bool, landed: Option<bool>) -> String {
+    let would = if would { WOULD } else { WOULD_NOT };
+    match landed {
+        None => would.into(),
+        Some(true) => format!("{would} · {LANDED}"),
+        Some(false) => format!("{would} · {DROPPED}"),
+    }
+}
+
+/// 시험 운영한 결과를 센 것
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Trials {
+    /// 앱이 합쳤을 것
+    pub would: usize,
+    /// 그 가운데 사람이 버린 것
+    pub dropped: usize,
+    /// 사람에게 넘겼을 것
+    pub held: usize,
+}
+
+impl Trials {
+    pub fn count(entries: &[Entry]) -> Self {
+        let mut made = Self::default();
+        for entry in entries {
+            if entry.state.starts_with(WOULD_NOT) {
+                made.held += 1;
+            } else if entry.state.starts_with(WOULD) {
+                made.would += 1;
+                made.dropped += usize::from(entry.state.ends_with(DROPPED));
+            }
+        }
+        made
+    }
+}
 
 /// 기록에 남길 한 줄 상태와 사람이 볼 것이 있는지
 pub fn outcome(run: &Run) -> (String, bool) {
@@ -72,7 +112,11 @@ pub fn outcome(run: &Run) -> (String, bool) {
     } else if let Some(title) = find(|p| matches!(p, Phase::Doubtful(_))) {
         (format!("{title}: 사람을 기다림"), true)
     } else if run.done() {
-        ("모두 끝남".into(), false)
+        let trial = run.origin.as_ref().filter(|o| o.merge == Merging::Trial);
+        match trial.filter(|_| run.changed()) {
+            Some(origin) => (judged(run.clean(), origin.landed), false),
+            None => ("모두 끝남".into(), false),
+        }
     } else if run.halted {
         ("멈춤".into(), true)
     } else {

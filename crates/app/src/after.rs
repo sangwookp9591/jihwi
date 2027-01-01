@@ -22,7 +22,7 @@ use jihwi_core::{
     routing::{Duty, Need},
     run::{MAX_ATTEMPTS, MAX_REVIEWS, Proof},
     session::{Choice, Line, Provider, Spec, State},
-    verify::Outcome,
+    verify::{Outcome, same_result},
     worktree,
 };
 
@@ -54,6 +54,8 @@ pub(crate) struct Review {
     rounds: u32,
     /// 사람이 시킨 뒤로 완료 명령이 실패한 횟수
     pub(crate) fails: u32,
+    /// 바로 앞에 실패한 완료 명령의 결과
+    failed: Option<String>,
     /// 지금 차례를 앱이 시켰는지
     sent: bool,
     /// 마지막으로 본 변경. 그대로면 다시 보지 않는다.
@@ -291,8 +293,15 @@ impl Jihwi {
         }
         let review = self.reviews.entry(address.to_owned()).or_default();
         review.fails += 1;
-        if review.fails >= MAX_ATTEMPTS {
-            let why = format!("완료 명령이 {MAX_ATTEMPTS}번 실패해 멈춤");
+        let now = outcome.evidence(command);
+        let old = review.failed.replace(now.clone());
+        // 고쳤는데도 결과가 같으면 더 시켜도 구독만 쓴다.
+        let stuck = review.fails > 1 && old.is_some_and(|old| same_result(&old, &now));
+        if stuck || review.fails >= MAX_ATTEMPTS {
+            let why = match stuck {
+                true => "고친 뒤에도 완료 명령의 결과가 같아 멈춤".to_owned(),
+                false => format!("완료 명령이 {MAX_ATTEMPTS}번 실패해 멈춤"),
+            };
             self.call_person(address, why, cx);
             self.call_keeper(address, cx);
             return;

@@ -13,7 +13,7 @@ use jihwi_core::{
     cron::{self, Cron},
     hook::{self, Auth, Delivery, Hook, Hooks, Server},
     plan::Plan,
-    run::{Auto, Journal, Run},
+    run::{Auto, Journal, Merging, Run},
     session::{Ask, Wants},
     workflow::{
         Bot, Ending, Filter, Fire, Library, Trigger, Workflow, accept, cycle, example, followers,
@@ -494,7 +494,9 @@ fn answer(command: &str) -> Value {
 fn a_model_can_draw_a_flow_but_not_give_itself_power() {
     let folder = Path::new("/tmp");
     let made = accept(answer("cargo test"), None, folder, &[], &[]).unwrap();
-    assert!(!made.flow.enabled && !made.flow.merge && made.flow.auto == Auto::Ask);
+    assert!(
+        !made.flow.enabled && made.flow.merge == Merging::Person && made.flow.auto == Auto::Ask
+    );
     assert_eq!((made.flow.version, made.bots.len()), (1, 1));
     let error = accept(answer("git push"), None, folder, &[], &[]).unwrap_err();
     assert!(error.to_string().contains("push"));

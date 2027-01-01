@@ -187,7 +187,10 @@ impl Jihwi {
 
     /// 허용과 거부. 되돌리기 어려운 명령이면 낱말을 적는 칸이 함께 나온다.
     pub(crate) fn render_answer(&self, theme: Theme) -> gpui::Div {
-        let risk = self.selected_ask().and_then(|ask| ask.risk.clone());
+        let ask = self.selected_ask();
+        let risk = ask.and_then(|ask| ask.risk.clone());
+        let leak = self.selected().zip(ask);
+        let leak = leak.and_then(|(node, ask)| self.leak_note(node, ask));
         let ready = risk
             .as_ref()
             .is_none_or(|word| self.query.trim().eq_ignore_ascii_case(word));
@@ -196,6 +199,10 @@ impl Jihwi {
             .flex()
             .flex_col()
             .gap(px(8.0))
+            .when_some(leak, |el, leak| {
+                let ink = color(theme.danger);
+                el.child(div().text_size(px(13.0)).text_color(ink).child(leak))
+            })
             .map(|el| match &risk {
                 Some(word) => el
                     .child(

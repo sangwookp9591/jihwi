@@ -12,7 +12,7 @@ use jihwi_core::{
     errand::Status,
     keeper::Act,
     memory,
-    run::Phase,
+    run::{Merging, Phase},
     session::{Update, Wants},
     worktree,
 };
@@ -68,6 +68,8 @@ enum Do {
     Keep(memory::Status),
     Accept,
     Again,
+    /// 실패한 단계를 다시 한다.
+    Redo,
     Merge,
     Drop,
     /// 기다리지 않고 시작
@@ -86,6 +88,8 @@ struct Request {
     detail: String,
     code: bool,
     risk: Option<String>,
+    /// 올릴 커밋에서 찾은 비밀값
+    leak: Option<String>,
     /// 마지막 것이 받아들이는 단추다.
     acts: Vec<(&'static str, Do)>,
 }
@@ -238,6 +242,7 @@ impl Jihwi {
             detail: String::new(),
             code: false,
             risk: None,
+            leak: None,
             acts: Vec::new(),
         };
         match wait {
@@ -258,6 +263,7 @@ impl Jihwi {
                 made.detail = ask.detail.clone();
                 made.code = true;
                 made.risk = ask.risk.clone();
+                made.leak = self.leak_note(&address, ask);
                 made.acts = vec![
                     ("세션 보기", Do::See),
                     ("거부", Do::Refuse),
@@ -287,6 +293,11 @@ impl Jihwi {
                         made.kind = "단계 실패";
                         made.title = format!("‘{}’ 단계가 실패해 멈췄습니다", step.title);
                         made.detail = why.clone();
+                        // 다시 하면 안 되는 명령일 수 있어 허용 키로는 고르지 않는다.
+                        made.acts.push(match by_agent(run, part) {
+                            true => ("다시 맡기기", Do::Redo),
+                            false => ("다시 실행", Do::Redo),
+                        });
                     }
                     _ => return None,
                 }
@@ -306,6 +317,21 @@ impl Jihwi {
                     "{}단계를 마쳤습니다. 무엇이 바뀌는지 다음 창에서 보고 정합니다.",
                     run.parts.len()
                 );
+                let merging = run.origin.as_ref().map(|o| o.merge).unwrap_or_default();
+                let unfit = run.unfit();
+                let list = format!("- {}", unfit.join("\n- "));
+                made.detail += &match (merging, unfit.is_empty()) {
+                    (Merging::App, false) => {
+                        format!("\n\n앱이 스스로 합치지 않은 까닭\n{list}")
+                    }
+                    (Merging::Trial, true) => {
+                        "\n\n시험 운영: 앱이 합치기를 시작했을 결과입니다.".to_owned()
+                    }
+                    (Merging::Trial, false) => {
+                        format!("\n\n시험 운영: 앱이 사람에게 넘겼을 결과입니다.\n{list}")
+                    }
+                    _ => String::new(),
+                };
                 made.acts = vec![
                     ("작업 보기", Do::See),
                     match run.repo.is_some() {
@@ -428,9 +454,12 @@ impl Jihwi {
                         made.acts.push(("고치게 하기", Do::Carry));
                     }
                 } else {
-                    made.title = format!("따로 한 작업이 끝났습니다. {onto}에 합칠까요?");
+                    made.title = match land.why {
+                        Some(_) => format!("{onto}에 합치지 못했습니다. 다시 합칠까요?"),
+                        None => format!("따로 한 작업이 끝났습니다. {onto}에 합칠까요?"),
+                    };
                     made.detail = match &land.why {
-                        Some(why) => format!("합치지 못했습니다. {why}\n\n{}", land.stat),
+                        Some(why) => format!("{why}\n\n{}", land.stat),
                         None => format!("{}\n\n{how}", land.stat),
                     };
                     made.acts = vec![
@@ -694,6 +723,10 @@ impl Jihwi {
             (Wait::Step(id, part), Do::Accept | Do::Again) => {
                 self.runs.look_at(id, part + 1);
                 self.settle_step(act == Do::Accept, cx);
+            }
+            (Wait::Step(id, part), Do::Redo) => {
+                self.runs.look_at(id, part + 1);
+                self.turn_run(cx);
             }
             (Wait::Merge(id), Do::Merge) => {
                 self.open_run_at(&id.clone(), 0, window, cx);
@@ -1055,6 +1088,11 @@ impl Jihwi {
                         .when(request.code, |el| el.font_family(MONO).text_size(px(12.0)))
                         .child(request.detail.trim().to_owned()),
                 )
+            })
+            .when_some(request.leak.clone(), |el, leak| {
+                let ink = color(theme.danger);
+                let note = div().text_size(px(13.0)).text_color(ink).child(leak);
+                el.child(note.debug_selector(move || format!("ask-{at}-leak")))
             })
             .when_some(request.risk.clone(), |el, word| {
                 el.child(div().text_size(px(12.0)).text_color(muted).child(format!(

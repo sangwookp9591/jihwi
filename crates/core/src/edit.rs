@@ -96,7 +96,7 @@ impl Workflow {
             version: 1,
             enabled: false,
             auto: Default::default(),
-            merge: false,
+            merge: crate::run::Merging::Person,
             per_day: PER_DAY,
             input: String::new(),
             triggers: Vec::new(),

@@ -45,6 +45,11 @@ struct Log {
     splits: Vec<String>,
     pieces: Vec<Piece>,
     code: i32,
+    output: String,
+    /// 명령을 실행하는 순간에 저장돼 있던 작업을 보려는 DB
+    db: Option<std::path::PathBuf>,
+    /// 그때 저장돼 있던 단계의 상태
+    kept: Vec<Vec<Phase>>,
 }
 
 type Shared = Arc<Mutex<Log>>;
@@ -152,9 +157,16 @@ impl App {
                 Arc::new(move |command, _, _| {
                     let mut log = checks.lock().unwrap();
                     log.checks.push(command.into());
+                    if let Some(db) = log.db.clone() {
+                        let runs = Journal::open(&db)?.open_runs()?.0;
+                        let phases = runs.iter().map(|r| r.parts.iter());
+                        let phases = phases.flat_map(|p| p.map(|p| p.phase.clone()));
+                        log.kept.push(phases.collect());
+                    }
+                    let times = log.checks.len();
                     Ok(Outcome {
                         code: Some(log.code),
-                        output: String::new(),
+                        output: log.output.replace("{n}", &times.to_string()),
                     })
                 }),
             );
@@ -1161,6 +1173,7 @@ async fn false_completion_goes_back_and_a_person_can_retry(cx: &mut TestAppConte
     let repo = Repo::new("retry");
     let mut app = App::open(cx).await;
     app.log.lock().unwrap().code = 1;
+    app.log.lock().unwrap().output = "{n}번째 오류".into();
     let mut first = piece("가", &[], "a");
     first.check = "make test".into();
     app.run_in(&repo, vec![first, piece("나", &[1], "b")]);
@@ -3911,6 +3924,7 @@ async fn failed_command_goes_back_before_the_review(cx: &mut TestAppContext) {
     let key = app.begin_in(&repo, "claude:a");
     app.event(key, Update::Idle);
     app.log.lock().unwrap().code = 1;
+    app.log.lock().unwrap().output = "{n}번째 오류".into();
     app.right_click("session-claude:a");
     app.click("menu-리뷰");
     app.click("menu-gpt-6.2-sol");
@@ -3950,6 +3964,7 @@ async fn failed_command_goes_back_before_the_review(cx: &mut TestAppContext) {
 async fn an_open_session_reviews_without_ping_pong(cx: &mut TestAppContext) {
     let repo = Repo::new("after-session");
     let mut app = App::open(cx).await;
+    app.load_runs(&repo);
     app.reviewers(Vec::new());
     let maker = app.begin_in(&repo, "claude:a");
     app.keys("escape escape");
@@ -3988,6 +4003,7 @@ async fn an_open_session_reviews_without_ping_pong(cx: &mut TestAppContext) {
 async fn new_work_takes_the_default_review(cx: &mut TestAppContext) {
     let repo = Repo::new("after-default");
     let mut app = App::open(cx).await;
+    app.load_runs(&repo);
     app.reviewers(Vec::new());
     app.turn_on(6);
     app.begin_in(&repo, "claude:a");
@@ -6346,4 +6362,172 @@ async fn sessions_editing_the_same_file_are_told_once(cx: &mut TestAppContext) {
     }
     assert_eq!(told(&app), 1, "{:?}", app.chat());
     assert!(app.warning().contains("같은 파일"), "{}", app.warning());
+}
+
+/// 저장소를 훑는 도구가 진짜로 알지 않게 나눠 적는다.
+fn fake_key() -> String {
+    format!("key = \"{}{}\"", "sk-", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4")
+}
+
+const PUSH: &str = "name = \"올림\"\n[[steps]]\nkey = \"out\"\ntitle = \"올리기\"\nkind = \"command\"\ncommand = \"git push\"\n";
+
+#[gpui::test]
+async fn the_same_failure_twice_goes_to_a_person(cx: &mut TestAppContext) {
+    let repo = Repo::new("stuck");
+    let mut app = App::open(cx).await;
+    app.log.lock().unwrap().code = 1;
+    let mut first = piece("가", &[], "a");
+    first.check = "make test".into();
+    app.run_in(&repo, vec![first, piece("나", &[1], "b")]);
+    for _ in 0..2 {
+        let last = app.started() - 1;
+        app.answer(last);
+    }
+    assert_eq!(app.log.lock().unwrap().checks.len(), 2);
+    assert!(matches!(&app.phases()[0], Phase::Failed(why) if why.contains("같은 결과")));
+}
+
+#[gpui::test]
+async fn a_command_step_is_written_down_before_it_runs(cx: &mut TestAppContext) {
+    let repo = Repo::new("write-first");
+    let mut app = App::open(cx).await;
+    let flow = PUSH.replace("git push", "make ship");
+    app.load_flows(&repo, &[("out", &flow)]);
+    app.log.lock().unwrap().db = Some(repo.0.join("runs.sqlite"));
+    app.keys("cmd-r enter enter");
+    app.wait(200);
+    let log = app.log.lock().unwrap();
+    assert_eq!(log.checks, ["make ship"]);
+    assert_eq!(
+        log.kept,
+        [[Phase::Checking]],
+        "돌리는 중이라고 이미 적혀 있다"
+    );
+}
+
+#[gpui::test]
+async fn a_push_with_a_secret_stops_until_a_person_looks(cx: &mut TestAppContext) {
+    let repo = Repo::new("push-secret");
+    std::fs::write(repo.top().join("config.rs"), fake_key()).unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-qm", "열쇠"]);
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("out", PUSH)]);
+    app.keys("cmd-r enter enter");
+    app.wait(200);
+    assert!(app.log.lock().unwrap().checks.is_empty());
+    let phases = app.flow_phases();
+    let Phase::Failed(why) = &phases[0][0] else {
+        panic!("{phases:?}");
+    };
+    assert!(why.contains("config.rs") && !why.contains("a1B2"), "{why}");
+    // 사람이 보고 다시 하면 그대로 실행한다.
+    app.keys("escape cmd-i");
+    app.wait(500);
+    app.click("ask-0-다시 실행");
+    app.wait(200);
+    assert_eq!(app.log.lock().unwrap().checks, ["git push"]);
+}
+
+#[gpui::test]
+async fn asking_to_push_tells_what_the_commits_hold(cx: &mut TestAppContext) {
+    let repo = Repo::new("ask-push");
+    std::fs::write(repo.top().join("config.rs"), fake_key()).unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-qm", "열쇠"]);
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("tidy", SOLO)]);
+    app.keys("cmd-r enter enter");
+    app.event(
+        0,
+        Update::Started {
+            address: "bot:0".into(),
+            model: None,
+        },
+    );
+    app.event(
+        0,
+        Update::Ask(Ask {
+            id: "ask".into(),
+            title: "Bash".into(),
+            detail: "git push origin HEAD".into(),
+            risk: Some("push".into()),
+            wants: Wants::Command,
+        }),
+    );
+    app.tick("2026-12-31T09:01:00");
+    app.keys("escape cmd-i");
+    app.wait(500);
+    assert!(app.sees("ask-0-leak"));
+}
+
+#[gpui::test]
+async fn a_trial_only_writes_down_what_the_app_would_do(cx: &mut TestAppContext) {
+    let repo = Repo::new("trial");
+    let mut app = App::open(cx).await;
+    let flow = format!("merge = \"trial\"\n{SOLO}check = \"make test\"\nduty = \"t0-machine\"\n");
+    app.load_flows(&repo, &[("tidy", &flow)]);
+    let states = |app: &App| -> Vec<String> {
+        let journal = Journal::open(&app.log.lock().unwrap().db.clone().unwrap()).unwrap();
+        let entries = journal.flow_entries("tidy", 9).unwrap();
+        entries.into_iter().map(|e| e.state).collect()
+    };
+    for (session, file) in [(0, "a.txt"), (1, ".github/workflows/ci.yml")] {
+        app.keys("escape escape cmd-r enter enter");
+        assert_eq!(app.started(), session + 1, "{}", app.warning());
+        let cwd = app.log.lock().unwrap().specs[session].cwd.clone();
+        let file = cwd.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "a").unwrap();
+        app.say(session, "정리함");
+        app.tick("2026-12-31T09:01:00");
+        app.wait(200);
+    }
+    app.log.lock().unwrap().db = Some(repo.0.join("runs.sqlite"));
+    assert!(!repo.top().join("a.txt").exists(), "사람이 합친다");
+    assert_eq!(states(&app), ["앱이라면 사람에게 넘김", "앱이라면 합침"]);
+}
+
+#[gpui::test]
+async fn the_app_never_merges_a_change_to_the_checks(cx: &mut TestAppContext) {
+    let repo = Repo::new("guards");
+    let mut app = App::open(cx).await;
+    let flow = format!("merge = true\n{SOLO}check = \"make test\"\nduty = \"t0-machine\"\n");
+    app.load_flows(&repo, &[("tidy", &flow)]);
+    app.keys("cmd-r enter enter");
+    let cwd = app.log.lock().unwrap().specs[0].cwd.clone();
+    std::fs::create_dir_all(cwd.join(".github/workflows")).unwrap();
+    std::fs::write(cwd.join(".github/workflows/ci.yml"), "a").unwrap();
+    app.say(0, "정리함");
+    app.tick("2026-12-31T09:01:00");
+    app.wait(200);
+    assert_eq!(app.flow_phases(), [[Phase::Passed]]);
+    assert!(!repo.top().join(".github").exists());
+    app.keys("escape cmd-i");
+    app.wait(500);
+    assert!(app.sees("ask-0-합치기"), "사람에게 묻는다");
+}
+
+#[gpui::test]
+async fn a_session_that_fails_the_same_way_twice_is_left_alone(cx: &mut TestAppContext) {
+    let repo = Repo::new("after-stuck");
+    let mut app = App::open(cx).await;
+    app.reviewers(Vec::new());
+    let key = app.begin_in(&repo, "claude:a");
+    app.event(key, Update::Idle);
+    app.log.lock().unwrap().code = 1;
+    app.right_click("session-claude:a");
+    app.click("menu-리뷰");
+    app.click("menu-gpt-6.2-sol");
+    app.right_click("session-claude:a");
+    app.click("menu-완료 확인 명령");
+    app.calls();
+    app.text("make check");
+    app.keys("enter");
+    app.wait(100);
+    assert_eq!(app.calls().len(), 1, "처음에는 돌려보낸다");
+    app.event(key, Update::Idle);
+    app.wait(100);
+    assert!(app.calls().is_empty());
+    assert!(app.warning().contains("결과가 같아"), "{}", app.warning());
 }
