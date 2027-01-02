@@ -90,6 +90,17 @@ fn formats_cpu_and_memory_values() {
 }
 
 #[test]
+fn formats_bytes_as_gb_when_rounded_mb_reaches_1024() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let cutoff = GIB - MIB / 2;
+
+    assert_eq!(format_bytes(cutoff - 1), "1023MB");
+    assert_eq!(format_bytes(cutoff), "1.0GB");
+    assert_eq!(format_bytes(GIB - 1), "1.0GB");
+}
+
+#[test]
 fn computes_memory_percent_and_high_thresholds() {
     const GIB: u64 = 1024 * 1024 * 1024;
 
