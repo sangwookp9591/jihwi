@@ -2060,8 +2060,8 @@ impl Jihwi {
             _ if self.flows.making() => self.flows.way.placeholder().into(),
             Want::New => String::new(),
             Want::Input => match self.flows.flow().map(|f| f.input.trim()) {
-                Some(input) if !input.is_empty() => format!("{input}. 비워도 ↩로 시작"),
-                _ => "시작할 때 넘길 글. 비워도 ↩로 시작".into(),
+                Some(input) if !input.is_empty() => format!("비워도 ↩로 시작. {input}"),
+                _ => "비워도 ↩로 시작. 시작할 때 넘길 글".into(),
             },
             Want::Step { kind, .. } => kind_placeholder(kind).into(),
             Want::Field(field) => field.name(self.picked_kind()).into(),

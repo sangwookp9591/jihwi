@@ -10,8 +10,8 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
     IndentAdjustment, KeyBinding, LayoutId, LineFragment, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px,
-    relative, size,
+    TextRun, TruncateFrom, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
+    prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -803,6 +803,17 @@ impl Element for TextElement {
             } else {
                 vec![base_run]
             };
+            // 안내 글은 줄을 바꾸지 않으므로 칸보다 길면 끝을 줄인다.
+            let (text_slice, runs) = match content.is_empty() {
+                true => {
+                    let mut wrapper = window.text_system().line_wrapper(style.font(), font_size);
+                    let width = bounds.size.width;
+                    let (text, runs) =
+                        wrapper.truncate_line(text_slice, width, "…", &runs, TruncateFrom::End);
+                    (text, runs.into_owned())
+                }
+                false => (text_slice, runs),
+            };
 
             let shaped = window
                 .text_system()
@@ -945,6 +956,32 @@ impl Focusable for TextInput {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    async fn a_long_placeholder_stays_inside_the_field(cx: &mut TestAppContext) {
+        cx.update(bind);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    gpui::AppContext::new(cx, |cx| {
+                        let mut input = TextInput::new(cx);
+                        input.placeholder = "이슈 번호와 내용을 적습니다. ".repeat(40).into();
+                        input
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |input, _, _| {
+                let width = input.last_bounds.unwrap().size.width;
+                let line = &input.last_lines[0].1;
+                assert!(line.width() <= width, "{:?} > {width:?}", line.width());
+                assert!(line.text.ends_with('…'), "{}", line.text);
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     async fn multiline_korean_ime_composes_and_reports_line_bounds(cx: &mut TestAppContext) {
