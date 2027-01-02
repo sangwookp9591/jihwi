@@ -3,7 +3,8 @@ use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use jihwi_core::{
     github::{Gh, Issue, trim_log},
     pull::{
-        Check, CheckState, Fixing, MAX_BLIND, MAX_CHECKS, Next, Said, Seen, State, Watch, look,
+        Check, CheckState, Fixing, MAX_BLIND, MAX_CHECKS, Next, QUIET, Said, Seen, State, Watch,
+        look,
     },
 };
 
@@ -132,6 +133,26 @@ fn a_person_can_take_over_and_their_commits_stop_the_app() {
     assert!(watch.trouble().unwrap().contains("오프라인"));
     watch.note(&now, &Next::Wait, 2);
     assert!(watch.trouble().is_none());
+}
+
+#[test]
+fn a_fresh_commit_waits_for_its_checks_to_appear() {
+    let mut watch = watch();
+    let mut now = seen(Vec::new());
+    watch.note(&now, &Next::Wait, 1_000);
+    assert!(!watch.ready, "CI가 아직 뜨지 않았을 수 있다");
+    assert!(watch.status().contains("검사가 뜨기를 기다림"));
+    watch.note(&now, &Next::Wait, 1_000 + QUIET);
+    assert!(watch.ready, "CI가 없는 저장소도 있다");
+    assert!(watch.status().contains("합칠 수 있음, 검사 없음"));
+
+    now.head = "b2".into();
+    watch.pushed("b2".into(), 2);
+    watch.note(&now, &Next::Wait, 2_000);
+    assert!(!watch.ready, "새 커밋을 올리면 다시 기다린다");
+    now.checks = vec![check("test", CheckState::Passed)];
+    watch.note(&now, &Next::Wait, 2_010);
+    assert!(watch.ready, "검사가 떠서 통과하면 더 기다리지 않는다");
 }
 
 /// 인자에 들어 있는 말에 따라 정한 답을 하는 가짜 gh

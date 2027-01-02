@@ -7230,6 +7230,12 @@ async fn a_failed_check_is_fixed_and_pushed_only_when_a_person_says_so(cx: &mut 
     app.click("ask-0-PR에 더 올리기");
     app.wait(300);
     assert_eq!(far(), before, "사람이 확인하기 전에는 올리지 않는다");
+    let detail = app.view.read_with(&app.cx, |v, _| v.confirm_detail());
+    let detail = detail.unwrap();
+    assert!(
+        detail.contains("고친 세션의 답") && !detail.contains("충돌"),
+        "{detail}"
+    );
     app.keys("enter");
     app.wait(1000);
     assert_ne!(far(), before, "{}", app.warning());

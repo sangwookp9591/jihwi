@@ -1637,10 +1637,15 @@ impl Jihwi {
             let resolved = run.resolved_notes();
             if !resolved.is_empty() {
                 let written: Vec<&str> = resolved.into_iter().filter(|n| !n.is_empty()).collect();
+                // PR을 고친 단계는 CI나 리뷰 때문일 수도 있다.
+                let who = match run.reworked() {
+                    true => "고친 세션",
+                    false => "충돌을 푼 세션",
+                };
                 if written.is_empty() {
-                    detail.push("충돌 풀기 세션이 답을 남기지 않았습니다.".into());
+                    detail.push(format!("{who}이 답을 남기지 않았습니다."));
                 } else {
-                    detail.push("충돌을 푼 세션의 답:".into());
+                    detail.push(format!("{who}의 답:"));
                     notes.push(written.join("\n---\n"));
                 }
             }

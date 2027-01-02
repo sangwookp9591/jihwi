@@ -906,6 +906,13 @@ impl Jihwi {
             .flatten()
     }
 
+    pub fn confirm_detail(&self) -> Option<String> {
+        match &self.works.mode {
+            Mode::Confirm(confirm) => Some(confirm.detail.join("\n")),
+            _ => None,
+        }
+    }
+
     pub fn confirm_note(&self) -> Option<&str> {
         let Mode::Confirm(confirm) = &self.works.mode else {
             return None;

@@ -13,6 +13,8 @@ pub const MAX_CLASHES: u32 = 3;
 pub const MAX_REVIEWS: u32 = 5;
 /// 이만큼 이어서 읽지 못하면 사람에게 알린다.
 pub const MAX_BLIND: u32 = 3;
+/// 새 커밋에 검사가 하나도 없으면 CI가 없다고 보기까지 기다리는 초
+pub const QUIET: i64 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,6 +133,8 @@ pub struct Watch {
     pub read_at: Option<i64>,
     /// 마지막으로 읽은 GitHub의 커밋과 상태
     pub latest: Option<String>,
+    /// 그 커밋을 처음 읽은 시각
+    pub latest_at: Option<i64>,
     pub line: String,
     /// 검사를 모두 통과하고 충돌이 없는지
     pub ready: bool,
@@ -207,10 +211,15 @@ impl Watch {
     /// 읽은 것을 적는다. 화면과 알림은 이것만 본다.
     pub fn note(&mut self, seen: &Seen, next: &Next, now: i64) {
         (self.blind, self.error, self.read_at) = (0, None, Some(now));
-        self.latest = Some(seen.head.clone());
+        if self.latest.as_ref() != Some(&seen.head) || self.latest_at.is_none() {
+            (self.latest, self.latest_at) = (Some(seen.head.clone()), Some(now));
+        }
+        // 올린 직후에는 CI가 아직 뜨지 않아 검사가 없는 것처럼 보인다.
+        let early = seen.checks.is_empty() && self.latest_at.is_some_and(|at| now - at < QUIET);
         let count = |state| seen.checks.iter().filter(|c| c.state == state).count();
         let (failed, running) = (count(CheckState::Failed), count(CheckState::Running));
         let checks = match seen.checks.len() {
+            0 if early => "검사가 뜨기를 기다림".to_owned(),
             0 => "검사 없음".to_owned(),
             _ if failed > 0 => format!("검사 {failed}개 실패"),
             _ if running > 0 => format!("검사 {running}개 도는 중"),
@@ -220,7 +229,8 @@ impl Watch {
             Some(true) => format!("충돌함, {checks}"),
             _ => checks,
         };
-        self.ready = seen.clash == Some(false) && failed + running == 0 && *next == Next::Wait;
+        let passed = failed + running == 0 && !early;
+        self.ready = seen.clash == Some(false) && passed && *next == Next::Wait;
         self.waits = matches!(next, Next::Later(_));
         if self.waits {
             self.line += ", 고칠 차례를 기다림";
