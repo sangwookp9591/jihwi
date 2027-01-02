@@ -2097,6 +2097,23 @@ impl Jihwi {
         }
     }
 
+    /// 입력줄 앞에 붙여 지금 적는 글의 쓰임을 알린다.
+    pub(crate) fn flows_badge(&self) -> &'static str {
+        match self.flows.want {
+            _ if self.flows.making() => "새 워크플로우",
+            Want::New => "새 워크플로우",
+            Want::Input => "시작할 글",
+            Want::Secret => "비밀값",
+            Want::Label => "이슈 라벨",
+            Want::Name => "이름",
+            Want::Again(_) => "다시 하기",
+            Want::Step { .. } => "새 단계",
+            Want::Field(_) => "단계 수정",
+            Want::Edit if self.flows.history => "실행 기록",
+            Want::Edit => "워크플로우 수정",
+        }
+    }
+
     fn picked_kind(&self) -> Kind {
         let node = self.picked_step().zip(self.flows.flow());
         node.map_or(Kind::Agent, |(at, f)| f.steps[at].kind)

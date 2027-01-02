@@ -721,7 +721,7 @@ impl Jihwi {
                 Purpose::Find => Some(("찾기 · 새 작업", theme.muted)),
                 Purpose::Instruct => Some(("채팅", theme.message)),
                 Purpose::Bot => Some(("전체에 묻기", theme.message)),
-                Purpose::Flows => Some(("워크플로우 수정", theme.find)),
+                Purpose::Flows => Some((self.flows_badge(), theme.find)),
                 Purpose::Processes if self.builds_open() => Some(("폴더 찾기", theme.muted)),
                 Purpose::Processes => Some(("프로세스 찾기", theme.muted)),
                 Purpose::Connect => Some(("연결 대상 찾기", theme.message)),
@@ -746,6 +746,7 @@ impl Jihwi {
                     .when_some(mode_badge, |el, (label, ink)| {
                         el.child(
                             div()
+                                .debug_selector(move || format!("mode-{label}"))
                                 .flex_none()
                                 .mt(px(2.0))
                                 .px(px(7.0))

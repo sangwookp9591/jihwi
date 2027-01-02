@@ -3011,6 +3011,18 @@ async fn a_schedule_runs_once_and_the_next_flow_follows(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn the_field_says_what_the_words_are_for(cx: &mut TestAppContext) {
+    let repo = Repo::new("flow-badge");
+    let mut app = App::open(cx).await;
+    app.load_flows(&repo, &[("tidy", SOLO)]);
+    app.keys("cmd-r");
+    assert!(app.cx.debug_bounds("mode-워크플로우 수정").is_some());
+    app.keys("enter");
+    assert!(app.cx.debug_bounds("mode-시작할 글").is_some());
+    assert!(app.cx.debug_bounds("mode-워크플로우 수정").is_none());
+}
+
+#[gpui::test]
 async fn unchecked_changes_wait_for_a_person(cx: &mut TestAppContext) {
     let repo = Repo::new("flow-unchecked");
     let mut app = App::open(cx).await;
@@ -7654,6 +7666,11 @@ read_only = true
     let calls = app.calls().join("\n");
     assert!(calls.contains("이름이 어색하지만"), "{calls}");
     assert!(calls.contains("더 짧게"), "{calls}");
+    let states: Vec<_> = app.view.read_with(&app.cx, |v, _| {
+        let run = v.all_runs().next().unwrap();
+        (0..run.parts.len()).map(|i| run.state(i)).collect()
+    });
+    assert_eq!(states, ["다시 고치는 중", "다시 검토 예정"]);
 }
 
 /// 지우라고 받은 빌드 폴더

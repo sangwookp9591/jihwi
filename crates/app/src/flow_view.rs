@@ -344,6 +344,8 @@ impl Jihwi {
                 phase if phase.active() => theme.active,
                 _ => theme.muted,
             };
+            // 다시 기다리는 단계에 지난번에 걸린 시간을 적지 않는다.
+            let idle = matches!(part.phase, Phase::Skipped | Phase::Waiting);
             let mut note = vec![run.state(index).to_owned()];
             if let Some(choice) = &part.choice
                 && !note[0].ends_with(choice)
@@ -353,7 +355,7 @@ impl Jihwi {
             if part.attempts > 0 && !part.phase.done() {
                 note.push(format!("{}/{MAX_ATTEMPTS}번 실패", part.attempts));
             }
-            if let Some(took) = part.seconds(now).filter(|_| part.phase != Phase::Skipped) {
+            if let Some(took) = part.seconds(now).filter(|_| !idle) {
                 note.push(format_duration(took.unsigned_abs()));
             }
             let chooses = !step.flow.choices.is_empty();
@@ -367,7 +369,7 @@ impl Jihwi {
                 bot: step.flow.bot.clone(),
                 note: note.join(" · "),
                 ink,
-                faded: matches!(part.phase, Phase::Skipped | Phase::Waiting),
+                faded: idle,
                 after: step.after.iter().copied().collect(),
                 when: step.flow.when.as_ref().map(|w| (w.step, w.is.clone())),
                 keep: step.flow.keep,

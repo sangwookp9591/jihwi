@@ -1635,8 +1635,24 @@ impl Run {
                 "검토 통과"
             }
             true => "답함",
+            false if self.rejudges(part) => "다시 검토 예정",
+            false if self.parts[part].phase == Phase::Running && self.remakes(part) => {
+                "다시 고치는 중"
+            }
             false => self.parts[part].phase.label(),
         }
+    }
+
+    /// 고치게 돌려보내고, 고친 것을 다시 볼 차례를 기다리는지
+    fn rejudges(&self, part: usize) -> bool {
+        let Part { phase, result, .. } = &self.parts[part];
+        *phase == Phase::Waiting && !result.is_empty() && self.judged(part).is_some()
+    }
+
+    /// 검토가 찾은 문제를 고치는 차례인지
+    fn remakes(&self, part: usize) -> bool {
+        let asked = |judge: usize| self.judged(judge).is_some_and(|made| made.contains(&part));
+        (0..self.parts.len()).any(|judge| self.rejudges(judge) && asked(judge))
     }
 
     /// 확인이 필요한 단계를 사람이 받아들인다.
