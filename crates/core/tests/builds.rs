@@ -59,6 +59,33 @@ fn names(found: &[Build]) -> Vec<String> {
     names
 }
 
+/// 이 폴더에서 만든 것처럼 켜 둘 프로그램. macOS는 `/bin/sleep`을 베껴 켜면 바로 죽이므로 이 테스트
+/// 프로그램을 베낀다.
+fn copy_program(project: &Path) -> PathBuf {
+    let program = project.join("target/debug/nap");
+    fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    program
+}
+
+/// 프로그램이 켜진 동안 `act`를 하고, 그때까지 살아 있었는지 확인한다.
+fn while_running<T>(program: &Path, project: &Path, act: impl FnOnce() -> T) -> T {
+    let mut nap = Command::new(program);
+    nap.args(["--exact", "nap_for_a_while", "--ignored"]);
+    let mut nap = nap.current_dir(project).spawn().unwrap();
+    let done = act();
+    let ended = nap.try_wait().unwrap();
+    nap.kill().unwrap();
+    nap.wait().unwrap();
+    assert_eq!(ended, None, "켜 둔 프로그램이 먼저 끝남");
+    done
+}
+
+#[test]
+#[ignore = "다른 테스트가 켜 두는 프로그램"]
+fn nap_for_a_while() {
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+
 fn git(folder: &Path, args: &[&str]) {
     let mut git = Command::new("git");
     let done = git.arg("-C").arg(folder).args(args).output().unwrap();
@@ -129,17 +156,25 @@ fn a_build_in_use_is_left() {
     assert!(clear().contains("빌드하는 중"));
     lock.unlock().unwrap();
 
-    let program = project.join("target/debug/nap");
-    fs::copy("/bin/sleep", &program).unwrap();
+    let program = copy_program(&project);
     assert!(clear().contains("다시 빌드함"));
     let found = room.find().remove(0);
-    let mut nap = Command::new(&program).arg("60").spawn().unwrap();
-    let refused = builds::clear(&found, &room.trash());
-    nap.kill().unwrap();
-    nap.wait().unwrap();
+    let refused = while_running(&program, &project, || builds::clear(&found, &room.trash()));
     assert!(refused.unwrap_err().to_string().contains("돌고 있음"));
     assert!(project.join("target/debug/app").exists());
     builds::clear(&found, &room.trash()).unwrap();
+}
+
+#[test]
+fn a_program_started_by_a_relative_path_is_noticed() {
+    let room = Room::new("relative");
+    let project = room.project("a");
+    copy_program(&project);
+    let found = room.find().remove(0);
+    let program = Path::new("./target/debug/nap");
+    let refused = while_running(program, &project, || builds::clear(&found, &room.trash()));
+    assert!(refused.unwrap_err().to_string().contains("돌고 있음"));
+    assert!(project.join("target/debug/app").exists());
 }
 
 #[test]

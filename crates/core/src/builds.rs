@@ -4,14 +4,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    ffi::OsString,
     fs::{self, File, TryLockError},
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStringExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::Command,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use sysinfo::{Disks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 /// 프로젝트를 찾아 내려가는 깊이
 const DEEP: usize = 8;
@@ -184,15 +185,36 @@ fn hold(folder: &Path) -> Result<Vec<File>> {
     Ok(held)
 }
 
-/// 이 안의 프로그램이 돌고 있는지
-fn running(folder: &Path) -> Option<String> {
-    let mut system = System::new().ok()?;
-    let exe = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, exe);
-    let folder = folder.canonicalize().ok()?;
-    let mut all = system.processes().values();
-    let found = all.find(|p| p.exe().is_some_and(|exe| exe.starts_with(&folder)))?;
-    Some(found.name().to_string_lossy().into_owned())
+/// 이 안의 프로그램이 돌고 있으면 그 이름. 목록을 읽지 못하면 없다고 보지 않고 실패로 알린다.
+///
+/// `sysinfo`는 켤 때 적은 경로를 그대로 주어 `./target/debug/app`을 알아볼 수 없다. 운영체제가 아는
+/// 실제 경로를 본다. 그 경로는 폴더를 옮기면 따라 바뀐다.
+fn running(folder: &Path) -> Result<Option<String>> {
+    let folder = folder.canonicalize()?;
+    let mut system = System::new().ok().context("프로세스 목록을 읽지 못함")?;
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    ensure!(!system.processes().is_empty(), "프로세스 목록을 읽지 못함");
+    let paths = system.processes().keys().filter_map(|pid| program(*pid));
+    let found = paths.into_iter().find(|path| path.starts_with(&folder));
+    Ok(found.map(|path| {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }))
+}
+
+/// 돌고 있는 프로그램의 실제 경로. 그사이 끝났으면 없다.
+fn program(pid: Pid) -> Option<PathBuf> {
+    let mut path = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // 안전: 버퍼의 크기를 그대로 넘기고, 적은 길이만큼만 읽는다.
+    let wrote = unsafe {
+        libc::proc_pidpath(
+            pid.as_u32() as i32,
+            path.as_mut_ptr().cast(),
+            path.len() as u32,
+        )
+    };
+    path.truncate(usize::try_from(wrote).ok().filter(|n| *n > 0)?);
+    Some(PathBuf::from(OsString::from_vec(path)))
 }
 
 /// 지우기 직전에 다시 살펴보고 지운다. 비운 크기를 돌려준다.
@@ -206,7 +228,7 @@ pub fn clear(build: &Build, trash: &Path) -> Result<u64> {
         now.used_at <= build.used_at && now.bytes == build.bytes,
         "살펴본 뒤에 다시 빌드함"
     );
-    if let Some(name) = running(&build.folder) {
+    if let Some(name) = running(&build.folder)? {
         bail!("여기서 만든 {name}이(가) 돌고 있음");
     }
     fs::create_dir_all(trash)?;
@@ -220,6 +242,14 @@ pub fn clear(build: &Build, trash: &Path) -> Result<u64> {
         Err(e) => return Err(e).context("옮길 수 없음"),
     };
     drop(held);
+    // 살펴본 뒤 옮기기 전에 켠 것이 있으면 제자리에 돌려놓는다.
+    if gone != build.folder
+        && let Some(name) = running(&gone).unwrap_or_else(|e| Some(format!("{e:#}")))
+    {
+        fs::rename(&gone, &build.folder)
+            .with_context(|| format!("{}에 옮겨 둠", gone.display()))?;
+        bail!("여기서 만든 프로그램을 방금 켬: {name}");
+    }
     fs::remove_dir_all(&gone).context("다 지우지 못함")?;
     Ok(now.bytes)
 }

@@ -2630,6 +2630,7 @@ dependencies = [
  "anyhow",
  "hmac",
  "jiff",
+ "libc",
  "petgraph",
  "rusqlite",
  "serde",
