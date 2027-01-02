@@ -7793,6 +7793,34 @@ async fn builds_are_cleared_from_the_resource_window(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_field_at_the_bottom_shows_why_it_was_refused(cx: &mut TestAppContext) {
+    let repo = Repo::new("field-fit");
+    let mut app = App::open(cx).await;
+    app.keep_tidy(&repo, false);
+    app.click("봇");
+    app.keys("enter");
+    app.click("bot-tab-설정");
+    // 앱의 가장 작은 창에서는 고른 줄이 화면 맨 아래에 걸린다.
+    app.cx
+        .simulate_resize(gpui::size(gpui::px(960.0), gpui::px(600.0)));
+    app.cx.run_until_parked();
+    app.row(9);
+    // 맨 아랫줄의 키 안내는 뺀다.
+    let high = gpui::px(600.0 - 36.0);
+    let inside = |app: &mut App, name: &'static str| {
+        let bounds = app.cx.debug_bounds(name).expect(name);
+        assert!(bounds.bottom() < high, "{name}: {bounds:?}");
+    };
+    app.keys("enter");
+    inside(&mut app, "field-저장");
+    app.keys("cmd-a");
+    app.text("400");
+    app.keys("enter");
+    inside(&mut app, "field-warning");
+    inside(&mut app, "field-저장");
+}
+
+#[gpui::test]
 async fn the_days_before_clearing_are_typed_or_stepped(cx: &mut TestAppContext) {
     let repo = Repo::new("tidy-days");
     let mut app = App::open(cx).await;

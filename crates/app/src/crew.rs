@@ -3,16 +3,18 @@
 //! 전체에 묻는 탭은 `bot.rs`에 있다.
 
 use std::{
+    cell::Cell,
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, atomic::AtomicBool},
 };
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    AnyElement, Context, FontWeight, PathPromptOptions, Role, ScrollHandle, SharedString, Window,
-    div, prelude::*, px,
+    AnyElement, Bounds, Context, FontWeight, PathPromptOptions, Pixels, Role, ScrollHandle,
+    SharedString, Window, canvas, div, prelude::*, px,
 };
 use jihwi_core::{
     cron::{self, Cron},
@@ -94,6 +96,8 @@ pub(crate) struct Crew {
     pub part: Option<jihwi_core::deed::Part>,
     pub scroll: ScrollHandle,
     rows: ScrollHandle,
+    /// 화면 안에 맞춘 고치는 칸의 높이. 높이가 바뀌면 다시 맞춘다.
+    fitted: Rc<Cell<Pixels>>,
     /// 지우기를 묻는 중이면 끝난 뒤 이 화면으로 돌아온다.
     pub leaving: bool,
 }
@@ -1314,6 +1318,7 @@ impl Jihwi {
         }
         self.works.warning = None;
         self.crew.refused = false;
+        self.crew.fitted.set(px(0.0));
         match self.crew.want {
             Want::Work => {}
             Want::Name if text.is_empty() => {
@@ -1438,6 +1443,7 @@ impl Jihwi {
         };
         self.crew.row = ROWS.iter().position(|r| *r == row).unwrap_or(0);
         self.crew.want = Want::Work;
+        self.crew.fitted.set(px(0.0));
         match row {
             Row::Name => {
                 self.crew.want = Want::Name;
@@ -2091,12 +2097,28 @@ impl Jihwi {
                 })
                 .child(label)
         };
+        let (scroll, fitted) = (self.crew.scroll.clone(), self.crew.fitted.clone());
+        // 까닭과 단추는 칸 아래에 붙으므로, 그린 뒤의 크기로 맞춰야 가려지지 않는다.
+        let fit = canvas(
+            move |bounds: Bounds<Pixels>, window, cx| {
+                if fitted.replace(bounds.size.height) == bounds.size.height {
+                    return;
+                }
+                let moved = reveal(&scroll, bounds);
+                if moved {
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| (),
+        );
         div()
+            .relative()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
             .gap(px(6.0))
+            .child(fit.absolute().size_full())
             .child(div().font_weight(FontWeight::MEDIUM).child(name))
             .child(self.field(true, theme))
             .children(self.field_warning().map(|text| {
@@ -2305,6 +2327,21 @@ pub(crate) fn follow(scroll: &ScrollHandle, rows: &ScrollHandle, at: usize) {
         offset.y += (seen.top() - row.top()).max(px(0.0));
         scroll.set_offset(offset);
     }
+}
+
+/// 고치는 칸이 모두 보이게 스크롤을 옮기고, 옮겼는지 돌려준다.
+fn reveal(scroll: &ScrollHandle, field: Bounds<Pixels>) -> bool {
+    let (seen, edge) = (scroll.bounds(), px(12.0));
+    // 화면보다 큰 칸은 적는 사람이 직접 내리며 본다.
+    if field.size.height + edge * 2.0 > seen.size.height {
+        return false;
+    }
+    let below = (field.bottom() + edge - seen.bottom()).max(px(0.0));
+    let above = (seen.top() + edge - field.top()).max(px(0.0));
+    let mut offset = scroll.offset();
+    offset.y += above - below;
+    scroll.set_offset(offset);
+    above != below
 }
 
 /// 봇이 정한 까닭과 보낸 글
