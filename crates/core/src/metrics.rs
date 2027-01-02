@@ -286,10 +286,11 @@ pub fn format_cpu(cpu: f32) -> String {
 }
 
 pub fn format_bytes(bytes: u64) -> String {
-    if bytes as f64 >= GIB {
-        format!("{:.1}GB", bytes as f64 / GIB)
+    let bytes = bytes as f64;
+    if bytes >= GIB - MIB / 2.0 {
+        format!("{:.1}GB", bytes / GIB)
     } else {
-        let mb = (bytes as f64 / MIB).round() as u64;
+        let mb = (bytes / MIB).round() as u64;
         format!("{mb}MB")
     }
 }
