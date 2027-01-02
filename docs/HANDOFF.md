@@ -5,8 +5,8 @@
 ## 지금 상태
 
 - **코드:** 49~54번과 이슈 #3을 고친 PR #4까지 모두 `main`에 푸시되어 있다.
-- **검사:** 로컬에서 `cargo fmt --check`, clippy(`-D warnings`), 테스트 **548개**를 통과했다(`b657c06`).
-- **설치된 앱:** `/Applications/Jihwi.app`은 `b657c06`의 릴리스 빌드다. 49~54번 기능과 PR #2, PR #4가 들어 있다.
+- **검사:** 로컬에서 `cargo fmt --check`, clippy(`-D warnings`), 테스트 **549개**를 통과했다(`856363e`).
+- **설치된 앱:** `/Applications/Jihwi.app`은 `856363e`의 릴리스 빌드다. 49~54번 기능과 PR #2, PR #4가 들어 있다.
 - **이번에 한 일(까닭은 [DECISIONS.md](DECISIONS.md) 49~53번, 팩토리의 전체 그림은 [FACTORY.md](FACTORY.md)):**
 
 | 기능 | 확인한 것 | 확인하지 못한 것 |
