@@ -97,7 +97,7 @@ fn formats_bytes_as_gb_when_rounded_mb_reaches_1024() {
 
     assert_eq!(format_bytes(cutoff - 1), "1023MB");
     assert_eq!(format_bytes(cutoff), "1.0GB");
-      assert_eq!(format_bytes(GIB - 1), "1.0GB");
+    assert_eq!(format_bytes(GIB - 1), "1.0GB");
 }
 
 #[test]
